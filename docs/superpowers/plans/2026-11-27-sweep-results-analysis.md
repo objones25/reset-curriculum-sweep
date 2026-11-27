@@ -47,7 +47,7 @@ The analysis reuses `resetsweep.sweep.stats`, so its numbers match the sweep's o
 - **Files:**
   - The database is `results/<group>.sqlite`, and `results/` is gitignored, page included. The repo is public.
   - The report is `docs/results/2026-11-xx-sweep-results.md`, dated on the day it's written.
-- **Page:** one self-contained HTML file, with no network fetches except plain `<a href>` links to W&B runs. It must stay ≤ 16 MB and follow the `dataviz` skill (accessible palette, light and dark).
+- **Page:** a claude.ai Data-type artifact (private, https://claude.ai/artifact/2SMhYeFGbpZuDkjcg4AhyB). The page files are at most 256 KB each and the dataset files at most 15 MB each. Every figure comes from a dataset, under the type's rules (Task 9).
 - **Process:**
   - Test-first. `uv run ruff check`, `uv run ruff format --check` and `uv run pyright` stay clean.
   - Conventional Commits, each ending `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
@@ -76,9 +76,9 @@ src/resetsweep/results/
   analysis.py          arm_rounds, per-group leaderboards + verdicts, Q2-Q9 tables, report cross-check
   glossary.toml        plain-language entries for every task, method, score, setting, metric
   glossary.py          load + validate the glossary
-  dashboard/render.py  res_* tables + glossary -> one HTML file
-  dashboard/page.html  template (CSS, layout)
-  dashboard/app.js     views; pure helpers exported for node tests
+  dashboard/datasets.py res_* tables + glossary -> dataset JSON files {rows, meta} + the store batch
+  dashboard/index.html the page (Data-type rules: one writer, marks, drawings)
+  dashboard/app.js     drawings, calcs; pure helpers exported for node tests
   report_tables.py     markdown tables; fill <!-- table:NAME --> markers
   cli.py               sweep-results ingest | analyse | dashboard | report-tables
 tests/results/         one test file per module; fixtures/ holds small hand-made payloads
@@ -493,47 +493,76 @@ tests/results/js/app.test.mjs   node --test for app.js helpers
 - [ ] **Step 4: Run them.** Expected: PASS.
 - [ ] **Step 5: Commit.** `feat(results): glossary of tasks, methods, scores, settings and metrics`.
 
-### Task 9: Dashboard page
+### Task 9: Dashboard on the claude.ai Data type
+
+The dashboard is a claude.ai Artifact of the **Data** type, already created as private: https://claude.ai/artifact/2SMhYeFGbpZuDkjcg4AhyB. That page type works like this:
+- The page lives in the artifact's store as `files/<name>` documents of at most 256 KB each: `index.html` plus scripts it names.
+- Every number on the page comes from a **dataset**, here an uploaded JSON file `{rows, meta}`.
+- The type provides `d3` v7 and a `dash` API, shows each figure's source to readers, and runs the page inside `<div id="dash-root">`.
+
+The type's rules are in `<sdd workspace>/data-type-ref/artifact-type/reference/` (`design-defaults.md`, `one-writer.md`, `features.md`, `sources.md`, `looks.md`). The SKILL text is in `<sdd workspace>/data-type-ref/SKILL.md`. Read all of them before writing the page. They bind this task.
+
+This task builds the dataset files and the page files, and tests them locally. The controller uploads and writes them to the artifact in O1. The implementer never calls Artifact tools.
 
 **Files:**
-- Create: `src/resetsweep/results/dashboard/__init__.py`, `render.py`, `page.html`, `app.js`
-- Test: `tests/results/test_dashboard.py`, `tests/results/js/app.test.mjs`
+- Create: `src/resetsweep/results/dashboard/__init__.py`, `datasets.py`, `index.html`, `app.js`
+- Test: `tests/results/test_dashboard.py`, `tests/results/js/app.test.mjs` (with a stub `dash` and `d3` loaded from node_modules is not allowed, so the tests cover pure helpers only)
 
 **Interfaces:**
 - Consumes: `read_result_tables`, the `snapshot` row, `read_runs`, curve points, and `load_glossary`.
 - Produces:
-  - `build_payload(conn) -> dict`, JSON-ready, with these parts:
-    - `snapshot`;
-    - `tables` (every `res_*`);
-    - `runs`: slim per-run rows (wandb_id, group, config, method, score, round, seed, status, auc, final_success, url);
-    - `curves`: per arm and round, the IQM success at each eval checkpoint index, plus a bootstrap band (seed 0) computed in Python, with each run's x values;
-    - `glossary`.
-  - `render(conn, out: Path) -> Path`: inlines `page.html`, `app.js` and the payload (`<script type="application/json" id="data">`, with `</` escaped as `<\/`).
-  - Run URL: `https://forge.coreweave.com/wandb/objones25/reset-curriculum-sweep/runs/<id>`, the form the pod logs printed.
-- **Views:** as in spec §5.3, items 1–7.
-  - The explorer groups the `arm_rounds` rows (unit = arm) by any subset of {task group, method, score, method settings, score settings}, at one selected round (required).
-  - It shows n arms, the IQM and median of the normalised score across arms, verdict counts, and the best arm. It has no CIs, and says why in one line.
-  - JS `iqm` must equal Python `stats.iqm`.
-- **Before writing the page,** the implementer loads the `dataviz` and `artifact-design` skills and reads the Artifact rules the controller saved at `<sdd workspace>/artifact-quickstart.md`. Charts are hand-built SVG: forest plot, heatmap, line plus band, bars.
-- **Accessibility:** colour is never the only channel. Verdicts carry a text label. The heatmap has numbers on hover and focus, and a table fallback.
+  - `@dataclass(frozen=True) class DatasetFile: id: str; title: str; description: str; path: Path; n_rows: int`.
+  - `export_datasets(conn, out_dir: Path) -> list[DatasetFile]`. It writes one JSON file per dataset, `{"rows": [...], "meta": [...]}`. Rows are flat objects, lists are JSON text, and NaN/inf become null. The `meta` entries are:
+    - `{label: "Made by", value: "uv run sweep-results analyse (resetsweep.results.analysis.<fn>)"}`;
+    - `{label: "Code", value: inspect.getsource(<fn>), type: "code", lang: "python"}`;
+    - `{label: "Snapshot", value: <taken_at>}`, `{label: "Commit", value: <code_commit>}`, `{label: "Statuses", value: "authoritative (sweep state files)" | "inferred from W&B (provisional)"}`.
+
+    Dataset ids are `snapshot`, `runs`, `arm_rounds`, `leaderboard_r0`, `leaderboard_r1`, `leaderboard_r2`, `overall`, `method_effect`, `score_effect`, `contrasts`, `task_variants`, `diagnostics`, `dense_check`, `pruning_audit`, `funnel`, `metric_agreement`, `cost`, `curves` and `glossary`. Each file is at most 15 MB. `curves` holds the per (arm, round) IQM success per checkpoint plus a bootstrap band (seed 0), computed in Python, not per run.
+  - `store_batch(datasets: Sequence[DatasetFile], asset_urls: Mapping[str, str], *, updated_at: str) -> list[dict]`: the `write_db` batch operations.
+    - `dash/meta` `{title: "Reset-curriculum sweep results"}`;
+    - `datasets/<id>` `{title, description, source: {kind: "file", url, name, format: "json"}, updated: {at, by: "sweep-results"}, fixed: true}`;
+    - `files/index.html` and `files/app.js` with `{text}`.
+
+    It raises if a file document is over 256 KB or an asset URL is missing.
+- **The page** (`index.html` opens with `<meta name="dash-one-writer">` then `<meta name="dash-form" content="freeform">`):
+  - Sections as in spec §5.3, items 1–7. They are `<section>`s with ids `overview`, `task`, `matrix`, `questions`, `explorer`, `cost` and `glossary`. All but the open one are `hidden`, and they are switched by a tab row and `dash.setLink`.
+  - Text known at write time is in the HTML. Every value is in a `data-draw` element with `data-source`/`data-field`/`data-where` marks, and tables are marked once (`data-row-key`).
+  - Selectors are `<select class="dash-select">` drawings, and filters use `dash.params` (no query blanks; every dataset is a file).
+  - **Explorer:** aggregates over `arm_rounds` must be a `dash.calc` (id `explorer_groups`, named parameters, reading `dash.params()` for the group-by keys and the required round). It computes n arms, the IQM and median of the normalised score, and verdict counts. No CIs, and one line says why.
+  - **Provisional banner:** shown from `snapshot.statuses_authoritative` and `sweep_finished`. It is HTML text whose visibility a drawing toggles.
+  - **Charts:** forest plot (IQM AUC, CI and every seed as a dot), heatmap (method × score), learning curves (lines point to point, with a band), funnel and bars.
+  - **Chart and text rules:**
+    - Charts use only tokens from design-defaults.md (`dash.colors`, `--cds-chart-*`, `--color-*`), with `role="img"` and an `aria-label` on each `svg`, a tooltip kept inside the chart's drawing, margins from measured label widths, and sizes from `clientWidth`.
+    - Verdicts carry a text label, never colour alone.
+    - Data is shown with `textContent`/`.text()` only, never `innerHTML`/`.html()`.
+    - There are no `on…=` attributes and no `type="module"`.
+  - **Glossary section:** from the `glossary` dataset. Each method, score and task name elsewhere on the page links to its entry (`#glossary` plus `dash.setLink`).
+  - **Print layout:** every section on its own page, per design-defaults "Printing".
+- **Before writing the page,** the implementer also loads the `dataviz` skill for colour and chart-form choices. Where dataviz and the type's design-defaults disagree, the type's tokens win, because the page must follow the reader's theme through them.
 
 - [ ] **Step 1: Write the failing tests.**
   ```python
-  def test_page_is_self_contained(tmp_path):    # no "<script src", no "<link href=\"http", no fetch( / XMLHttpRequest in output
-  def test_page_size_under_16mb(tmp_path): ...  # built from a fixture db scaled to 3,500 runs x 25 points
-  def test_payload_round_trips_and_escapes_script_close(tmp_path): ...
-  def test_provisional_banner_present_when_snapshot_unfinished(tmp_path): ...   # Review Focus 5
-  def test_every_view_anchor_present(tmp_path): ... # ids: overview, task, matrix, questions, explorer, cost, glossary
+  def test_datasets_written_with_meta_and_no_nan(tmp_path): ...       # every id above present; json.loads with parse_constant raising on NaN
+  def test_dataset_meta_carries_function_source(tmp_path): ...        # "Code" meta value contains "def leaderboards"
+  def test_each_dataset_under_15mb_on_scaled_fixture(tmp_path): ...   # fixture db scaled to 3,500 runs x 21 points
+  def test_store_batch_rejects_file_over_256kb(tmp_path): ...
+  def test_store_batch_needs_every_asset_url(tmp_path): ...
+  def test_page_meta_lines_first(): ...                                # index.html starts with the two meta lines
+  def test_page_marks_name_only_known_datasets(): ...                  # every data-source token in index.html is a dataset id or a calc id declared in app.js
+  def test_every_data_draw_has_a_dash_draw(): ...                      # names in data-draw="..." == names in dash.draw('...') in app.js
+  def test_page_has_no_forbidden_constructs(): ...                     # no 'type="module"', no ' on[a-z]+=' attributes, no 'innerHTML', no '.html(' in app.js/index.html
+  def test_provisional_banner_text_present(): ...                      # Review Focus 5: banner element with its text in index.html
+  def test_every_section_id_present(): ...
   ```
   `app.test.mjs`, run with `node --test tests/results/js/`:
-  - `iqm([...])` matches values pinned from Python `stats.iqm` for 5 fixed inputs.
-  - `groupBy(rows, keys)` partitions without loss.
-  - The explorer refuses to aggregate without a round.
-  - `verdictLabel` maps the six verdict strings to text.
+  - `iqm` matches values pinned from Python `stats.iqm` for 5 fixed inputs.
+  - `groupArms(rows, keys, round)` partitions without loss, and throws without a round.
+  - `verdictText` maps every verdict string.
+  - `fmtAuc` and `fmtPct` format as specified in the code's docstring.
 - [ ] **Step 2: Run them.** Expected: FAIL.
-- [ ] **Step 3: Implement.** `app.js` exports its pure helpers via `globalThis.__resetsweep_test__` when it is loaded under node.
-- [ ] **Step 4: Run the tests.** Expected: PASS. Then build the page from the real snapshot database (Task 10 CLI, or a temporary script) and open it in a browser via the `claude-in-chrome` or `run` skill. Check every view in light and dark mode, and save screenshots to the SDD workspace for the reviewer.
-- [ ] **Step 5: Commit.** `feat(results): self-contained dashboard page`.
+- [ ] **Step 3: Implement.** `app.js` exposes its pure helpers on `globalThis.ResetSweepHelpers`, so node can load the file with a stub `dash`/`d3` and test them. Drawing code is not unit-tested.
+- [ ] **Step 4: Run them.** Expected: PASS. Run the full gate. Then build the dataset files from the real snapshot database with a temporary script, and record each file's size and row count in the report. The visual check happens in O1, on the live artifact.
+- [ ] **Step 5: Commit.** `feat(results): dashboard datasets and page for the claude.ai Data type`.
 
 ### Task 10: CLI and report tables
 
@@ -547,7 +576,7 @@ tests/results/js/app.test.mjs   node --test for app.js helpers
   - `main(argv: list[str] | None = None) -> int`. The default db is `results/sweep-20261126-044842.sqlite`, and the default group is `sweep-20261126-044842`. Subcommands:
     - `ingest [--db PATH] [--group G] [--state-dir DIR]`: W&B, then the state if given;
     - `analyse [--db]`;
-    - `dashboard [--db] [--out results/dashboard.html]`;
+    - `dashboard [--db] [--out results/datasets/]`, which writes the dataset files and `store_batch.json` (with asset URLs left as placeholders the controller fills);
     - `report-tables [--db] --report docs/results/<file>.md`.
   - `table_markdown(rows, columns: Sequence[tuple[str, str]], *, fmt: Mapping[str, str]) -> str`.
   - `fill_markers(text: str, tables: Mapping[str, str]) -> str`. It replaces the content between `<!-- table:NAME -->` and `<!-- /table -->`. An unknown NAME or an unclosed marker raises `ValueError`. It is idempotent.
@@ -559,7 +588,7 @@ tests/results/js/app.test.mjs   node --test for app.js helpers
   - `test_unclosed_marker_raises`
   - `test_table_markdown_formats_and_escapes_pipes`
   - `test_cli_ingest_uses_load_secrets_and_never_prints_key` (monkeypatched `load_secrets` returning a sentinel key, plus a fake client; the sentinel is in neither capsys nor caplog)
-  - `test_cli_end_to_end_on_fixture` (ingest with the fake client, then analyse, dashboard and report-tables, all exiting 0)
+  - `test_cli_end_to_end_on_fixture` (ingest with the fake client, then analyse, dashboard and report-tables, all exiting 0; dataset files present)
 - [ ] **Step 2: Run them.** Expected: FAIL.
 - [ ] **Step 3: Implement.** Use argparse and logging, with no prints of secrets.
 - [ ] **Step 4: Run them.** Expected: PASS. Then run the full gate: `uv run pytest -q`, `uv run ruff check`, `uv run ruff format --check`, `uv run pyright` and `node --test tests/results/js/`. All must be clean.
@@ -572,8 +601,10 @@ tests/results/js/app.test.mjs   node --test for app.js helpers
 - [ ] **O1: Provisional snapshot.**
   1. Run `uv run sweep-results ingest`, then `analyse`, then `dashboard`.
   2. Record the IngestSummary and the verification counts (arm_id and AUC verified over all runs).
-  3. Publish `results/dashboard.html` as a private Artifact titled "Reset-curriculum sweep — results (provisional)".
-  4. Give the user the link.
+  3. Upload each dataset file as an asset to https://claude.ai/artifact/2SMhYeFGbpZuDkjcg4AhyB.
+  4. Write `store_batch(...)` with ArtifactData `batch`.
+  5. Read `data/users/me/check` and `runs` until the result is `passed`, fixing what they report.
+  6. Give the user the link, plus the type's hand-over lines.
 - [ ] **O2: Wait for the sweep to end.** Check the pod every ~6 h with `get-pod` and the W&B sweep-level run state. The pod deletes itself when it's done.
 - [ ] **O3: Copy the state files** (user approved option A).
   1. Quote the hourly price, then create the cheapest pod that can mount volume `1cjnbszpdh` in EU-RO-1.
@@ -584,7 +615,7 @@ tests/results/js/app.test.mjs   node --test for app.js helpers
 - [ ] **O4: Final analysis.**
   1. Run `ingest --state-dir results/state`, then `analyse`.
   2. `res_cross_check` must be empty. If it isn't, stop and debug; never adjust the analysis to force a match.
-  3. Rebuild the dashboard and republish it without "provisional".
+  3. Re-export the datasets and re-upload them. The banner then hides itself from the snapshot.
 - [ ] **O5: Write the report** (Fable 5.2 writer subagent, then the controller edits).
   - The sections follow spec §5.4. Tables are inserted with `report-tables`. Every number in the prose cites a `res_*` table and its row. The worked example cites `test_worked_example_numbers`.
   - The background, tasks, methods and scores come from the glossary, expanded, not re-invented.
