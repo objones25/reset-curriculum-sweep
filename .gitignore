@@ -20,3 +20,6 @@ wandb/
 
 # macOS
 .DS_Store
+
+# Sweep results store and reports (generated; src/resetsweep/results is code)
+/results/

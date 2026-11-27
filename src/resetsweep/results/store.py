@@ -1,0 +1,348 @@
+"""SQLite store for sweep results: runs, curves, a snapshot row and analysis result tables.
+
+Plain functions over a `sqlite3.Connection`. Every value goes in as a bound parameter; the only
+interpolated text is a table or column name that matched `_IDENT` first.
+"""
+
+import dataclasses
+import json
+import re
+import sqlite3
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from resetsweep.results.records import CurvePoint, RunKind, RunRecord
+
+SCHEMA_VERSION = 1
+
+_IDENT = re.compile(r"^[a-z0-9_]+$")
+_BOOL_FIELDS = frozenset({"arm_id_verified", "auc_verified"})
+_RUN_COLUMNS = tuple(f.name for f in dataclasses.fields(RunRecord))
+_STATE_STATUS_OK = "ok"
+
+_SCHEMA = """
+CREATE TABLE runs (
+    wandb_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    task TEXT,
+    task_kw TEXT NOT NULL,
+    method TEXT,
+    method_kw TEXT NOT NULL,
+    score TEXT,
+    score_kw TEXT NOT NULL,
+    group_label TEXT,
+    config_label TEXT,
+    arm_label TEXT,
+    arm_id TEXT,
+    seed INTEGER,
+    base_seed INTEGER,
+    attempt INTEGER,
+    step_budget INTEGER,
+    round INTEGER,
+    status TEXT NOT NULL CHECK (status IN ('ok', 'not_ok', 'running')),
+    status_source TEXT NOT NULL CHECK (status_source IN ('inferred', 'state')),
+    auc REAL,
+    final_success REAL,
+    reached_reward REAL,
+    steps_to_first_reward REAL,
+    ever_succeeded_share REAL,
+    env_steps_total REAL,
+    env_steps_train REAL,
+    env_steps_walk REAL,
+    env_steps_screen REAL,
+    env_steps_scout REAL,
+    wall_s REAL,
+    steps_per_s REAL,
+    arm_id_verified INTEGER,
+    auc_verified INTEGER,
+    config_json TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    error TEXT
+);
+CREATE INDEX runs_arm_seed ON runs (arm_id, seed);
+CREATE TABLE curve_points (
+    wandb_id TEXT NOT NULL REFERENCES runs (wandb_id),
+    env_steps INTEGER NOT NULL,
+    success REAL NOT NULL,
+    ret REAL,
+    reached REAL,
+    PRIMARY KEY (wandb_id, env_steps)
+);
+CREATE TABLE snapshot (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    grp TEXT NOT NULL,
+    taken_at TEXT NOT NULL,
+    sweep_finished INTEGER NOT NULL,
+    statuses_authoritative INTEGER NOT NULL,
+    code_commit TEXT NOT NULL,
+    counts TEXT NOT NULL
+);
+CREATE TABLE state_arms (
+    arm_id TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    PRIMARY KEY (arm_id, seed)
+);
+CREATE TABLE res_index (
+    name TEXT PRIMARY KEY,
+    description TEXT NOT NULL,
+    n_rows INTEGER NOT NULL,
+    json_columns TEXT NOT NULL
+);
+"""
+
+
+class StoreError(Exception):
+    """The database file was written by an incompatible version of this store."""
+
+
+def _ident(name: str, what: str) -> str:
+    if not _IDENT.fullmatch(name):
+        raise ValueError(f"{what} {name!r} must match {_IDENT.pattern}")
+    return name
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys = ON")
+    version: int = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version == 0:  # a fresh file
+        with conn:
+            conn.executescript(_SCHEMA)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")  # int constant
+    elif version != SCHEMA_VERSION:
+        conn.close()
+        raise StoreError(
+            f"{path} has schema version {version}, this code writes {SCHEMA_VERSION}"
+        )
+    return conn
+
+
+# --- runs and curves --------------------------------------------------------------------------
+
+
+def _run_values(record: RunRecord) -> tuple[Any, ...]:
+    return tuple(getattr(record, name) for name in _RUN_COLUMNS)
+
+
+def upsert_runs(conn: sqlite3.Connection, records: Sequence[RunRecord]) -> None:
+    columns = ", ".join(_RUN_COLUMNS)
+    marks = ", ".join("?" for _ in _RUN_COLUMNS)
+    updates = ", ".join(f"{c} = excluded.{c}" for c in _RUN_COLUMNS if c != "wandb_id")
+    sql = (
+        f"INSERT INTO runs ({columns}) VALUES ({marks}) "  # names are dataclass fields
+        f"ON CONFLICT (wandb_id) DO UPDATE SET {updates}"
+    )
+    with conn:
+        conn.executemany(sql, [_run_values(r) for r in records])
+
+
+def _to_record(row: Sequence[Any]) -> RunRecord:
+    values = dict(zip(_RUN_COLUMNS, row, strict=True))
+    for name in _BOOL_FIELDS:
+        if values[name] is not None:
+            values[name] = bool(values[name])
+    return RunRecord(**values)
+
+
+def read_runs(conn: sqlite3.Connection, *, kind: RunKind = "sweep") -> list[RunRecord]:
+    sql = (
+        f"SELECT {', '.join(_RUN_COLUMNS)} FROM runs "  # names are dataclass fields
+        "WHERE kind = ? ORDER BY created_at, wandb_id"
+    )
+    return [_to_record(row) for row in conn.execute(sql, (kind,))]
+
+
+def replace_curve(
+    conn: sqlite3.Connection, wandb_id: str, points: Sequence[CurvePoint]
+) -> None:
+    for p in points:
+        if p.wandb_id != wandb_id:
+            raise ValueError(
+                f"point of run {p.wandb_id!r} given for run {wandb_id!r} (other)"
+            )
+    with conn:
+        conn.execute("DELETE FROM curve_points WHERE wandb_id = ?", (wandb_id,))
+        conn.executemany(
+            "INSERT INTO curve_points (wandb_id, env_steps, success, ret, reached) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [(p.wandb_id, p.env_steps, p.success, p.ret, p.reached) for p in points],
+        )
+
+
+def finished_ids_with_curves(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute(
+        "SELECT wandb_id FROM runs WHERE status != 'running' "
+        "AND EXISTS (SELECT 1 FROM curve_points c WHERE c.wandb_id = runs.wandb_id)"
+    )
+    return {row[0] for row in rows}
+
+
+def apply_state_statuses(
+    conn: sqlite3.Connection,
+    statuses: Mapping[tuple[str, int], tuple[str, str | None]],
+) -> int:
+    """Set status from the sweep's own state: "ok" stays ok, any other status is not_ok.
+    Updates existing rows only, matched by (arm_id, seed); returns how many rows changed."""
+    changed = 0
+    with conn:
+        for (arm_id, seed), (state_status, error) in statuses.items():
+            status = "ok" if state_status == _STATE_STATUS_OK else "not_ok"
+            cursor = conn.execute(
+                "UPDATE runs SET status = ?, status_source = 'state', error = ? "
+                "WHERE arm_id = ? AND seed = ?",
+                (status, error, arm_id, seed),
+            )
+            changed += cursor.rowcount
+    return changed
+
+
+# --- snapshot and progress --------------------------------------------------------------------
+
+
+def write_snapshot(
+    conn: sqlite3.Connection,
+    *,
+    group: str,
+    taken_at: str,
+    sweep_finished: bool,
+    statuses_authoritative: bool,
+    code_commit: str,
+    counts: Mapping[str, int],
+) -> None:
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO snapshot "
+            "(id, grp, taken_at, sweep_finished, statuses_authoritative, code_commit, counts) "
+            "VALUES (1, ?, ?, ?, ?, ?, ?)",
+            (
+                group,
+                taken_at,
+                int(sweep_finished),
+                int(statuses_authoritative),
+                code_commit,
+                json.dumps(counts, sort_keys=True),
+            ),
+        )
+
+
+def replace_progress(
+    conn: sqlite3.Connection, rows: Sequence[Mapping[str, float]]
+) -> None:
+    """Replace `sweep_progress`. Its columns are the rows' keys (REAL), so the table is rebuilt
+    when rows are given; with no rows an existing table is emptied."""
+    with conn:
+        if not rows:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sweep_progress'"
+            ).fetchone()
+            if exists:
+                conn.execute("DELETE FROM sweep_progress")
+            return
+        columns = [_ident(k, "column") for k in rows[0]]
+        for row in rows:
+            if list(row) != list(rows[0]):
+                raise ValueError(
+                    f"progress rows differ in keys: {list(row)} vs {columns}"
+                )
+        conn.execute("DROP TABLE IF EXISTS sweep_progress")
+        conn.execute(
+            f"CREATE TABLE sweep_progress ({', '.join(f'{c} REAL' for c in columns)})"
+        )
+        marks = ", ".join("?" for _ in columns)
+        conn.executemany(
+            f"INSERT INTO sweep_progress ({', '.join(columns)}) VALUES ({marks})",  # validated names
+            [tuple(row[c] for c in columns) for row in rows],
+        )
+
+
+# --- analysis result tables -------------------------------------------------------------------
+
+
+def _is_json(value: Any) -> bool:
+    return isinstance(value, (list, dict))
+
+
+def _sql_type(value: Any) -> str:
+    if _is_json(value) or isinstance(value, str):
+        return "TEXT"
+    if isinstance(value, float):
+        return "REAL"
+    if isinstance(value, int):  # bool included
+        return "INTEGER"
+    raise TypeError(f"unsupported result value {value!r} ({type(value).__name__})")
+
+
+def write_result_table(
+    conn: sqlite3.Connection,
+    name: str,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    description: str,
+) -> None:
+    """Replace `res_<name>` with `rows` and record it in `res_index`. A column's type comes from
+    its first non-null value; list and dict values are stored as JSON text. Keys missing from a
+    row are NULL. With no rows only the index entry is written."""
+    table = f"res_{_ident(name, 'result table name')}"
+    columns: list[str] = []
+    for row in rows:
+        for key in row:
+            if key not in columns:
+                columns.append(_ident(key, "column"))
+    types: dict[str, str] = {}
+    json_columns: list[str] = []
+    for col in columns:
+        first = next((r[col] for r in rows if r.get(col) is not None), None)
+        types[col] = "TEXT" if first is None else _sql_type(first)
+        if _is_json(first):
+            json_columns.append(col)
+    with conn:
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+        if columns:
+            conn.execute(
+                f"CREATE TABLE {table} ({', '.join(f'{c} {types[c]}' for c in columns)})"
+            )
+            marks = ", ".join("?" for _ in columns)
+            conn.executemany(
+                f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({marks})",  # validated names
+                [
+                    tuple(
+                        json.dumps(v) if _is_json(v := r.get(c)) else v for c in columns
+                    )
+                    for r in rows
+                ],
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO res_index (name, description, n_rows, json_columns) "
+            "VALUES (?, ?, ?, ?)",
+            (name, description, len(rows), json.dumps(json_columns)),
+        )
+
+
+def read_result_tables(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
+    tables: dict[str, list[dict[str, Any]]] = {}
+    index = conn.execute(
+        "SELECT name, n_rows, json_columns FROM res_index ORDER BY name"
+    ).fetchall()
+    for name, n_rows, json_columns in index:
+        if n_rows == 0:
+            tables[name] = []
+            continue
+        cursor = conn.execute(
+            f"SELECT * FROM res_{_ident(name, 'name')} ORDER BY rowid"
+        )  # validated name
+        columns = [d[0] for d in cursor.description]
+        decode = set(json.loads(json_columns))
+        tables[name] = [
+            {
+                c: json.loads(v) if c in decode and v is not None else v
+                for c, v in zip(columns, row, strict=True)
+            }
+            for row in cursor
+        ]
+    return tables
