@@ -250,6 +250,32 @@ def apply_state_statuses(
     return changed
 
 
+def apply_state_tables(
+    conn: sqlite3.Connection,
+    arms: Sequence[tuple[str, str, str, int]],
+    *,
+    code_commit: str | None,
+) -> None:
+    """In one transaction: replace `state_arms` with (arm_id, arm_label, status, rung) rows and
+    mark the snapshot's statuses authoritative, setting `code_commit` when given. Raises
+    ValueError, writing nothing, if there is no snapshot row (ingest has not run)."""
+    with _transaction(conn):
+        if conn.execute("SELECT 1 FROM snapshot WHERE id = 1").fetchone() is None:
+            raise ValueError(
+                "no snapshot row: run the W&B ingest before applying state"
+            )
+        conn.execute("DELETE FROM state_arms")
+        conn.executemany(
+            "INSERT INTO state_arms (arm_id, arm_label, status, rung) VALUES (?, ?, ?, ?)",
+            arms,
+        )
+        conn.execute("UPDATE snapshot SET statuses_authoritative = 1 WHERE id = 1")
+        if code_commit is not None:
+            conn.execute(
+                "UPDATE snapshot SET code_commit = ? WHERE id = 1", (code_commit,)
+            )
+
+
 # --- snapshot and progress --------------------------------------------------------------------
 
 
