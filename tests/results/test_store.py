@@ -20,6 +20,7 @@ from resetsweep.results.store import (
     apply_state_statuses,
     connect,
     finished_ids_with_curves,
+    read_progress,
     read_result_tables,
     read_runs,
     replace_curve,
@@ -265,10 +266,77 @@ def test_snapshot_keeps_one_row(tmp_path: Path) -> None:
     ]
 
 
-def test_replace_progress_replaces(tmp_path: Path) -> None:
+def test_fresh_store_has_progress_table(tmp_path: Path) -> None:
     c = _db(tmp_path)
-    replace_progress(c, [{"round": 0, "done": 3.0}, {"round": 1, "done": 1.0}])
-    replace_progress(c, [{"round": 2, "done": 7.0}])
-    assert c.execute("select round, done from sweep_progress").fetchall() == [(2, 7.0)]
+    assert read_progress(c) == []
+    cols = [r[1] for r in c.execute("pragma table_info(sweep_progress)")]
+    assert cols == ["step", "key", "value"]
+
+
+def test_progress_round_trips_sparse_wandb_rows(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    replace_progress(
+        c,
+        [
+            {"_step": 2, "arms/active": 7, "rung/maze[lanes=5]": 0.5, "_runtime": None},
+            {"_step": 0, "spent_usd": 1.25, "note": "text", "flag": True},
+            {"_step": 1},
+        ],
+    )
+    assert read_progress(c) == [
+        (0, "spent_usd", 1.25),
+        (2, "arms/active", 7.0),
+        (2, "rung/maze[lanes=5]", 0.5),
+    ]
+    replace_progress(c, [{"_step": 9, "spent_usd": 3.0}])
+    assert read_progress(c) == [(9, "spent_usd", 3.0)]
     replace_progress(c, [])
-    assert _count(c, "sweep_progress") == 0
+    assert read_progress(c) == []
+
+
+def test_progress_row_without_step_raises_and_keeps_old_contents(
+    tmp_path: Path,
+) -> None:
+    c = _db(tmp_path)
+    replace_progress(c, [{"_step": 0, "spent_usd": 1.0}])
+    with pytest.raises(ValueError, match="_step"):
+        replace_progress(c, [{"_step": 1, "spent_usd": 2.0}, {"spent_usd": 3.0}])
+    assert read_progress(c) == [(0, "spent_usd", 1.0)]
+
+
+def test_state_arms_is_per_arm(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    info = list(c.execute("pragma table_info(state_arms)"))
+    assert [(r[1], r[2], r[5]) for r in info] == [
+        ("arm_id", "TEXT", 1),
+        ("arm_label", "TEXT", 0),
+        ("status", "TEXT", 0),
+        ("rung", "INTEGER", 0),
+    ]
+
+
+def test_failed_rewrite_keeps_previous_table_and_index(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    write_result_table(c, "u", [{"a": 1}, {"a": 2}], description="old")
+    with pytest.raises(TypeError):
+        write_result_table(c, "u", [{"a": 1}, {"a": (1, 2)}], description="new")
+    assert read_result_tables(c) == {"u": [{"a": 1}, {"a": 2}]}
+    assert c.execute("select n_rows, description from res_index").fetchall() == [
+        (2, "old")
+    ]
+
+
+def test_failure_during_ddl_or_insert_rolls_back(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    write_result_table(c, "u", [{"a": 1}], description="old")
+    with pytest.raises(ValueError):
+        write_result_table(c, "u", [{"a": 1}, {"bad name": 2}], description="new")
+    assert read_result_tables(c) == {"u": [{"a": 1}]}
+    assert not c.in_transaction
+
+
+def test_reserved_word_and_digit_columns_work(tmp_path: Path) -> None:
+    rows = [{"group": "g", "order": 1, "index": 2.5, "1st": "x"}]
+    c = _db(tmp_path)
+    write_result_table(c, "kw", rows, description="reserved")
+    assert read_result_tables(c) == {"kw": rows}

@@ -8,7 +8,8 @@ import dataclasses
 import json
 import re
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ SCHEMA_VERSION = 1
 _IDENT = re.compile(r"^[a-z0-9_]+$")
 _BOOL_FIELDS = frozenset({"arm_id_verified", "auc_verified"})
 _RUN_COLUMNS = tuple(f.name for f in dataclasses.fields(RunRecord))
+_RUN_COLUMNS_SQL = ", ".join(f'"{c}"' for c in _RUN_COLUMNS)  # dataclass field names
 _STATE_STATUS_OK = "ok"
 
 _SCHEMA = """
@@ -81,12 +83,17 @@ CREATE TABLE snapshot (
     code_commit TEXT NOT NULL,
     counts TEXT NOT NULL
 );
+CREATE TABLE sweep_progress (
+    step INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    value REAL,
+    PRIMARY KEY (step, key)
+);
 CREATE TABLE state_arms (
-    arm_id TEXT NOT NULL,
-    seed INTEGER NOT NULL,
-    status TEXT NOT NULL,
-    error TEXT,
-    PRIMARY KEY (arm_id, seed)
+    arm_id TEXT PRIMARY KEY,
+    arm_label TEXT,
+    status TEXT,
+    rung INTEGER
 );
 CREATE TABLE res_index (
     name TEXT PRIMARY KEY,
@@ -105,6 +112,24 @@ def _ident(name: str, what: str) -> str:
     if not _IDENT.fullmatch(name):
         raise ValueError(f"{what} {name!r} must match {_IDENT.pattern}")
     return name
+
+
+def _quote(name: str, what: str) -> str:
+    """A validated identifier, double-quoted so reserved words and leading digits are legal."""
+    return f'"{_ident(name, what)}"'
+
+
+@contextmanager
+def _transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """One explicit transaction. The sqlite3 module's implicit transactions do not cover DDL,
+    so `with conn` alone would leave a dropped table dropped when a later statement fails."""
+    conn.execute("BEGIN")
+    try:
+        yield
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -131,11 +156,12 @@ def _run_values(record: RunRecord) -> tuple[Any, ...]:
 
 
 def upsert_runs(conn: sqlite3.Connection, records: Sequence[RunRecord]) -> None:
-    columns = ", ".join(_RUN_COLUMNS)
     marks = ", ".join("?" for _ in _RUN_COLUMNS)
-    updates = ", ".join(f"{c} = excluded.{c}" for c in _RUN_COLUMNS if c != "wandb_id")
+    updates = ", ".join(
+        f'"{c}" = excluded."{c}"' for c in _RUN_COLUMNS if c != "wandb_id"
+    )
     sql = (
-        f"INSERT INTO runs ({columns}) VALUES ({marks}) "  # names are dataclass fields
+        f"INSERT INTO runs ({_RUN_COLUMNS_SQL}) VALUES ({marks}) "  # names are dataclass fields
         f"ON CONFLICT (wandb_id) DO UPDATE SET {updates}"
     )
     with conn:
@@ -152,7 +178,7 @@ def _to_record(row: Sequence[Any]) -> RunRecord:
 
 def read_runs(conn: sqlite3.Connection, *, kind: RunKind = "sweep") -> list[RunRecord]:
     sql = (
-        f"SELECT {', '.join(_RUN_COLUMNS)} FROM runs "  # names are dataclass fields
+        f"SELECT {_RUN_COLUMNS_SQL} FROM runs "  # names are dataclass fields
         "WHERE kind = ? ORDER BY created_at, wandb_id"
     )
     return [_to_record(row) for row in conn.execute(sql, (kind,))]
@@ -231,34 +257,44 @@ def write_snapshot(
         )
 
 
+def _progress_rows(rows: Sequence[Mapping[str, Any]]) -> list[tuple[int, str, float]]:
+    out: list[tuple[int, str, float]] = []
+    for row in rows:
+        step = row.get("_step")
+        if not isinstance(step, int) or isinstance(step, bool):
+            raise ValueError(  # noqa: TRY004 # a missing `_step` is the common case
+                f"progress row has no integer `_step`: {dict(row)}"
+            )
+        out.extend(
+            (step, key, float(value))
+            for key, value in row.items()
+            if key != "_step"
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+        )
+    return out
+
+
 def replace_progress(
-    conn: sqlite3.Connection, rows: Sequence[Mapping[str, float]]
+    conn: sqlite3.Connection, rows: Sequence[Mapping[str, Any]]
 ) -> None:
-    """Replace `sweep_progress`. Its columns are the rows' keys (REAL), so the table is rebuilt
-    when rows are given; with no rows an existing table is emptied."""
-    with conn:
-        if not rows:
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sweep_progress'"
-            ).fetchone()
-            if exists:
-                conn.execute("DELETE FROM sweep_progress")
-            return
-        columns = [_ident(k, "column") for k in rows[0]]
-        for row in rows:
-            if list(row) != list(rows[0]):
-                raise ValueError(
-                    f"progress rows differ in keys: {list(row)} vs {columns}"
-                )
-        conn.execute("DROP TABLE IF EXISTS sweep_progress")
-        conn.execute(
-            f"CREATE TABLE sweep_progress ({', '.join(f'{c} REAL' for c in columns)})"
-        )
-        marks = ", ".join("?" for _ in columns)
+    """Replace `sweep_progress` with W&B history rows, one (step, key, value) row per numeric
+    value. The step is the row's `_step`; None, bool and non-numeric values are skipped."""
+    values = _progress_rows(rows)  # before any write: a bad row leaves the old table
+    with _transaction(conn):
+        conn.execute("DELETE FROM sweep_progress")
         conn.executemany(
-            f"INSERT INTO sweep_progress ({', '.join(columns)}) VALUES ({marks})",  # validated names
-            [tuple(row[c] for c in columns) for row in rows],
+            "INSERT INTO sweep_progress (step, key, value) VALUES (?, ?, ?)", values
         )
+
+
+def read_progress(conn: sqlite3.Connection) -> list[tuple[int, str, float | None]]:
+    return [
+        (step, key, value)
+        for step, key, value in conn.execute(
+            "SELECT step, key, value FROM sweep_progress ORDER BY step, key"
+        )
+    ]
 
 
 # --- analysis result tables -------------------------------------------------------------------
@@ -278,6 +314,14 @@ def _sql_type(value: Any) -> str:
     raise TypeError(f"unsupported result value {value!r} ({type(value).__name__})")
 
 
+def _cell(value: Any) -> Any:
+    if _is_json(value):
+        return json.dumps(value)
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    raise TypeError(f"unsupported result value {value!r} ({type(value).__name__})")
+
+
 def write_result_table(
     conn: sqlite3.Connection,
     name: str,
@@ -288,7 +332,7 @@ def write_result_table(
     """Replace `res_<name>` with `rows` and record it in `res_index`. A column's type comes from
     its first non-null value; list and dict values are stored as JSON text. Keys missing from a
     row are NULL. With no rows only the index entry is written."""
-    table = f"res_{_ident(name, 'result table name')}"
+    table = _quote(f"res_{_ident(name, 'result table name')}", "result table")
     columns: list[str] = []
     for row in rows:
         for key in row:
@@ -301,21 +345,21 @@ def write_result_table(
         types[col] = "TEXT" if first is None else _sql_type(first)
         if _is_json(first):
             json_columns.append(col)
-    with conn:
+    # Every value is checked and encoded before the first write, so a bad row cannot leave a
+    # half-rewritten table.
+    values = [tuple(_cell(r.get(c)) for c in columns) for r in rows]
+    quoted = [f'"{c}"' for c in columns]
+    with _transaction(conn):
         conn.execute(f"DROP TABLE IF EXISTS {table}")
         if columns:
-            conn.execute(
-                f"CREATE TABLE {table} ({', '.join(f'{c} {types[c]}' for c in columns)})"
+            defs = ", ".join(
+                f"{q} {types[c]}" for q, c in zip(quoted, columns, strict=True)
             )
+            conn.execute(f"CREATE TABLE {table} ({defs})")
             marks = ", ".join("?" for _ in columns)
             conn.executemany(
-                f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({marks})",  # validated names
-                [
-                    tuple(
-                        json.dumps(v) if _is_json(v := r.get(c)) else v for c in columns
-                    )
-                    for r in rows
-                ],
+                f"INSERT INTO {table} ({', '.join(quoted)}) VALUES ({marks})",  # validated names
+                values,
             )
         conn.execute(
             "INSERT OR REPLACE INTO res_index (name, description, n_rows, json_columns) "
@@ -333,9 +377,8 @@ def read_result_tables(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any
         if n_rows == 0:
             tables[name] = []
             continue
-        cursor = conn.execute(
-            f"SELECT * FROM res_{_ident(name, 'name')} ORDER BY rowid"
-        )  # validated name
+        table = _quote(f"res_{_ident(name, 'name')}", "result table")
+        cursor = conn.execute(f"SELECT * FROM {table} ORDER BY rowid")  # validated name
         columns = [d[0] for d in cursor.description]
         decode = set(json.loads(json_columns))
         tables[name] = [
