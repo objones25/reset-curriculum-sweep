@@ -1,0 +1,262 @@
+"""Source A: the W&B project's runs and histories, read-only, into the results store.
+
+`ingest` talks to a `RunsClient`; only `WandbClient` imports wandb, so everything else runs
+against a fake. Network calls run on a bounded thread pool and every SQLite write stays on the
+calling thread (a connection is not shared across threads).
+"""
+
+import random
+import sqlite3
+import time
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+import requests
+from wandb.errors import CommError
+
+from resetsweep.results.records import (
+    RunKind,
+    infer_ladder,
+    parse_curve,
+    parse_run,
+    run_kind,
+)
+from resetsweep.results.store import (
+    finished_ids_with_curves,
+    replace_curve,
+    replace_progress,
+    upsert_runs,
+    write_snapshot,
+)
+
+# The sweep's code at launch; `sweep_meta.json` may say otherwise (a later task reads it).
+CODE_COMMIT = "827bf3e79a45faae0716135d93482f817b963e83"
+_LIST_PAGE_SIZE = 500
+# wandb 0.31.2 turns requests.HTTPError and wandb-core failures into CommError
+# (wandb/apis/normalize.py:21-60); requests errors and TimeoutError are the raw transport faults.
+_TRANSIENT = (CommError, requests.exceptions.RequestException, TimeoutError)
+
+
+class RunsClient(Protocol):
+    def list_runs(self, project: str, group: str) -> Iterable[Mapping[str, Any]]:
+        """Payload dicts (id, name, state, job_type, created_at, config, summary), no history."""
+        ...
+
+    def history(self, project: str, wandb_id: str) -> list[dict[str, Any]]: ...
+
+
+@dataclass(frozen=True)
+class IngestSummary:
+    listed: int
+    fetched_history: int
+    skipped: int
+    by_kind: Mapping[str, int]
+
+
+# --- the real client --------------------------------------------------------------------------
+
+
+class WandbClient:
+    """Read-only W&B public API. The key is held privately and scrubbed from any error text."""
+
+    def __init__(
+        self, api_key: str, *, base_url: str, timeout_s: float = 120.0
+    ) -> None:
+        if not api_key:
+            raise ValueError("api_key is empty")
+        self._api_key = api_key
+        self._base_url = base_url
+        self._timeout_s = timeout_s
+        self._api: Any = None
+
+    def __repr__(self) -> str:
+        return f"WandbClient(base_url={self._base_url!r})"
+
+    __str__ = __repr__
+
+    def _scrubbed[T](self, call: Callable[[], T]) -> T:
+        try:
+            return call()
+        except Exception as exc:
+            if not self._leaks_key(exc):
+                raise
+            # Same retry class, key removed, no chained original (its text holds the key).
+            message = str(exc).replace(self._api_key, "***")
+            if isinstance(exc, CommError):
+                raise CommError(message) from None
+            if isinstance(exc, requests.exceptions.RequestException):
+                raise requests.exceptions.RequestException(message) from None
+            if isinstance(exc, TimeoutError):
+                raise TimeoutError(message) from None
+            raise RuntimeError(f"{type(exc).__name__}: {message}") from None
+
+    def _leaks_key(self, exc: BaseException | None) -> bool:
+        for _ in range(10):  # bounded walk of the cause chain
+            if exc is None:
+                return False
+            if self._api_key in str(exc) or self._api_key in repr(exc):
+                return True
+            exc = exc.__cause__ or exc.__context__
+        return True  # a chain this long is not worth inspecting; treat as leaking
+
+    def _connect(self) -> Any:
+        if self._api is None:
+            import wandb
+
+            # `timeout` is typed int | None in wandb 0.31.2 (apis/public/api.py:116).
+            self._api = wandb.Api(
+                api_key=self._api_key,
+                overrides={"base_url": self._base_url},
+                timeout=int(self._timeout_s),
+            )
+        return self._api
+
+    def list_runs(self, project: str, group: str) -> list[Mapping[str, Any]]:
+        def call() -> list[Mapping[str, Any]]:
+            runs = self._connect().runs(
+                project, filters={"group": group}, per_page=_LIST_PAGE_SIZE
+            )
+            return [
+                {
+                    "id": run.id,
+                    "name": run.name,
+                    "state": run.state,
+                    "job_type": run.job_type,
+                    "created_at": run.created_at,
+                    "config": dict(run.config),
+                    "summary": dict(run.summary._json_dict),  # as the export did
+                }
+                for run in runs
+            ]
+
+        return self._scrubbed(call)
+
+    def history(self, project: str, wandb_id: str) -> list[dict[str, Any]]:
+        def call() -> list[dict[str, Any]]:
+            run = self._connect().run(f"{project}/{wandb_id}")
+            return [dict(row) for row in run.scan_history()]
+
+        return self._scrubbed(call)
+
+
+# --- ingest -----------------------------------------------------------------------------------
+
+
+def _with_retries[T](
+    call: Callable[[], T],
+    *,
+    key: str,
+    retries: int,
+    backoff_s: float,
+    sleep: Callable[[float], None],
+) -> T:
+    """`call()`, retried on transient errors up to `retries` times. Delay before retry n is
+    `backoff_s * 2**n * (0.5 + random())`, the random stream seeded by `key` so runs differ but
+    a rerun is reproducible."""
+    rng = random.Random(key)  # jitter, not security
+    for attempt in range(retries + 1):
+        try:
+            return call()
+        except _TRANSIENT:
+            if attempt == retries:
+                raise
+            sleep(backoff_s * 2**attempt * (0.5 + rng.random()))
+    raise AssertionError("unreachable: the loop returns or raises")
+
+
+def ingest(
+    conn: sqlite3.Connection,
+    client: RunsClient,
+    *,
+    project: str,
+    group: str,
+    now: Callable[[], str],
+    workers: int = 8,
+    retries: int = 4,
+    backoff_s: float = 2.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> IngestSummary:
+    """Fetch the group's runs into `conn`; resumable, and safe to rerun while the sweep runs.
+
+    Snapshot statuses are never authoritative here: the sweep's state files are applied by the
+    caller afterwards."""
+    if workers < 1 or retries < 0:
+        raise ValueError(
+            f"need workers >= 1 and retries >= 0, got {workers}, {retries}"
+        )
+
+    def fetch(wandb_id: str) -> list[dict[str, Any]]:
+        return _with_retries(
+            lambda: client.history(project, wandb_id),
+            key=wandb_id,
+            retries=retries,
+            backoff_s=backoff_s,
+            sleep=sleep,
+        )
+
+    payloads = _with_retries(
+        lambda: [dict(p) for p in client.list_runs(project, group)],
+        key=f"list:{group}",
+        retries=retries,
+        backoff_s=backoff_s,
+        sleep=sleep,
+    )
+    kinds: dict[str, RunKind] = {
+        p["id"]: run_kind(p.get("config") or {}, p.get("job_type")) for p in payloads
+    }
+    sweep_budgets = [
+        p["config"]["step_budget"] for p in payloads if kinds[p["id"]] == "sweep"
+    ]
+    ladder = infer_ladder(sweep_budgets) if sweep_budgets else None
+
+    # Read before upserting: a run that finished since the last ingest is stored as "running"
+    # until the new record lands, and must not count as done.
+    done = finished_ids_with_curves(conn)
+    upsert_runs(conn, [parse_run(p, ladder=ladder) for p in payloads])
+
+    sweep_run = next((p for p in payloads if kinds[p["id"]] == "sweep_summary"), None)
+    curve_payloads = {
+        p["id"]: p
+        for p in payloads
+        if kinds[p["id"]] != "sweep_summary" and p["id"] not in done
+    }
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures: dict[Future[list[dict[str, Any]]], str] = {
+            pool.submit(fetch, wandb_id): wandb_id for wandb_id in curve_payloads
+        }
+        if sweep_run is not None:
+            futures[pool.submit(fetch, sweep_run["id"])] = sweep_run["id"]
+        try:
+            for future in as_completed(futures):
+                wandb_id, rows = futures[future], future.result()
+                if sweep_run is not None and wandb_id == sweep_run["id"]:
+                    replace_progress(conn, rows)
+                    continue
+                full = {**curve_payloads[wandb_id], "history": rows}
+                # Re-parse with the history so `auc_verified` can be computed.
+                upsert_runs(conn, [parse_run(full, ladder=ladder)])
+                replace_curve(conn, wandb_id, parse_curve(full))
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+
+    by_kind: dict[str, int] = dict(Counter(kinds.values()))
+    write_snapshot(
+        conn,
+        group=group,
+        taken_at=now(),
+        sweep_finished=sweep_run is not None and sweep_run["state"] != "running",
+        statuses_authoritative=False,
+        code_commit=CODE_COMMIT,
+        counts=by_kind,
+    )
+    return IngestSummary(
+        listed=len(payloads),
+        fetched_history=len(curve_payloads),
+        skipped=len(payloads) - len(curve_payloads) - (sweep_run is not None),
+        by_kind=by_kind,
+    )

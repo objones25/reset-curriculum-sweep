@@ -1,0 +1,319 @@
+import copy
+import logging
+import os
+import sqlite3
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fixtures.payloads import (
+    final_round_payload,
+    int_valued_kw_payload,
+    rung0_payload,
+    rung0_payload_with_history,
+    running_payload,
+    sweep_summary_payload,
+    tuning_payload,
+)
+
+from resetsweep.results.store import (
+    connect,
+    finished_ids_with_curves,
+    read_progress,
+    read_runs,
+)
+from resetsweep.results.wandb_source import IngestSummary, WandbClient, ingest
+
+PROJECT = "objones25/reset-curriculum-sweep"
+GROUP = "sweep-20261126-044842"
+_HISTORY = rung0_payload_with_history()["history"]
+_PROGRESS = [{"_step": 0, "jobs_done": 1}, {"_step": 1, "jobs_done": 2.0}]
+
+
+class FakeClient:
+    """Serves payloads; `fail` maps a run id to the exceptions raised, in order, before it
+    answers."""
+
+    def __init__(self, payloads: Iterable[Mapping[str, Any]]) -> None:
+        self.payloads = [copy.deepcopy(dict(p)) for p in payloads]
+        self.fail: dict[str, list[BaseException]] = {}
+        self.history_calls: list[str] = []
+
+    def list_runs(self, project: str, group: str) -> Iterable[Mapping[str, Any]]:
+        assert (project, group) == (PROJECT, GROUP)
+        return list(self.payloads)
+
+    def history(self, project: str, wandb_id: str) -> list[dict[str, Any]]:
+        self.history_calls.append(wandb_id)
+        errors = self.fail.get(wandb_id)
+        if errors:
+            raise errors.pop(0)
+        if wandb_id == "p8remenq":
+            return copy.deepcopy(_PROGRESS)
+        return copy.deepcopy(_HISTORY)
+
+
+def _all_payloads(*, running: bool = True) -> list[dict[str, Any]]:
+    out = [
+        rung0_payload(),
+        int_valued_kw_payload(),
+        final_round_payload(),
+        tuning_payload(),
+        sweep_summary_payload(),
+    ]
+    if running:
+        out.append(running_payload())
+    return out
+
+
+def _ladder() -> list[dict[str, Any]]:
+    """Runs at all three budgets: `infer_ladder` needs the whole ladder."""
+    return [rung0_payload(), int_valued_kw_payload(), final_round_payload()]
+
+
+def _ingest(
+    conn: sqlite3.Connection,
+    client: FakeClient,
+    sleeps: list[float] | None = None,
+    **kwargs: Any,
+) -> IngestSummary:
+    record: Callable[[float], None] = (sleeps if sleeps is not None else []).append
+    return ingest(
+        conn,
+        client,
+        project=PROJECT,
+        group=GROUP,
+        now=lambda: "2026-11-27T00:00:00Z",
+        sleep=record,
+        **kwargs,
+    )
+
+
+def _count(conn: sqlite3.Connection, table: str) -> int:
+    return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[
+        0
+    ]  # test table names
+
+
+def test_ingest_stores_every_listed_run_and_curve(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    summary = _ingest(conn, FakeClient(_all_payloads()))
+    assert summary.listed == 6
+    assert dict(summary.by_kind) == {"sweep": 4, "tuning": 1, "sweep_summary": 1}
+    assert summary.fetched_history == 5
+    assert summary.skipped == 0
+    assert len(read_runs(conn, kind="sweep")) == 4
+    assert len(read_runs(conn, kind="tuning")) == 1
+    assert _count(conn, "runs") == 6
+    assert _count(conn, "curve_points") == 5 * 21
+    assert read_progress(conn) == [(0, "jobs_done", 1.0), (1, "jobs_done", 2.0)]
+
+
+def test_rounds_use_the_ladder_inferred_from_sweep_runs(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    _ingest(conn, FakeClient(_all_payloads()))
+    rounds = {r.step_budget: r.round for r in read_runs(conn, kind="sweep")}
+    assert rounds == {8071729: 0, 24215187: 1, 72645561: 2}
+
+
+def test_rerun_fetches_history_only_for_new_or_unfinished(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    _ingest(conn, FakeClient(_all_payloads()))
+    client = FakeClient(_all_payloads())
+    summary = _ingest(conn, client)
+    # the running run is refetched; the sweep-level run's progress is refetched too
+    assert sorted(client.history_calls) == sorted([running_payload()["id"], "p8remenq"])
+    assert summary.fetched_history == 1
+    assert summary.skipped == 4
+
+
+def test_running_run_refetched_and_updated_when_it_finishes(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    _ingest(conn, FakeClient(_all_payloads()))
+    assert finished_ids_with_curves(conn).isdisjoint({running_payload()["id"]})
+    done = running_payload()
+    done["state"] = "finished"
+    done["summary"] = rung0_payload()["summary"]
+    payloads = [*_all_payloads(running=False), done]
+    summary = _ingest(conn, FakeClient(payloads))
+    assert summary.fetched_history == 1
+    record = next(r for r in read_runs(conn) if r.wandb_id == done["id"])
+    assert (record.state, record.status, record.auc) == ("finished", "ok", 0.25)
+    assert done["id"] in finished_ids_with_curves(conn)
+    assert _count(conn, "curve_points") == 5 * 21
+
+
+def test_transient_error_is_retried_then_succeeds(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    client = FakeClient(_ladder())
+    rid = rung0_payload()["id"]
+    client.fail[rid] = [TimeoutError("slow"), TimeoutError("slow")]
+    sleeps: list[float] = []
+    summary = _ingest(conn, client, sleeps, backoff_s=2.0)
+    assert summary.fetched_history == 3
+    assert len(sleeps) == 2
+    # delay = backoff_s * 2**attempt * (0.5 + jitter in [0, 1))
+    assert 1.0 <= sleeps[0] < 3.0
+    assert 2.0 <= sleeps[1] < 6.0
+    assert _count(conn, "curve_points") == 3 * 21
+
+
+def test_retry_delays_are_deterministic_per_run(tmp_path: Path) -> None:
+    runs: list[list[float]] = []
+    for name in ("a.sqlite", "b.sqlite"):
+        client = FakeClient(_ladder())
+        client.fail[rung0_payload()["id"]] = [TimeoutError("x"), TimeoutError("x")]
+        sleeps: list[float] = []
+        _ingest(connect(tmp_path / name), client, sleeps)
+        runs.append(sleeps)
+    assert runs[0] == runs[1]
+
+
+def test_persistent_error_fails_without_partial_duplicates(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    payloads = [*_ladder(), running_payload()]
+    client = FakeClient(payloads)
+    bad = running_payload()["id"]
+    client.fail[bad] = [TimeoutError("down")] * 10
+    sleeps: list[float] = []
+    with pytest.raises(TimeoutError):
+        _ingest(conn, client, sleeps, retries=3, workers=1)
+    assert len(sleeps) == 3  # bounded: `retries` retries, then the error propagates
+    assert _count(conn, "runs") == 4  # records were written before history was fetched
+    # rerun after the fault clears completes with no duplicate rows
+    client.fail.clear()
+    _ingest(conn, client)
+    assert _count(conn, "runs") == 4
+    assert _count(conn, "curve_points") == 4 * 21
+    ids = conn.execute(
+        "SELECT wandb_id, COUNT(*) FROM curve_points GROUP BY wandb_id"
+    ).fetchall()
+    assert {n for _, n in ids} == {21}
+
+
+def test_non_transient_error_is_not_retried(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    client = FakeClient(_ladder())
+    client.fail[rung0_payload()["id"]] = [KeyError("boom")]
+    sleeps: list[float] = []
+    with pytest.raises(KeyError):
+        _ingest(conn, client, sleeps)
+    assert sleeps == []
+    assert client.history_calls.count(rung0_payload()["id"]) == 1
+
+
+@pytest.mark.parametrize("sweep_state", ["running", "finished"])
+def test_snapshot_marks_provisional_while_sweep_run_is_running(
+    tmp_path: Path, sweep_state: str
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    sweep = sweep_summary_payload()
+    sweep["state"] = sweep_state
+    _ingest(conn, FakeClient([*_ladder(), sweep]))
+    row = conn.execute(
+        "SELECT grp, taken_at, sweep_finished, statuses_authoritative, code_commit, counts "
+        "FROM snapshot"
+    ).fetchone()
+    assert row[0] == GROUP
+    assert row[1] == "2026-11-27T00:00:00Z"
+    assert row[2] == int(sweep_state != "running")
+    assert row[3] == 0
+    assert row[4] == "827bf3e79a45faae0716135d93482f817b963e83"
+    assert row[5] == '{"sweep": 3, "sweep_summary": 1}'
+
+
+def test_snapshot_is_unfinished_without_a_sweep_level_run(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    _ingest(conn, FakeClient(_ladder()))
+    assert conn.execute("SELECT sweep_finished FROM snapshot").fetchone()[0] == 0
+    assert read_progress(conn) == []
+
+
+def test_workers_are_bounded(tmp_path: Path) -> None:
+    import threading
+
+    live = 0
+    peak = 0
+    lock = threading.Lock()
+    gate = threading.Event()
+
+    class Slow(FakeClient):
+        def history(self, project: str, wandb_id: str) -> list[dict[str, Any]]:
+            nonlocal live, peak
+            with lock:
+                live += 1
+                peak = max(peak, live)
+            gate.wait(0.05)
+            with lock:
+                live -= 1
+            return super().history(project, wandb_id)
+
+    _ingest(connect(tmp_path / "s.sqlite"), Slow(_all_payloads()), workers=2)
+    assert peak <= 2
+
+
+# --- WandbClient ------------------------------------------------------------------------------
+
+_KEY = "SECRET-KEY-123"
+
+
+class _LeakyApi:
+    """A fake `wandb.Api` that fails and echoes its key in the message, the worst case."""
+
+    def __init__(self, *, api_key: str, **_: Any) -> None:
+        self.api_key = api_key
+
+    def runs(self, *_: Any, **__: Any) -> Any:
+        from wandb.errors import CommError
+
+        raise CommError(f"auth failed for key {self.api_key}")
+
+
+def test_api_key_never_in_error_text(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import wandb
+
+    monkeypatch.setattr(wandb, "Api", _LeakyApi)
+    client = WandbClient(_KEY, base_url="https://example.invalid", timeout_s=5)
+    with caplog.at_level(logging.DEBUG), pytest.raises(Exception) as info:
+        client.list_runs(PROJECT, GROUP)
+    assert _KEY not in str(info.value)
+    assert _KEY not in repr(info.value)
+    assert _KEY not in caplog.text
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__
+
+
+def test_wandb_client_repr_hides_the_key() -> None:
+    client = WandbClient(_KEY, base_url="https://example.invalid")
+    assert _KEY not in repr(client)
+    assert _KEY not in str(client)
+
+
+@pytest.mark.network
+@pytest.mark.skipif(
+    os.environ.get("RESETSWEEP_NETWORK_TESTS") != "1",
+    reason="set RESETSWEEP_NETWORK_TESTS=1 (reads the real W&B group)",
+)
+def test_lists_one_page_of_the_real_group() -> None:
+    from itertools import islice
+
+    from resetsweep.launch.env_file import load_secrets
+
+    secrets = load_secrets(Path(".env"))
+    client = WandbClient(
+        secrets.wandb_api_key, base_url="https://api.forge.coreweave.com"
+    )
+    first = list(islice(client.list_runs(PROJECT, GROUP), 1))
+    assert first
+    assert {
+        "id",
+        "name",
+        "state",
+        "job_type",
+        "created_at",
+        "config",
+        "summary",
+    } <= set(first[0])

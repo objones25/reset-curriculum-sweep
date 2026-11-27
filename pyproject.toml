@@ -28,7 +28,11 @@ testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers"]
 xfail_strict = true
 filterwarnings = ["error"]
-markers = ["gpu: needs CUDA", "slow: > 10 s"]
+markers = [
+    "gpu: needs CUDA",
+    "slow: > 10 s",
+    "network: reads the real W&B project (needs RESETSWEEP_NETWORK_TESTS=1)",
+]
 
 [dependency-groups]
 dev = [
