@@ -30,7 +30,7 @@ The analysis reuses `resetsweep.sweep.stats`, so its numbers match the sweep's o
   - Never average or rank results from different rounds together.
 - **Run kinds:**
   - Tuning run ⇔ `config.eval_every_steps == config.step_budget`.
-  - Sweep run ⇔ `config.step_budget == 20 * config.eval_every_steps`.
+  - Sweep run ⇔ `config.step_budget // 20 == config.eval_every_steps` (main.py:1065).
   - The sweep-level run ⇔ `job_type == "sweep"`.
   - Anything else raises `UnknownRunKind`.
 - **Seeds and statuses:**
