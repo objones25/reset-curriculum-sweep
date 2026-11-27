@@ -14,7 +14,8 @@ Pure functions over `RunRecord`s and plain rows; no I/O. Rules (design spec sect
   scored on its own ok seeds, and compared with `uniform` pairwise (see `leaderboards`).
 - Verdicts: an exact two-sided permutation test on the difference of means of the arm's and
   `uniform`'s k values, k >= 3, Benjamini-Hochberg adjusted within the group (one family =
-  every tested arm of the group at that round against the group's `uniform`), rejected at
+  every tested arm of the group at that round against the group's `uniform`; an arm that is
+  all zeros against an all-zero `uniform` is "no signal" and is not tested), rejected at
   q = 0.10.
 """
 
@@ -299,6 +300,11 @@ def _compare_with_uniform(
             e["verdict"] = VERDICT_ONE_SEED
         elif k < MIN_SEEDS_VERDICT:
             e["verdict"] = VERDICT_TOO_FEW_SEEDS
+        elif all(v == 0.0 for v in (*a, *b)):
+            # Nothing to test: the p-value is 1 by construction, and the arm stays out of
+            # the BH family so it cannot dilute the arms that were tested.
+            e["p_perm"] = 1.0
+            e["verdict"] = VERDICT_NO_SIGNAL
         else:
             e["p_perm"] = permutation_p(a, b)
             tested.append(e)
@@ -307,9 +313,7 @@ def _compare_with_uniform(
     adjusted = bh_adjust([e["p_perm"] for e in tested])
     for e, p_bh in zip(tested, adjusted, strict=True):
         e["p_bh"] = p_bh
-        if all(v == 0.0 for v in (*e["aucs_k"], *e["uniform_aucs_k"])):
-            e["verdict"] = VERDICT_NO_SIGNAL
-        elif p_bh <= BH_Q:
+        if p_bh <= BH_Q:
             # The sign of the tested statistic; it cannot be 0 here (p would be 1).
             better = e["mean_diff_vs_uniform"] > 0
             e["verdict"] = VERDICT_BETTER if better else VERDICT_WORSE
@@ -403,7 +407,10 @@ def _group_board(
         _compare_with_uniform(pairs, anchors[0], round=round)
     else:
         flags.append(FLAG_ANCHORLESS)
-    if max(e["k"] for e, _ in pairs) < MIN_COMMON_SEEDS:
+    # uniform's own row carries its seed count, not a compared k: leave it out when there
+    # is an arm to compare.
+    compared = [e["k"] for e, _ in pairs if not (anchors and e is anchors[0][0])]
+    if max(compared or [e["k"] for e, _ in pairs]) < MIN_COMMON_SEEDS:
         flags.append(FLAG_INSUFFICIENT_SEEDS)
     _sort_group(pairs, round)
     entries = [e for e, _ in pairs]
@@ -441,7 +448,8 @@ def leaderboards(
 
     `normalised` maps `uniform`'s `iqm_k` to 0 and the best `iqm_k` to 1. It is None in a
     group flagged `anchorless` (no `uniform` among the members) or `unscaled` (no arm beats
-    `uniform`); `insufficient_seeds` flags a group where no row has k >= 2.
+    `uniform`); `insufficient_seeds` flags a group where no comparison has k >= 2
+    (`uniform`'s own row does not count unless it is the only row).
 
     Against `uniform`, for every other arm of an anchored group: `raw_diff_vs_uniform`
     (`iqm_k` minus uniform's `iqm_k`), `mean_diff_vs_uniform` (over the k compared values:
@@ -450,11 +458,15 @@ def leaderboards(
     - ``"1 seed — no verdict"`` when k = 1;
     - ``"fewer than 3 seeds — no verdict"`` when k = 2, at every round: 2 against 2 has a
       smallest exact p of 2/6, so the test could never reject;
-    - otherwise `p_perm` (exact two-sided permutation test) and `p_bh` (BH over the group's
-      tested arms at the round) are set, and the verdict is ``"no signal"`` when every value
-      on both sides is 0 (the arm stays in the family with p = 1), ``"better"``/``"worse"``
-      when ``p_bh <= 0.10`` by the sign of the difference of means, else
-      ``"no clear difference"``. Untested arms are not in the family.
+    - ``"no signal"`` when k >= 3 and every value on both sides is 0: no test is performed,
+      `p_perm` is shown as 1.0 and `p_bh` stays None;
+    - otherwise `p_perm` (exact two-sided permutation test) and `p_bh` are set, and the
+      verdict is ``"better"``/``"worse"`` when ``p_bh <= 0.10`` by the sign of the
+      difference of means, else ``"no clear difference"``.
+
+    The BH family is the group's tested arms at the round: every arm compared with `uniform`
+    on k >= 3 seeds where some value is non-zero (`inverted` controls included). Arms with
+    a no-verdict label or ``"no signal"`` are not in it.
 
     `statuses` says whether the rows' `status` comes from the sweep's state.
 
@@ -485,6 +497,8 @@ def leaderboards(
 def _differs(ours: float | None, theirs: float | None) -> bool:
     if ours is None or theirs is None:
         return ours is not theirs
+    if not (math.isfinite(ours) and math.isfinite(theirs)):
+        return True  # NaN compares False with everything; never a match
     return abs(ours - theirs) > CROSS_CHECK_TOLERANCE
 
 
@@ -504,7 +518,7 @@ def _check_group(
         problems.append(
             f"group {label}: order differs: leaderboard {our_arms}, report {their_arms}"
         )
-    if "common_seeds" in theirs and ours[0]["k"] != theirs["common_seeds"]:
+    if ours[0]["k"] != theirs["common_seeds"]:
         problems.append(
             f"group {label}: common_seeds differs: leaderboard k {ours[0]['k']}, "
             f"report {theirs['common_seeds']}"
@@ -531,7 +545,8 @@ def cross_check(
 ) -> list[str]:
     """Mismatches between one round's leaderboard and the sweep's `report.json`
     (`report.build_report`): the round, the groups, and per group the arm set, the order, the
-    common seed count, and each arm's `iqm_auc` and `normalised` to 1e-12. Empty = match.
+    common seed count, and each arm's `iqm_auc` and `normalised` to 1e-12 (a NaN or infinite
+    value on either side is a mismatch). Empty = match.
     Only the final-round leaderboard follows the report's membership and k; a round-0 or
     round-1 leaderboard matches a report ranked there only when every arm with results at
     that round is live and has the same number of ok seeds."""

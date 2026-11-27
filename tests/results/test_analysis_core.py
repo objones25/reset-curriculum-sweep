@@ -584,10 +584,30 @@ def test_all_zero_both_sides_is_no_signal():
     board = _board(runs)
     row = board["maze/visited/-"]
     assert row["verdict"] == "no signal"
-    assert row["p_perm"] == 1.0  # still a member of the family
+    assert row["p_perm"] == 1.0  # shown, but no test was performed
+    assert row["p_bh"] is None  # so it is not in the BH family
     assert row["prob_improvement"] == 0.5
-    assert board["maze/walk/rnd"]["p_bh"] == pytest.approx(4 / 252)
+    assert board["maze/walk/rnd"]["p_bh"] == pytest.approx(2 / 252)
     assert board["maze/walk/rnd"]["verdict"] == "better"
+
+
+def test_no_signal_arms_do_not_enlarge_the_bh_family():
+    uniform = _seeds(UNIFORM, [0.0] * 5)
+    separated = _seeds("walk/rnd", [0.5, 0.6, 0.7, 0.8, 0.9])
+    alone = _board([*uniform, *separated])["maze/walk/rnd"]
+    crowded = _board(
+        [
+            *uniform,
+            *separated,
+            *_seeds("visited/-", [0.0] * 5),
+            *_seeds("ball/rnd", [0.0] * 5),
+        ]
+    )
+    assert crowded["maze/walk/rnd"]["p_bh"] == alone["p_bh"] == pytest.approx(2 / 252)
+    for arm in ("maze/visited/-", "maze/ball/rnd"):
+        assert crowded[arm]["verdict"] == "no signal"
+        assert crowded[arm]["p_perm"] == 1.0
+        assert crowded[arm]["p_bh"] is None
 
 
 def test_zero_arm_against_nonzero_uniform_is_not_no_signal():
@@ -765,6 +785,29 @@ def test_early_round_bh_family_is_the_groups_tested_arms():
     assert board["maze/visited/-"]["verdict"] == "no clear difference"
     assert board["maze/ball/rnd"]["p_bh"] == 1.0
     assert board["maze/walk/rnd"]["p_bh"] is None
+
+
+def test_early_round_uniforms_own_seed_count_is_not_a_compared_k():
+    # Uniform has three ok seeds, every other arm one: no comparison has k >= 2.
+    runs = [
+        *_seeds(UNIFORM, [0.1, 0.2, 0.3], round=1),
+        *_seeds("visited/-", [0.5], round=1),
+        *_seeds("walk/rnd", [0.6], round=1),
+    ]
+    board = _board(runs, round=1)
+    assert board["maze/uniform/-"]["k"] == 3
+    assert board["maze/visited/-"]["k"] == 1
+    for row in board.values():
+        assert row["group_flags"] == ["insufficient_seeds"]
+
+
+def test_early_round_one_compared_arm_with_two_seeds_clears_the_flag():
+    runs = [
+        *_seeds(UNIFORM, [0.1, 0.2, 0.3], round=1),
+        *_seeds("visited/-", [0.5], round=1),
+        *_seeds("walk/rnd", [0.6, 0.7], round=1),
+    ]
+    assert _board(runs, round=1)["maze/visited/-"]["group_flags"] == []
 
 
 def test_early_round_insufficient_seeds_only_when_no_row_has_two():
@@ -1200,3 +1243,29 @@ def test_cross_check_reports_common_seed_mismatch():
     _maze(report)["common_seeds"] = 5
     (problem,) = cross_check(rows, report)
     assert "common_seeds" in problem
+
+
+@pytest.mark.parametrize("field", ["iqm_auc", "normalised"])
+@pytest.mark.parametrize("bad", [math.nan, math.inf])
+def test_cross_check_reports_a_non_finite_report_value(field: str, bad: float):
+    rows, report = _matching_pair()
+    arm = _maze(report)["arms"][-1]
+    arm[field] = bad
+    (problem,) = cross_check(rows, report)
+    assert field in problem
+    assert arm["label"] in problem
+
+
+def test_cross_check_reports_a_non_finite_leaderboard_value():
+    rows, report = _matching_pair()
+    row = next(r for r in rows if r["group"] == "maze" and r["rank"] == 4)
+    row["iqm_k"] = math.nan
+    (problem,) = cross_check(rows, report)
+    assert "iqm_auc" in problem
+
+
+def test_cross_check_requires_the_reports_common_seeds():
+    rows, report = _matching_pair()
+    del _maze(report)["common_seeds"]
+    with pytest.raises(KeyError, match="common_seeds"):
+        cross_check(rows, report)
