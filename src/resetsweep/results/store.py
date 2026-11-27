@@ -318,6 +318,25 @@ def write_snapshot(
         )
 
 
+def read_snapshot(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    """The snapshot row as `write_snapshot` took it (`group`, `taken_at`, `sweep_finished`,
+    `statuses_authoritative`, `code_commit`, `counts`), or None before the first ingest."""
+    row = conn.execute(
+        "SELECT grp, taken_at, sweep_finished, statuses_authoritative, code_commit, counts "
+        "FROM snapshot WHERE id = 1"
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "group": row[0],
+        "taken_at": row[1],
+        "sweep_finished": bool(row[2]),
+        "statuses_authoritative": bool(row[3]),
+        "code_commit": row[4],
+        "counts": json.loads(row[5]),
+    }
+
+
 def _progress_rows(rows: Sequence[Mapping[str, Any]]) -> list[tuple[int, str, float]]:
     out: list[tuple[int, str, float]] = []
     for row in rows:

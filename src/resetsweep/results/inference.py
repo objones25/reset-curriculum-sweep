@@ -22,6 +22,10 @@ _TIE_TOL = 1e-12
 _FIELDS = ("arm", "uniform", "best")
 
 
+class BootstrapUndefined(ValueError):
+    """Too many resamples had no value for the interval to mean anything."""
+
+
 @dataclass(frozen=True)
 class GroupSample:
     """Final scores of one group (task / rung) for an arm and for the two normalisation anchors."""
@@ -141,8 +145,9 @@ def hierarchical_bootstrap_ci(
     replacement and (4) applies `stat`. A resample where every group was skipped has no value and
     is left out of the percentiles.
 
-    Raises `ValueError` if more than half of all ``n_boot * n_groups`` group-resamples were
-    skipped, since the interval would then describe only the lucky resamples.
+    Raises `BootstrapUndefined` (a `ValueError`) if more than half of all
+    ``n_boot * n_groups`` group-resamples were skipped, since the interval would then describe
+    only the lucky resamples.
     """
     _check_boot_args(n_boot, alpha)
     if not groups:
@@ -172,7 +177,7 @@ def hierarchical_bootstrap_ci(
         pool = np.array(normed)
         values.append(float(stat(pool[rng.integers(pool.size, size=pool.size)])))
     if skipped > 0.5 * n_boot * len(samples):
-        raise ValueError(
+        raise BootstrapUndefined(
             f"{skipped} of {n_boot * len(samples)} group-resamples skipped "
             "(uniform and best coincide); the CI would be meaningless"
         )
