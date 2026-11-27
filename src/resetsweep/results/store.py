@@ -279,7 +279,8 @@ def replace_progress(
     conn: sqlite3.Connection, rows: Sequence[Mapping[str, Any]]
 ) -> None:
     """Replace `sweep_progress` with W&B history rows, one (step, key, value) row per numeric
-    value. The step is the row's `_step`; None, bool and non-numeric values are skipped."""
+    value. The step is the row's `_step`; None, bool and non-numeric values are skipped. NaN is
+    stored as NULL, inf is kept, and a duplicate (step, key) aborts the whole replace."""
     values = _progress_rows(rows)  # before any write: a bad row leaves the old table
     with _transaction(conn):
         conn.execute("DELETE FROM sweep_progress")

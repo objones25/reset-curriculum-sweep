@@ -326,7 +326,7 @@ def test_failed_rewrite_keeps_previous_table_and_index(tmp_path: Path) -> None:
     ]
 
 
-def test_failure_during_ddl_or_insert_rolls_back(tmp_path: Path) -> None:
+def test_invalid_column_name_is_rejected_before_any_write(tmp_path: Path) -> None:
     c = _db(tmp_path)
     write_result_table(c, "u", [{"a": 1}], description="old")
     with pytest.raises(ValueError):
@@ -340,3 +340,30 @@ def test_reserved_word_and_digit_columns_work(tmp_path: Path) -> None:
     c = _db(tmp_path)
     write_result_table(c, "kw", rows, description="reserved")
     assert read_result_tables(c) == {"kw": rows}
+
+
+def test_failure_inside_the_transaction_rolls_back_ddl(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    write_result_table(c, "u", [{"a": 1}, {"a": 2}], description="old")
+    # 2**70 passes validation and fails at bind time, after DROP and CREATE ran.
+    with pytest.raises(OverflowError):
+        write_result_table(c, "u", [{"a": 2**70}], description="new")
+    assert not c.in_transaction
+    assert read_result_tables(c) == {"u": [{"a": 1}, {"a": 2}]}
+    assert c.execute("select n_rows, description from res_index").fetchall() == [
+        (2, "old")
+    ]
+
+
+def test_progress_failure_inside_the_transaction_keeps_old_rows(
+    tmp_path: Path,
+) -> None:
+    c = _db(tmp_path)
+    replace_progress(c, [{"_step": 0, "spent_usd": 1.0}])
+    # The duplicate (step, key) hits the primary key after the DELETE ran.
+    with pytest.raises(sqlite3.IntegrityError):
+        replace_progress(
+            c, [{"_step": 5, "spent_usd": 2.0}, {"_step": 5, "spent_usd": 3.0}]
+        )
+    assert not c.in_transaction
+    assert read_progress(c) == [(0, "spent_usd", 1.0)]
