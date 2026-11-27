@@ -5,6 +5,7 @@ against a fake. Network calls run on a bounded thread pool and every SQLite writ
 calling thread (a connection is not shared across threads).
 """
 
+import dataclasses
 import random
 import sqlite3
 import time
@@ -117,7 +118,10 @@ class WandbClient:
     def list_runs(self, project: str, group: str) -> list[Mapping[str, Any]]:
         def call() -> list[Mapping[str, Any]]:
             runs = self._connect().runs(
-                project, filters={"group": group}, per_page=_LIST_PAGE_SIZE
+                project,
+                filters={"group": group},
+                per_page=_LIST_PAGE_SIZE,
+                lazy=False,  # full config/summary come with each page (runs.py:134-137, 206-208)
             )
             return [
                 {
@@ -140,6 +144,10 @@ class WandbClient:
             return [dict(row) for row in run.scan_history()]
 
         return self._scrubbed(call)
+
+
+def _as_bool(value: int | None) -> bool | None:
+    return None if value is None else bool(value)
 
 
 # --- ingest -----------------------------------------------------------------------------------
@@ -212,17 +220,31 @@ def ingest(
     ]
     ladder = infer_ladder(sweep_budgets) if sweep_budgets else None
 
-    # Read before upserting: a run that finished since the last ingest is stored as "running"
-    # until the new record lands, and must not count as done.
     done = finished_ids_with_curves(conn)
-    upsert_runs(conn, [parse_run(p, ladder=ladder) for p in payloads])
-
     sweep_run = next((p for p in payloads if kinds[p["id"]] == "sweep_summary"), None)
     curve_payloads = {
         p["id"]: p
         for p in payloads
         if kinds[p["id"]] != "sweep_summary" and p["id"] not in done
     }
+    # A run that needs history is written only once its history has arrived (record and curve
+    # together): a non-running record committed ahead of a failed fetch would make the next
+    # ingest treat the run as done while it still has a stale partial curve. The others have no
+    # history in hand, so they keep the `auc_verified` computed when they were fetched.
+    stored_verified = dict(conn.execute("SELECT wandb_id, auc_verified FROM runs"))
+    upsert_runs(
+        conn,
+        [
+            dataclasses.replace(
+                parse_run(p, ladder=ladder),
+                auc_verified=None
+                if p["id"] not in stored_verified
+                else _as_bool(stored_verified[p["id"]]),
+            )
+            for p in payloads
+            if p["id"] not in curve_payloads
+        ],
+    )
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures: dict[Future[list[dict[str, Any]]], str] = {
             pool.submit(fetch, wandb_id): wandb_id for wandb_id in curve_payloads
@@ -236,9 +258,12 @@ def ingest(
                     replace_progress(conn, rows)
                     continue
                 full = {**curve_payloads[wandb_id], "history": rows}
-                # Re-parse with the history so `auc_verified` can be computed.
-                upsert_runs(conn, [parse_run(full, ladder=ladder)])
-                replace_curve(conn, wandb_id, parse_curve(full))
+                record = parse_run(
+                    full, ladder=ladder
+                )  # with history: `auc_verified` set
+                points = parse_curve(full)  # parse before any write
+                upsert_runs(conn, [record])  # the curve's foreign key needs the row
+                replace_curve(conn, wandb_id, points)
         except BaseException:
             for future in futures:
                 future.cancel()

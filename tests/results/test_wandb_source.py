@@ -180,7 +180,9 @@ def test_persistent_error_fails_without_partial_duplicates(tmp_path: Path) -> No
     with pytest.raises(TimeoutError):
         _ingest(conn, client, sleeps, retries=3, workers=1)
     assert len(sleeps) == 3  # bounded: `retries` retries, then the error propagates
-    assert _count(conn, "runs") == 4  # records were written before history was fetched
+    assert (
+        _count(conn, "runs") == 3
+    )  # the failed run has no record until its history lands
     # rerun after the fault clears completes with no duplicate rows
     client.fail.clear()
     _ingest(conn, client)
@@ -190,6 +192,60 @@ def test_persistent_error_fails_without_partial_duplicates(tmp_path: Path) -> No
         "SELECT wandb_id, COUNT(*) FROM curve_points GROUP BY wandb_id"
     ).fetchall()
     assert {n for _, n in ids} == {21}
+
+
+def test_run_that_finishes_then_fails_its_fetch_is_refetched_next_time(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    rid = running_payload()["id"]
+    partial = _HISTORY[:10]  # 5 eval points so far
+
+    class Partial(FakeClient):
+        def history(self, project: str, wandb_id: str) -> list[dict[str, Any]]:
+            rows = super().history(project, wandb_id)
+            return partial if wandb_id == rid else rows
+
+    _ingest(conn, Partial([*_ladder(), running_payload()]))
+    assert conn.execute(
+        "SELECT COUNT(*) FROM curve_points WHERE wandb_id = ?", (rid,)
+    ).fetchone() == (5,)
+
+    done = running_payload()
+    done["state"] = "finished"
+    done["summary"] = rung0_payload()["summary"]
+    failing = FakeClient([*_ladder(), done])
+    failing.fail[rid] = [TimeoutError("down")] * 10
+    with pytest.raises(TimeoutError):
+        _ingest(conn, failing, retries=1, workers=1)
+
+    clean = FakeClient([*_ladder(), done])
+    _ingest(conn, clean)
+    assert rid in clean.history_calls
+    assert conn.execute(
+        "SELECT COUNT(*) FROM curve_points WHERE wandb_id = ?", (rid,)
+    ).fetchone() == (21,)
+    assert rid in finished_ids_with_curves(conn)
+
+
+def test_failed_fetch_commits_no_new_record_for_that_run(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    client = FakeClient([*_ladder(), running_payload()])
+    client.fail[running_payload()["id"]] = [TimeoutError("down")] * 10
+    with pytest.raises(TimeoutError):
+        _ingest(conn, client, retries=0, workers=1)
+    stored = {r.wandb_id for r in read_runs(conn, kind="sweep")}
+    assert running_payload()["id"] not in stored
+
+
+def test_rerun_keeps_auc_verified_of_skipped_runs(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    _ingest(conn, FakeClient(_all_payloads()))
+    first = {r.wandb_id: r.auc_verified for r in read_runs(conn)}
+    assert any(v is not None for v in first.values())
+    _ingest(conn, FakeClient(_all_payloads()))
+    second = {r.wandb_id: r.auc_verified for r in read_runs(conn)}
+    assert second == first
 
 
 def test_non_transient_error_is_not_retried(tmp_path: Path) -> None:
@@ -286,6 +342,27 @@ def test_api_key_never_in_error_text(
     assert info.value.__suppress_context__
 
 
+def test_list_runs_loads_full_data_with_the_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wandb
+
+    seen: dict[str, Any] = {}
+
+    class Api:
+        def __init__(self, **_: Any) -> None: ...
+
+        def runs(self, path: str, **kwargs: Any) -> list[Any]:
+            seen.update(kwargs)
+            return []
+
+    monkeypatch.setattr(wandb, "Api", Api)
+    WandbClient(_KEY, base_url="https://example.invalid").list_runs(PROJECT, GROUP)
+    assert seen["lazy"] is False
+    assert seen["per_page"] == 500
+    assert seen["filters"] == {"group": GROUP}
+
+
 def test_wandb_client_repr_hides_the_key() -> None:
     client = WandbClient(_KEY, base_url="https://example.invalid")
     assert _KEY not in repr(client)
@@ -297,23 +374,17 @@ def test_wandb_client_repr_hides_the_key() -> None:
     os.environ.get("RESETSWEEP_NETWORK_TESTS") != "1",
     reason="set RESETSWEEP_NETWORK_TESTS=1 (reads the real W&B group)",
 )
-def test_lists_one_page_of_the_real_group() -> None:
-    from itertools import islice
+def test_reads_one_page_of_the_real_group() -> None:
+    import wandb
 
     from resetsweep.launch.env_file import load_secrets
 
-    secrets = load_secrets(Path(".env"))
-    client = WandbClient(
-        secrets.wandb_api_key, base_url="https://api.forge.coreweave.com"
+    api = wandb.Api(
+        api_key=load_secrets(Path(".env")).wandb_api_key,
+        overrides={"base_url": "https://api.forge.coreweave.com"},
+        timeout=60,
     )
-    first = list(islice(client.list_runs(PROJECT, GROUP), 1))
-    assert first
-    assert {
-        "id",
-        "name",
-        "state",
-        "job_type",
-        "created_at",
-        "config",
-        "summary",
-    } <= set(first[0])
+    # per_page=1 and next(): one request for one run, never the whole group
+    first = next(iter(api.runs(PROJECT, filters={"group": GROUP}, per_page=1)))
+    assert first.id
+    assert first.state
