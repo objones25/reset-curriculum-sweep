@@ -623,14 +623,158 @@ def test_round_one_with_two_seeds_gets_no_verdict():
     assert row["ci_low"] is not None  # k >= 2 still gets an interval
 
 
-def test_final_round_with_two_seeds_is_tested():
+def test_final_round_with_two_seeds_gets_no_verdict_and_no_bh_entry():
+    # Ruling A: 2 v 2 has smallest exact p = 2/6 > 0.10, so it can never reject; it is not tested.
     runs = [
         *_seeds(UNIFORM, [0.1, 0.2]),
         *_seeds("visited/-", [0.7, 0.8]),
+        *_seeds("walk/rnd", [0.3, 0.4, 0.5]),
     ]
-    row = _board(runs)["maze/visited/-"]
-    assert row["p_perm"] == pytest.approx(2 / 6)  # the smallest p two seeds can give
-    assert row["verdict"] == "no clear difference"
+    board = _board(runs)
+    for arm in ("maze/visited/-", "maze/walk/rnd"):
+        row = board[arm]
+        assert row["k"] == 2
+        assert row["verdict"] == TOO_FEW
+        assert row["p_perm"] is None
+        assert row["p_bh"] is None
+        assert row["evidence"] == "claim"
+    assert board["maze/visited/-"]["prob_improvement"] == 1.0  # still described
+    assert board["maze/visited/-"]["mean_diff_vs_uniform"] == pytest.approx(0.6)
+
+
+# --- leaderboards: rounds 0 and 1 (ruling B: per-arm seeds, pairwise k, any status) ---------------
+
+
+def test_early_round_arm_pruned_after_one_seed_does_not_lower_another_arms_k():
+    runs = [
+        *_seeds(UNIFORM, [0.1, 0.2, 0.3], round=1),
+        *_seeds("visited/-", [0.7, 0.8, 0.9], round=1),
+        *_seeds("walk/rnd", [0.5], round=1),  # pruned after one seed
+    ]
+    board = _board(runs, round=1)
+    full, short, uniform = (
+        board["maze/visited/-"],
+        board["maze/walk/rnd"],
+        board["maze/uniform/-"],
+    )
+    assert full["k"] == 3
+    assert full["aucs_k"] == [0.7, 0.8, 0.9]
+    assert full["uniform_aucs_k"] == [0.1, 0.2, 0.3]
+    assert full["p_perm"] == pytest.approx(2 / 20)
+    assert full["p_bh"] == pytest.approx(
+        2 / 20
+    )  # the one-seed arm is not in the family
+    assert full["verdict"] == "better"
+    assert short["k"] == 1
+    assert short["aucs_k"] == [0.5]
+    assert short["uniform_aucs_k"] == [0.1]
+    assert short["verdict"] == ONE_SEED
+    assert short["p_perm"] is None
+    assert short["p_bh"] is None
+    assert uniform["k"] == 3
+    assert uniform["iqm_k"] == pytest.approx(0.2)
+    assert uniform["ci_low"] is not None
+    assert short["ci_low"] is None
+    assert full["group_flags"] == []
+
+
+def test_early_round_iqm_and_ci_use_the_arms_own_ok_seeds():
+    # Uniform has two ok seeds, the arm three: the arm's IQM and CI use all three of its own;
+    # the comparison uses the first two of each side.
+    runs = [
+        *_seeds(UNIFORM, [0.1, 0.3], round=1),
+        *_seeds("visited/-", [0.2, 0.4, 0.9], round=1),
+    ]
+    row = _board(runs, round=1)["maze/visited/-"]
+    assert row["n_iqm"] == 3
+    assert row["aucs_iqm"] == [0.2, 0.4, 0.9]
+    assert row["iqm_k"] == pytest.approx(0.5)
+    assert (row["ci_low"], row["ci_high"]) == bootstrap_ci(
+        np.array([0.2, 0.4, 0.9]), seed=0
+    )
+    assert row["k"] == 2
+    assert row["aucs_k"] == [0.2, 0.4]
+    assert row["seeds_used"] == [0, 1]
+    assert row["uniform_aucs_k"] == [0.1, 0.3]
+    assert row["mean_diff_vs_uniform"] == pytest.approx(0.1)
+    assert row["raw_diff_vs_uniform"] == pytest.approx(0.3)  # IQM 0.5 - IQM 0.2
+    assert row["verdict"] == TOO_FEW
+    assert row["normalised"] == 1.0
+
+
+def test_early_round_pairwise_k_is_limited_by_the_arm():
+    runs = [
+        *_seeds(UNIFORM, [0.1, 0.2, 0.3], round=1),
+        *_seeds("visited/-", [0.7, 0.8], round=1),
+    ]
+    row = _board(runs, round=1)["maze/visited/-"]
+    assert row["k"] == 2
+    assert row["uniform_aucs_k"] == [0.1, 0.2]
+    assert row["verdict"] == TOO_FEW
+
+
+def test_early_round_lists_an_arm_pruned_later_with_its_status():
+    def arm(config: str, aucs: Sequence[float], r2: Sequence[float]) -> list[RunRecord]:
+        return [
+            _run(config, round=0, auc=0.1),
+            *_seeds(config, aucs, round=1),
+            *_seeds(config, r2, round=2),
+        ]
+
+    runs = [
+        *arm(UNIFORM, [0.1, 0.2, 0.3], [0.2] * 5),
+        *arm("visited/-", [0.7, 0.8, 0.9], [0.9]),  # pruned in the final round
+        *arm("walk/rnd", [0.0, 0.0, 0.1], []),  # pruned at round 1
+        *arm("ball/rnd", [0.4, 0.5, 0.6], [0.6] * 5),
+    ]
+    status = {
+        **{f"maze/uniform/-@r{r}": ("final", 2) for r in range(3)},
+        **{f"maze/visited/-@r{r}": ("pruned", 2) for r in range(3)},
+        **{f"maze/walk/rnd@r{r}": ("pruned", 1) for r in range(2)},
+        **{f"maze/ball/rnd@r{r}": ("final", 2) for r in range(3)},
+    }
+    for round in (0, 1):
+        board = _board(runs, round=round, arm_status=status)
+        assert set(board) == {
+            "maze/uniform/-",
+            "maze/visited/-",
+            "maze/walk/rnd",
+            "maze/ball/rnd",
+        }
+        assert board["maze/visited/-"]["status"] == "pruned"
+        assert board["maze/walk/rnd"]["status"] == "pruned"
+        assert board["maze/ball/rnd"]["status"] == "final"
+        assert {r["statuses"] for r in board.values()} == {"authoritative"}
+    # The final round keeps the sweep's rule: live arms only.
+    assert set(_board(runs, round=2, arm_status=status)) == {
+        "maze/uniform/-",
+        "maze/ball/rnd",
+    }
+
+
+def test_early_round_bh_family_is_the_groups_tested_arms():
+    runs = [
+        *_seeds(UNIFORM, [0.1, 0.2, 0.3], round=1),
+        *_seeds("visited/-", [0.7, 0.8, 0.9], round=1),
+        *_seeds("ball/rnd", [0.1, 0.2, 0.3], round=1),
+        *_seeds("walk/rnd", [0.5, 0.6], round=1),
+    ]
+    board = _board(runs, round=1)
+    assert board["maze/visited/-"]["p_perm"] == pytest.approx(2 / 20)
+    assert board["maze/visited/-"]["p_bh"] == pytest.approx(4 / 20)  # family of two
+    assert board["maze/visited/-"]["verdict"] == "no clear difference"
+    assert board["maze/ball/rnd"]["p_bh"] == 1.0
+    assert board["maze/walk/rnd"]["p_bh"] is None
+
+
+def test_early_round_insufficient_seeds_only_when_no_row_has_two():
+    one_each = [
+        _run(UNIFORM, round=0, auc=0.1),
+        _run("visited/-", round=0, auc=0.3),
+    ]
+    assert _board(one_each, round=0)["maze/visited/-"]["group_flags"] == [
+        "insufficient_seeds"
+    ]
 
 
 def test_round_zero_is_descriptive_with_no_verdict():
