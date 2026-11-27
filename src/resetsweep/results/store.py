@@ -155,7 +155,8 @@ def _run_values(record: RunRecord) -> tuple[Any, ...]:
     return tuple(getattr(record, name) for name in _RUN_COLUMNS)
 
 
-def upsert_runs(conn: sqlite3.Connection, records: Sequence[RunRecord]) -> None:
+def _upsert_runs(conn: sqlite3.Connection, records: Sequence[RunRecord]) -> None:
+    """The upsert statement, without a transaction of its own."""
     marks = ", ".join("?" for _ in _RUN_COLUMNS)
     updates = ", ".join(
         f'"{c}" = excluded."{c}"' for c in _RUN_COLUMNS if c != "wandb_id"
@@ -164,8 +165,12 @@ def upsert_runs(conn: sqlite3.Connection, records: Sequence[RunRecord]) -> None:
         f"INSERT INTO runs ({_RUN_COLUMNS_SQL}) VALUES ({marks}) "  # names are dataclass fields
         f"ON CONFLICT (wandb_id) DO UPDATE SET {updates}"
     )
+    conn.executemany(sql, [_run_values(r) for r in records])
+
+
+def upsert_runs(conn: sqlite3.Connection, records: Sequence[RunRecord]) -> None:
     with conn:
-        conn.executemany(sql, [_run_values(r) for r in records])
+        _upsert_runs(conn, records)
 
 
 def _to_record(row: Sequence[Any]) -> RunRecord:
@@ -184,21 +189,38 @@ def read_runs(conn: sqlite3.Connection, *, kind: RunKind = "sweep") -> list[RunR
     return [_to_record(row) for row in conn.execute(sql, (kind,))]
 
 
-def replace_curve(
+def _replace_curve(
     conn: sqlite3.Connection, wandb_id: str, points: Sequence[CurvePoint]
 ) -> None:
+    """The delete-and-insert statements, without a transaction of its own."""
     for p in points:
         if p.wandb_id != wandb_id:
             raise ValueError(
                 f"point of run {p.wandb_id!r} given for run {wandb_id!r} (other)"
             )
+    conn.execute("DELETE FROM curve_points WHERE wandb_id = ?", (wandb_id,))
+    conn.executemany(
+        "INSERT INTO curve_points (wandb_id, env_steps, success, ret, reached) "
+        "VALUES (?, ?, ?, ?, ?)",
+        [(p.wandb_id, p.env_steps, p.success, p.ret, p.reached) for p in points],
+    )
+
+
+def replace_curve(
+    conn: sqlite3.Connection, wandb_id: str, points: Sequence[CurvePoint]
+) -> None:
     with conn:
-        conn.execute("DELETE FROM curve_points WHERE wandb_id = ?", (wandb_id,))
-        conn.executemany(
-            "INSERT INTO curve_points (wandb_id, env_steps, success, ret, reached) "
-            "VALUES (?, ?, ?, ?, ?)",
-            [(p.wandb_id, p.env_steps, p.success, p.ret, p.reached) for p in points],
-        )
+        _replace_curve(conn, wandb_id, points)
+
+
+def write_run_with_curve(
+    conn: sqlite3.Connection, record: RunRecord, points: Sequence[CurvePoint]
+) -> None:
+    """Upsert a run and replace its curve in one transaction: if either write fails, the old
+    record and the old curve both stay, so a finished record never sits beside a stale curve."""
+    with _transaction(conn):
+        _upsert_runs(conn, [record])
+        _replace_curve(conn, record.wandb_id, points)
 
 
 def finished_ids_with_curves(conn: sqlite3.Connection) -> set[str]:

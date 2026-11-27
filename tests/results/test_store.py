@@ -27,6 +27,7 @@ from resetsweep.results.store import (
     replace_progress,
     upsert_runs,
     write_result_table,
+    write_run_with_curve,
     write_snapshot,
 )
 
@@ -110,6 +111,32 @@ def test_replace_curve_replaces_not_appends(tmp_path: Path) -> None:
         "order by env_steps limit 1"
     ).fetchone()
     assert first == (0, points[0].success, points[0].ret, points[0].reached)
+
+
+def test_write_run_with_curve_writes_both(tmp_path: Path) -> None:
+    payload = rung0_payload_with_history()
+    record = parse_run(payload, ladder=LADDER)
+    points = parse_curve(payload)
+    c = _db(tmp_path)
+    write_run_with_curve(c, record, points)
+    assert read_runs(c) == [record]
+    assert _count(c, "curve_points") == len(points) == 21
+
+
+def test_write_run_with_curve_is_atomic(tmp_path: Path) -> None:
+    payload = rung0_payload_with_history()
+    old_record = parse_run(running_payload(), ladder=LADDER)
+    old_record = dataclasses.replace(old_record, wandb_id=payload["id"])
+    old_points = parse_curve(payload)[:5]
+    c = _db(tmp_path)
+    write_run_with_curve(c, old_record, old_points)
+    new_record = parse_run(payload, ladder=LADDER)
+    points = parse_curve(payload)
+    duplicated = [*points, points[-1]]  # same (wandb_id, env_steps) twice
+    with pytest.raises(sqlite3.IntegrityError):
+        write_run_with_curve(c, new_record, duplicated)
+    assert read_runs(c) == [old_record]
+    assert _count(c, "curve_points") == 5
 
 
 def test_replace_curve_requires_the_run_to_exist(tmp_path: Path) -> None:

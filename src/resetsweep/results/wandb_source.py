@@ -27,9 +27,9 @@ from resetsweep.results.records import (
 )
 from resetsweep.results.store import (
     finished_ids_with_curves,
-    replace_curve,
     replace_progress,
     upsert_runs,
+    write_run_with_curve,
     write_snapshot,
 )
 
@@ -237,9 +237,7 @@ def ingest(
         [
             dataclasses.replace(
                 parse_run(p, ladder=ladder),
-                auc_verified=None
-                if p["id"] not in stored_verified
-                else _as_bool(stored_verified[p["id"]]),
+                auc_verified=_as_bool(stored_verified.get(p["id"])),
             )
             for p in payloads
             if p["id"] not in curve_payloads
@@ -262,8 +260,7 @@ def ingest(
                     full, ladder=ladder
                 )  # with history: `auc_verified` set
                 points = parse_curve(full)  # parse before any write
-                upsert_runs(conn, [record])  # the curve's foreign key needs the row
-                replace_curve(conn, wandb_id, points)
+                write_run_with_curve(conn, record, points)
         except BaseException:
             for future in futures:
                 future.cancel()

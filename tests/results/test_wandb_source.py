@@ -228,6 +228,37 @@ def test_run_that_finishes_then_fails_its_fetch_is_refetched_next_time(
     assert rid in finished_ids_with_curves(conn)
 
 
+def test_run_whose_curve_cannot_be_written_is_refetched_next_time(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    rid = running_payload()["id"]
+
+    class Scripted(FakeClient):
+        def __init__(self, payloads: Iterable[Mapping[str, Any]], rows: Any) -> None:
+            super().__init__(payloads)
+            self.rows = rows
+
+        def history(self, project: str, wandb_id: str) -> list[dict[str, Any]]:
+            out = super().history(project, wandb_id)
+            return copy.deepcopy(self.rows) if wandb_id == rid else out
+
+    _ingest(conn, Scripted([*_ladder(), running_payload()], _HISTORY[:10]))
+    done = running_payload()
+    done["state"] = "finished"
+    done["summary"] = rung0_payload()["summary"]
+    duplicated = [*_HISTORY, _HISTORY[-1]]  # one eval step twice
+    with pytest.raises(sqlite3.IntegrityError):
+        _ingest(conn, Scripted([*_ladder(), done], duplicated))
+    row = conn.execute("SELECT state FROM runs WHERE wandb_id = ?", (rid,)).fetchone()
+    assert row == ("running",)
+
+    _ingest(conn, Scripted([*_ladder(), done], _HISTORY))
+    assert conn.execute(
+        "SELECT COUNT(*) FROM curve_points WHERE wandb_id = ?", (rid,)
+    ).fetchone() == (21,)
+
+
 def test_failed_fetch_commits_no_new_record_for_that_run(tmp_path: Path) -> None:
     conn = connect(tmp_path / "s.sqlite")
     client = FakeClient([*_ladder(), running_payload()])
