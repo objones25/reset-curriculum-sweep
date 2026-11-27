@@ -35,7 +35,9 @@ def permutation_p(a: Sequence[float], b: Sequence[float]) -> float:
     """Exact two-sided permutation p-value on ``|mean(a) - mean(b)|``.
 
     Enumerates all C(n_a + n_b, n_a) splits of the pooled sample and returns the share with
-    ``|diff| >= observed - 1e-12`` (the observed split counts, so p > 0). This is P(|null| >=
+    ``|diff| >= observed - tol``, where ``tol = 1e-12 * max(1, max|x|)`` over the pooled sample
+    (absolute 1e-12 for scores up to 1, scaled so float rounding cannot beat it at larger
+    magnitudes). The observed split counts, so p > 0. This is P(|null| >=
     |observed|), not SciPy's ``2 * min(one-sided p)``; the two agree when ``len(a) == len(b)``.
     Raises `ValueError` if a side is empty or the split count exceeds 20,000.
     """
@@ -46,12 +48,16 @@ def permutation_p(a: Sequence[float], b: Sequence[float]) -> float:
     if n_splits > _MAX_SPLITS:
         raise ValueError(f"{n_splits} splits exceeds the limit of {_MAX_SPLITS}")
     pooled = np.concatenate([xa, xb])
-    total = pooled.sum()
+    tol = _TIE_TOL * max(1.0, float(np.abs(pooled).max()))
     observed = abs(xa.mean() - xb.mean())
     idx = np.array(list(combinations(range(n), n_a)))
-    sum_a = pooled[idx].sum(axis=1)
-    diffs = np.abs(sum_a / n_a - (total - sum_a) / (n - n_a))
-    return float(np.count_nonzero(diffs >= observed - _TIE_TOL) / n_splits)
+    in_a = np.zeros((n_splits, n), dtype=bool)
+    np.put_along_axis(in_a, idx, True, axis=1)
+    rows = np.broadcast_to(pooled, (n_splits, n))
+    # Each side's mean comes from its own elements; `total - sum_a` loses precision at large scale.
+    mean_a = rows[in_a].reshape(n_splits, n_a).mean(axis=1)
+    mean_b = rows[~in_a].reshape(n_splits, n - n_a).mean(axis=1)
+    return float(np.count_nonzero(np.abs(mean_a - mean_b) >= observed - tol) / n_splits)
 
 
 def prob_improvement(a: Sequence[float], b: Sequence[float]) -> float:

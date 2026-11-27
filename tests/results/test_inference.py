@@ -1,6 +1,8 @@
 import math
 import subprocess
 import sys
+from fractions import Fraction
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -70,6 +72,37 @@ def test_permutation_p_in_unit_interval_and_symmetric(a, b):
     p = permutation_p(a, b)
     assert 0.0 < p <= 1.0
     assert permutation_p(b, a) == pytest.approx(p, abs=1e-12)
+
+
+def test_permutation_large_magnitude_one_vs_one_is_one():
+    # total-minus-subtraction rounding used to beat the absolute tolerance and give 0.5
+    assert permutation_p([7584.38], [1069.69]) == 1.0
+
+
+def _exact_permutation_p(a_cents, b_cents):
+    """Reference on integer cents with Fractions: share of splits with |diff| >= observed."""
+    pooled = a_cents + b_cents
+    n, n_a = len(pooled), len(a_cents)
+
+    def stat(idx):
+        in_a = [pooled[i] for i in idx]
+        out = [pooled[i] for i in range(n) if i not in idx]
+        return abs(Fraction(sum(in_a), n_a) - Fraction(sum(out), n - n_a))
+
+    observed = abs(Fraction(sum(a_cents), n_a) - Fraction(sum(b_cents), n - n_a))
+    splits = list(combinations(range(n), n_a))
+    return sum(stat(set(s)) >= observed for s in splits) / len(splits)
+
+
+def test_permutation_matches_exact_fraction_reference_at_large_scale():
+    rng = np.random.default_rng(424242)
+    for _ in range(500):
+        na, nb = (int(n) for n in rng.integers(1, 6, size=2))
+        top = int(rng.choice([10**4, 10**6, 10**8]))  # cents: scores up to 1e2..1e6
+        a = [int(v) for v in rng.integers(0, top, size=na)]
+        b = [int(v) for v in rng.integers(0, top, size=nb)]
+        got = permutation_p([v / 100 for v in a], [v / 100 for v in b])
+        assert got == pytest.approx(_exact_permutation_p(a, b), abs=1e-12)
 
 
 def _mean_diff(x, y, axis):
@@ -280,6 +313,34 @@ def test_hierarchical_ci_is_deterministic_and_contains_point():
     lo, hi = first
     assert lo < hi
     assert lo <= _point_estimate(groups) <= hi
+
+
+def test_hierarchical_ci_resamples_groups():
+    # constant seeds: only the group resampling can move the mean off 0.5
+    groups = {
+        f"g{v}": GroupSample(arm=[v] * 3, uniform=[0.0] * 3, best=[1.0] * 3)
+        for v in (0.0, 0.5, 1.0)
+    }
+    lo, hi = hierarchical_bootstrap_ci(groups, stat=np.mean, n_boot=2000, seed=0)
+    assert (lo, hi) == pytest.approx((0.0, 1.0))
+
+
+def test_hierarchical_ci_resamples_arm_seeds():
+    groups = {
+        "g": GroupSample(arm=[0.2, 0.4, 0.6, 0.8], uniform=[0.0] * 3, best=[1.0] * 3)
+    }
+    lo, hi = hierarchical_bootstrap_ci(groups, n_boot=2000, seed=0)
+    assert (lo, hi) == pytest.approx((0.2, 0.8))
+
+
+def test_hierarchical_ci_resamples_anchor_seeds():
+    groups = {
+        "g": GroupSample(
+            arm=[0.5] * 3, uniform=[0.0, 0.1, 0.2, 0.3], best=[1.0, 1.1, 1.2, 1.3]
+        )
+    }
+    lo, hi = hierarchical_bootstrap_ci(groups, n_boot=2000, seed=0)
+    assert lo < hi
 
 
 def test_hierarchical_ci_uses_custom_stat():
