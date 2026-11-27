@@ -251,3 +251,55 @@ def test_state_run_without_wandb_run_is_reported_not_invented(
     assert summary.state_runs_without_wandb_run_examples == (keys[0],)
     assert summary.runs_updated == len(keys) - 1
     assert len(read_runs(conn)) == len(keys) - 1 + 3  # nothing invented
+
+
+class _FailingStatuses(dict[tuple[str, int], tuple[str, str | None]]):
+    """A status mapping that yields its first item and then fails, as a locked database would
+    part-way through the run-status updates."""
+
+    def items(self):  # type: ignore[override] # pyright: ignore[reportIncompatibleMethodOverride]
+        it = iter(super().items())
+        yield next(it)
+        raise RuntimeError("database is locked")
+
+
+def test_failure_applying_run_statuses_leaves_flag_and_tables_untouched(
+    state_dir: Path, tmp_path: Path
+) -> None:
+    state = load_state(state_dir)
+    conn = _db_with_runs(tmp_path, state)
+    conn.execute("INSERT INTO state_arms VALUES ('old', 'x', 'final', 2)")
+    conn.commit()
+    runs_before = read_runs(conn)
+    broken = dataclasses.replace(state, run_status=_FailingStatuses(state.run_status))
+    with pytest.raises(RuntimeError, match="locked"):
+        apply_state(conn, broken)
+    assert conn.execute(
+        "SELECT statuses_authoritative, code_commit FROM snapshot"
+    ).fetchone() == (0, "old")
+    assert conn.execute("SELECT arm_id FROM state_arms").fetchall() == [("old",)]
+    assert read_runs(conn) == runs_before
+
+
+@pytest.mark.parametrize("tail", ['{"arm_id": "b"}', "7", '"text"', "[1]"])
+def test_unterminated_last_line_that_is_valid_json_but_bad_schema_raises(
+    state_dir: Path, tail: str
+) -> None:
+    path = state_dir / "results.jsonl"
+    good = path.read_text(encoding="utf-8")
+    n_good = len(good.splitlines())
+    path.write_text(good + tail, encoding="utf-8")
+    with pytest.raises(ValueError, match=f"line {n_good + 1}"):
+        load_state(state_dir)
+
+
+def test_genuinely_torn_last_line_is_still_skipped(
+    state_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = state_dir / "results.jsonl"
+    good = path.read_text(encoding="utf-8")
+    path.write_text(good + '{"arm_id": "b', encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        state = load_state(state_dir)
+    assert len(state.run_status) == len(good.splitlines())
+    assert "torn" in caplog.text

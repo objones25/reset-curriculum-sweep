@@ -15,7 +15,6 @@ from typing import Any
 
 from resetsweep.results.records import infer_ladder
 from resetsweep.results.store import (
-    apply_state_statuses,
     apply_state_tables,
     read_runs,
 )
@@ -65,13 +64,17 @@ def _read_json_object(path: Path) -> dict[str, Any]:
     return data  # pyright: ignore[reportUnknownVariableType]
 
 
+class _LineNotJson(ValueError):
+    """A results.jsonl line that is not valid JSON (the only failure a torn write can cause)."""
+
+
 def _result_line(
     line: str, *, path: Path, number: int
 ) -> tuple[RunKey, tuple[str, str | None]]:
     try:
         row = json.loads(line)
     except json.JSONDecodeError as e:
-        raise ValueError(f"{path} line {number} is not valid JSON: {e}") from e
+        raise _LineNotJson(f"{path} line {number} is not valid JSON: {e}") from e
     if not isinstance(row, dict):
         raise ValueError(f"{path} line {number} is not a JSON object")  # noqa: TRY004 # malformed file content
     arm_id, seed = row.get("arm_id"), row.get("seed")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
@@ -102,7 +105,7 @@ def _read_results(path: Path) -> tuple[dict[RunKey, tuple[str, str | None]], int
     for number, line in enumerate(lines, start=1):
         try:
             key, value = _result_line(line, path=path, number=number)
-        except ValueError:
+        except _LineNotJson:
             if torn_ok and number == len(lines):
                 _log.warning("%s: skipping torn last line %d", path, number)
                 break
@@ -156,15 +159,15 @@ def apply_state(conn: sqlite3.Connection, state: SweepState) -> ApplySummary:
         )
     known = {(r.arm_id, r.seed) for r in runs}
     missing = sorted(k for k in state.run_status if k not in known)
-    apply_state_tables(
+    updated = apply_state_tables(
         conn,
         [
             (arm_id, state.arm_label[arm_id], status, rung)
             for arm_id, (status, rung) in state.arm_status.items()
         ],
+        state.run_status,
         code_commit=state.code_commit,
     )
-    updated = apply_state_statuses(conn, state.run_status)
     return ApplySummary(
         runs_updated=updated,
         arms_written=len(state.arm_status),

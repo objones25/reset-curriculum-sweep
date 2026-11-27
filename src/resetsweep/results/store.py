@@ -231,39 +231,51 @@ def finished_ids_with_curves(conn: sqlite3.Connection) -> set[str]:
     return {row[0] for row in rows}
 
 
+def _apply_state_statuses(
+    conn: sqlite3.Connection,
+    statuses: Mapping[tuple[str, int], tuple[str, str | None]],
+) -> int:
+    """The status updates, without a transaction of its own."""
+    changed = 0
+    for (arm_id, seed), (state_status, error) in statuses.items():
+        status = "ok" if state_status == _STATE_STATUS_OK else "not_ok"
+        cursor = conn.execute(
+            "UPDATE runs SET status = ?, status_source = 'state', error = ? "
+            "WHERE arm_id = ? AND seed = ?",
+            (status, error, arm_id, seed),
+        )
+        changed += cursor.rowcount
+    return changed
+
+
 def apply_state_statuses(
     conn: sqlite3.Connection,
     statuses: Mapping[tuple[str, int], tuple[str, str | None]],
 ) -> int:
     """Set status from the sweep's own state: "ok" stays ok, any other status is not_ok.
     Updates existing rows only, matched by (arm_id, seed); returns how many rows changed."""
-    changed = 0
     with conn:
-        for (arm_id, seed), (state_status, error) in statuses.items():
-            status = "ok" if state_status == _STATE_STATUS_OK else "not_ok"
-            cursor = conn.execute(
-                "UPDATE runs SET status = ?, status_source = 'state', error = ? "
-                "WHERE arm_id = ? AND seed = ?",
-                (status, error, arm_id, seed),
-            )
-            changed += cursor.rowcount
-    return changed
+        return _apply_state_statuses(conn, statuses)
 
 
 def apply_state_tables(
     conn: sqlite3.Connection,
     arms: Sequence[tuple[str, str, str, int]],
+    statuses: Mapping[tuple[str, int], tuple[str, str | None]],
     *,
     code_commit: str | None,
-) -> None:
-    """In one transaction: replace `state_arms` with (arm_id, arm_label, status, rung) rows and
-    mark the snapshot's statuses authoritative, setting `code_commit` when given. Raises
+) -> int:
+    """In one transaction: apply the run `statuses` (as `apply_state_statuses`), replace
+    `state_arms` with (arm_id, arm_label, status, rung) rows and mark the snapshot's statuses
+    authoritative, setting `code_commit` when given. Returns the rows the statuses changed. Any
+    failure rolls everything back, so the flag is 1 only when the statuses were applied. Raises
     ValueError, writing nothing, if there is no snapshot row (ingest has not run)."""
     with _transaction(conn):
         if conn.execute("SELECT 1 FROM snapshot WHERE id = 1").fetchone() is None:
             raise ValueError(
                 "no snapshot row: run the W&B ingest before applying state"
             )
+        changed = _apply_state_statuses(conn, statuses)
         conn.execute("DELETE FROM state_arms")
         conn.executemany(
             "INSERT INTO state_arms (arm_id, arm_label, status, rung) VALUES (?, ?, ?, ?)",
@@ -274,6 +286,7 @@ def apply_state_tables(
             conn.execute(
                 "UPDATE snapshot SET code_commit = ? WHERE id = 1", (code_commit,)
             )
+    return changed
 
 
 # --- snapshot and progress --------------------------------------------------------------------
