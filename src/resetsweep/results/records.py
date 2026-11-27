@@ -198,12 +198,16 @@ _FLOAT_PPO_FIELDS = frozenset(
 )
 
 
-def _recompute_arm_id(config: Mapping[str, Any]) -> str | None:
-    """Rebuild `RunSpec.arm_id` from the W&B config, or None if no reading of the config matches
-    the stored hash. W&B changes what the original config held in two ways, both undone here:
-    it drops empty kw dicts or stores None (RunSpec hashed {}), and it stores a float with an
-    integral value (vf_coef 1.0, p_task 1.0) as an int. PPO floats are known from `PPOConfig`;
-    for kw settings the original type is not recorded, so each int leaf is tried both ways."""
+def _match_arm_id(
+    config: Mapping[str, Any],
+) -> tuple[bool, dict[str, Mapping[str, Any]]]:
+    """Find the reading of the W&B config that hashes to the stored `arm_id`, as
+    `(verified, kw)` with `kw` the task/method/score kw dicts of that reading. W&B changes what
+    the original config held in two ways, both undone here: it drops empty kw dicts or stores
+    None (RunSpec hashed {}), and it stores a float with an integral value (vf_coef 1.0,
+    p_task 1.0) as an int. PPO floats are known from `PPOConfig`; for kw settings the original
+    type is not recorded, so each int leaf is tried both ways. With no match, `kw` keeps the
+    W&B values and `verified` is False."""
     stored = config.get("arm_id")
     fields = {k: v for k, v in config.items() if k not in _ARM_ID_EXCLUDED}
     for key in _KW_KEYS:
@@ -216,16 +220,13 @@ def _recompute_arm_id(config: Mapping[str, Any]) -> str | None:
     n = sum(_count_ints(fields[key]) for key in _KW_KEYS)
     if n > _INT_LEAVES_MAX:
         raise ValueError(f"{n} integral kw settings; cannot search their types")
-    first = None
     for flags in itertools.product((False, True), repeat=n):
         it = iter(flags)
-        candidate = {**fields, **{key: _retype(fields[key], it) for key in _KW_KEYS}}
-        blob = json.dumps(candidate, sort_keys=True, separators=(",", ":"))
-        digest = hashlib.sha256(blob.encode()).hexdigest()[:16]
-        first = first or digest
-        if digest == stored:
-            return digest
-    return first
+        typed = {key: _retype(fields[key], it) for key in _KW_KEYS}
+        blob = json.dumps({**fields, **typed}, sort_keys=True, separators=(",", ":"))
+        if hashlib.sha256(blob.encode()).hexdigest()[:16] == stored:
+            return True, typed
+    return False, {key: fields[key] for key in _KW_KEYS}
 
 
 # --- summary values ---------------------------------------------------------------------------
@@ -243,11 +244,12 @@ def _num(summary: Mapping[str, Any], *keys: str) -> float | None:
 
 
 def _status(state: str, summary: Mapping[str, Any]) -> tuple[Status, StatusSource]:
+    # Only the sweep's state files may set status_source "state"; W&B data alone is inferred.
     if state == "running":
-        return "running", "state"
+        return "running", "inferred"
     if summary.get("auc") is None:
         return "not_ok", "inferred"
-    return "ok", "state" if summary.get("status") == "ok" else "inferred"
+    return "ok", "inferred"
 
 
 # --- curve ------------------------------------------------------------------------------------
@@ -337,17 +339,18 @@ def parse_run(
             env_steps_walk=None, env_steps_screen=None, env_steps_scout=None,
             wall_s=None, steps_per_s=None, arm_id_verified=None, auc_verified=None,
         )  # fmt: skip
-    group, config_label, arm_label = labels(config)
+    verified, kw = _match_arm_id(config)
+    group, config_label, arm_label = labels({**config, **kw})
     seed: int = config["seed"]
     budget: int = config["step_budget"]
     return RunRecord(
         **common,
         task=config["task"],
-        task_kw=_canonical(_kw(config.get("task_kw"))),
+        task_kw=_canonical(kw["task_kw"]),
         method=config["method"],
-        method_kw=_canonical(_kw(config.get("method_kw"))),
+        method_kw=_canonical(kw["method_kw"]),
         score=config.get("score"),
-        score_kw=_canonical(_score_kw(config)),
+        score_kw=_canonical(kw["score_kw"]),
         group_label=group,
         config_label=config_label,
         arm_label=arm_label,
@@ -369,6 +372,6 @@ def parse_run(
         env_steps_scout=_num(summary, "env_steps_scout", "env_steps/scout"),
         wall_s=_num(summary, "wall_s", "perf/wall_s"),
         steps_per_s=_num(summary, "perf/steps_per_s"),
-        arm_id_verified=_recompute_arm_id(config) == config.get("arm_id"),
+        arm_id_verified=verified,
         auc_verified=_auc_verified(parse_curve(payload), summary, budget),
     )

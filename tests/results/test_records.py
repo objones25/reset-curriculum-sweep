@@ -25,6 +25,7 @@ from resetsweep.results.records import (
     parse_run,
     run_kind,
 )
+from resetsweep.sweep.arms import Arm
 
 
 def test_infer_ladder_from_this_sweeps_budgets():
@@ -89,18 +90,24 @@ def test_retry_seed_splits_into_base_and_attempt():
     assert (r.base_seed, r.attempt) == (1, 1)
 
 
+def test_infer_ladder_rejects_three_budgets_with_wrong_ratio():
+    with pytest.raises(ValueError):
+        infer_ladder([8071729, 24215187, 72645562])
+
+
 def test_missing_auc_is_not_ok_inferred():
     r = parse_run(no_auc_payload(), ladder=LADDER)
     assert (r.status, r.status_source, r.auc) == ("not_ok", "inferred", None)
 
 
 def test_running_run_is_running_not_not_ok():
-    assert parse_run(running_payload(), ladder=LADDER).status == "running"
+    r = parse_run(running_payload(), ladder=LADDER)
+    assert (r.status, r.status_source) == ("running", "inferred")
 
 
-def test_finished_run_with_auc_is_ok_from_state():
+def test_finished_run_with_auc_is_ok_inferred():
     r = parse_run(rung0_payload(), ladder=LADDER)
-    assert (r.status, r.status_source, r.auc) == ("ok", "state", 0.25)
+    assert (r.status, r.status_source, r.auc) == ("ok", "inferred", 0.25)
 
 
 def test_arm_id_is_recomputed_from_config():
@@ -114,7 +121,33 @@ def test_arm_id_survives_wandb_turning_integral_floats_into_ints():
     assert p["config"]["ppo"]["vf_coef"] == 1
     r = parse_run(p, ladder=LADDER)
     assert r.arm_id_verified is True
-    assert r.method_kw == '{"p_task":1}'
+    assert r.method_kw == '{"p_task":1.0}'
+    assert r.task_kw == '{"lanes":5,"trap_scale":2.0}'
+
+
+def test_labels_restore_float_types_and_equal_the_real_arm_label():
+    r = parse_run(int_valued_kw_payload(), ladder=LADDER)
+    arm = Arm(
+        task="maze_trap",
+        task_kw=(("lanes", 5), ("trap_scale", 2.0)),
+        method="buffer_scored",
+        method_kw=(("p_task", 1.0),),
+        score="slope",
+        score_kw=(("form", "abs"),),
+    )
+    assert r.arm_label == arm.label()
+    assert r.arm_label == (
+        "maze_trap[lanes=5,trap_scale=2.0]/buffer_scored[p_task=1.0]/slope[form=abs]"
+    )
+    assert r.group_label == "maze_trap[lanes=5,trap_scale=2.0]"
+    assert r.config_label == arm.label().split("/", 1)[1]
+
+
+def test_unverified_run_keeps_the_coerced_wandb_values():
+    p = tampered_lr_payload()
+    p["config"]["method_kw"] = {"p_task": 1}
+    r = parse_run(p, ladder=LADDER)
+    assert (r.arm_id_verified, r.method_kw) == (False, '{"p_task":1}')
 
 
 def test_arm_id_still_fails_when_an_int_valued_setting_changes():
