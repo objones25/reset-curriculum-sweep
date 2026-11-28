@@ -210,6 +210,10 @@
 .rs-q-detail { margin: 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
 .rs-q-evidence { margin: 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); padding-left: var(--cds-pad-sm); border-left: 2px solid color-mix(in srgb, var(--color-warn) 55%, var(--color-bg)); }
 .rs-tablewrap-small { max-width: 760px; min-height: 0; }
+.rs-retired { display: none !important; }
+.rs-audit { margin: 0; padding: var(--cds-pad-md) var(--cds-pad-lg); border-radius: var(--cds-radius); background: color-mix(in srgb, var(--color-bad) 10%, var(--color-bg)); border: 1px solid color-mix(in srgb, var(--color-bad) 45%, var(--color-bg)); max-width: 110ch; display: grid; gap: 6px; }
+.rs-audit-title { margin: 0; color: var(--color-bad); font-weight: var(--cds-font-weight-medium); }
+.rs-audit p { margin: 0; }
 .rs-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 0 3px; border-radius: 3px; background: var(--rs-tint); }
 .rs-seen, .rs-limits { margin: 0; padding-left: 1.2em; display: grid; gap: 6px; }
 .rs-seen li::marker, .rs-limits li::marker { color: var(--color-fg-muted); }
@@ -217,8 +221,9 @@
 <div class="rs">
 <header class="rs-head" id="head">
 <h1 class="rs-title" id="page-title">Reset-curriculum sweep results</h1>
-<p class="rs-lede" id="lede-none">No conclusions yet. <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups_with_leader" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups" data-row="0" data-fmt="int">—</b> task groups have a front-runner, <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="leaders_one_seed" data-row="0" data-fmt="int">—</b> of them on a single run. A result needs 3 seeds per arm.</p>
-<p class="rs-lede" id="lede-findings" hidden>In <b class="rs-v" data-draw="headline" data-source="headline" data-field="groups_with_finding" data-row="0" data-fmt="int">—</b> of <b class="rs-v" data-draw="headline" data-source="headline" data-field="groups" data-row="0" data-fmt="int">—</b> task groups an arm beats plain PPO as a finding. In <b class="rs-v" data-draw="headline" data-source="headline" data-field="groups_with_unconfirmed" data-row="0" data-fmt="int">—</b> more, one looks better but is not a finding yet.</p>
+<div class="rs-audit" id="audit-banner" role="alert"><p class="rs-audit-title">These results are not valid.</p><p>An audit on 28 November 2026 found that the sweep's selection procedure cut most arms by their position in a list or after a single lucky seed, that one method (buffer_scored) is broken and three others often behaved like plain PPO, and that six of the seventeen task groups carry no information. Which arms reached the final round therefore says almost nothing about which are better. The front-runner table is hidden. The rest of the page is kept for reference until it is rebuilt from the audit's findings.</p></div>
+<p class="rs-lede rs-retired" id="lede-none">No conclusions yet. <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups_with_leader" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups" data-row="0" data-fmt="int">—</b> task groups have a front-runner, <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="leaders_one_seed" data-row="0" data-fmt="int">—</b> of them on a single run. A result needs 3 seeds per arm.</p>
+<p class="rs-lede rs-retired" id="lede-findings" hidden>In <b class="rs-v" data-draw="headline" data-source="headline" data-field="groups_with_finding" data-row="0" data-fmt="int">—</b> of <b class="rs-v" data-draw="headline" data-source="headline" data-field="groups" data-row="0" data-fmt="int">—</b> task groups an arm beats plain PPO as a finding. In <b class="rs-v" data-draw="headline" data-source="headline" data-field="groups_with_unconfirmed" data-row="0" data-fmt="int">—</b> more, one looks better but is not a finding yet.</p>
 <div class="rs-banner" id="provisional-banner" role="status"><b class="rs-banner-label">Provisional results.</b> <span id="banner-inferred">Arm statuses are inferred from the W&amp;B export, so no "better" or "worse" on this page is a finding: each is labelled <a class="rs-g" href="#reference" data-g="concept:provisional">provisional</a>.</span> <span id="banner-unfinished">The sweep was not finished at snapshot <b class="rs-v" data-draw="snap" data-source="snapshot" data-field="taken_at" data-row="0" data-fmt="date">—</b>, and any findings can still change as the sweep adds seeds; verdicts say provisional (sweep unfinished).</span></div>
 </header>
 <nav class="rs-tabs" id="tabs" aria-label="Sections">
@@ -254,9 +259,9 @@
 </ul>
 <div class="rs-chart rs-chart-field dash-skeleton" id="field-chart" data-draw="field-strip" data-source="leaderboard_r2 glossary"></div>
 
-<h2 class="rs-h2" id="leaders-title">Front-runner on each task</h2>
-<p class="rs-sub">The highest-scoring arm in each task group's final round, and how far it is above plain PPO. On one run a front-runner is the arm to watch, not a winner.</p>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="leaders-table" data-source="leaderboard_r2" data-row-key="row_id"><thead><tr>
+<h2 class="rs-h2 rs-retired" id="leaders-title">Front-runner on each task</h2>
+<p class="rs-sub rs-retired">The highest-scoring arm in each task group's final round, and how far it is above plain PPO. On one run a front-runner is the arm to watch, not a winner.</p>
+<div class="rs-tablewrap rs-retired dash-skeleton"><table class="rs-table" id="leaders-table" data-source="leaderboard_r2" data-row-key="row_id"><thead><tr>
 <th data-field="group" data-fmt="group">Task group</th>
 <th data-field="config" data-fmt="leader">Front-runner</th>
 <th data-field="iqm_k" data-fmt="auc" class="rs-num">AUC</th>
@@ -383,7 +388,7 @@
 <p class="rs-q-evidence">An arm cut in Round 1 never ran again, so whether it would have done better later is unknown.</p>
 </article>
 
-<article class="rs-q" id="q-seen-once">
+<article class="rs-q rs-retired" id="q-seen-once">
 <h3 class="rs-q-title">Seen once, not yet tested</h3>
 <p class="rs-q-answer">Single runs that stand out. Each will be tested when the final round has 3 seeds per arm.</p>
 <ul class="rs-seen" data-draw="seen-once" data-source="leaderboard_r2"></ul>
