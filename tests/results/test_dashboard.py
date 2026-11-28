@@ -43,6 +43,7 @@ from resetsweep.results.store import (
     connect,
     read_curves,
     replace_curve,
+    replace_history,
     replace_progress,
     upsert_runs,
     write_snapshot,
@@ -109,18 +110,41 @@ def _small_runs() -> list[RunRecord]:
     ]
 
 
+def _history(run: RunRecord) -> list[dict[str, Any]]:
+    """A two-row history: the evaluation at step 0 and one update at the budget."""
+    assert run.step_budget is not None
+    return [
+        {"_step": 0, "step": 0, "env_steps/total": 0.0, "eval/success": 0.0},
+        {
+            "_step": 1,
+            "_runtime": 2.5,
+            "step": run.step_budget,
+            "env_steps/total": float(run.step_budget),
+            "train/curriculum_return": 1.0,
+            "eval/success": run.final_success or 0.0,
+        },
+    ]
+
+
 def _database(
     path: Path,
     runs: list[RunRecord],
     *,
     authoritative: bool = False,
     finished: bool = False,
+    histories: dict[str, list[dict[str, Any]]] | None = None,
 ) -> sqlite3.Connection:
+    """`histories` maps a run id to its stored history; without it every ok run gets
+    `_history`. A run that is not a key of a given `histories` has no stored history."""
     conn = connect(path)
     upsert_runs(conn, runs)
     for run in runs:
         if run.status == "ok":
             replace_curve(conn, run.wandb_id, _curve(run))
+        if histories is None and run.status == "ok":
+            replace_history(conn, run.wandb_id, _history(run))
+    for wandb_id, rows in (histories or {}).items():
+        replace_history(conn, wandb_id, rows)
     write_snapshot(
         conn,
         group="g",
@@ -194,7 +218,7 @@ def test_read_curves_returns_each_runs_points_in_step_order(tmp_path: Path):
 def test_datasets_written_with_meta_and_no_nan(exported, tmp_path: Path):
     files, docs = exported
     assert [f.id for f in files] == list(DATASET_IDS)
-    assert len(DATASET_IDS) == 19
+    assert len(DATASET_IDS) == 21
     for f in files:
         assert f.path == tmp_path / "out" / f"{f.id}.json"
         assert f.title and f.description
@@ -1256,3 +1280,311 @@ def test_arm_rounds_meta_documents_every_added_column(end_values):
     assert "`wall_vs_uniform`" in text and "`<column>_seeds`" in text
     assert "shared GPU" in text and "9%" in text
     assert "def _end_columns" in _meta(doc)["Export step"]["value"]
+
+
+# --- train_curves and run_curves: series from the stored histories --------------------------------
+
+CURVE_BUDGET = 2400  # a grid step of 100
+CURVE_GRID = [100 * i for i in range(25)]
+_TRAIN_KEYS = {
+    "train/curriculum_return",
+    "ic/success",
+    "ppo/approx_kl",
+    "method/buffer_size",
+    "env_steps/train_share",
+    "env_steps/walk_share",
+}
+
+
+def _training_history(seed: int, *, updates: int = 24) -> list[dict[str, Any]]:
+    """An evaluation at step 0, then one update per 100 env steps: update k logs
+    `train/curriculum_return` = seed + k, and a quarter of the steps are walk steps."""
+    rows: list[dict[str, Any]] = [
+        {"_step": 0, "step": 0, "env_steps/total": 0.0, "eval/success": 0.0}
+    ]
+    for k in range(1, updates + 1):
+        total = 100.0 * k
+        row = {
+            "_step": k,
+            "_runtime": 0.5 * k,
+            "_timestamp": 1795000000.0 + k,
+            "step": int(total),
+            "env_steps/total": total,
+            "env_steps/train": 0.75 * total,
+            "env_steps/walk": 0.25 * total,
+            "train/curriculum_return": float(seed + k),
+            "ic/success": 0.5,
+            "ppo/approx_kl": 0.01,
+            "ppo/n_minibatches": 4.0,
+            "method/buffer_size": 64.0,
+            "perf/steps_per_s": 1000.0,
+            "side/wall_ms_per_update": 2.0,
+            "first_reward_step": "NaN",
+        }
+        if k % 12 == 0:
+            row["eval/success"] = k / 24
+        rows.append(row)
+    return rows
+
+
+def _curve_runs() -> list[RunRecord]:
+    """A walk arm with seeds 0-4 at the final round (seed 4 failed) and one seed at round 1."""
+    final = [
+        *walk_runs("rnd", [0.5, 0.6, 0.7, 0.8]),
+        make_run("walk", "rnd", method_kw=HALF, seed=4, status="not_ok"),
+    ]
+    earlier = walk_runs("rnd", [0.5], round=1)
+    return [
+        dataclasses.replace(r, step_budget=CURVE_BUDGET)
+        for r in [*uniform_runs(SEP_LOW), *final, *earlier]
+    ]
+
+
+def _curve_export(
+    tmp_path: Path, *, without: tuple[int, ...] = ()
+) -> dict[str, dict[str, Any]]:
+    """The datasets of `_curve_runs`, each run storing `_training_history` of its seed;
+    the final-round walk seeds in `without` have no stored history."""
+    runs = _curve_runs()
+    histories = {
+        r.wandb_id: _training_history(r.seed or 0)
+        for r in runs
+        if not (r.method == "walk" and r.round == 2 and r.seed in without)
+    }
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    conn = _database(tmp_path / "c.sqlite", runs, histories=histories)
+    files = export_datasets(conn, tmp_path / "out")
+    return {f.id: _load(f.path) for f in files}
+
+
+WALK = "maze/walk[p_task=0.5]/rnd"
+
+
+def test_train_curves_has_one_row_per_arm_round_and_training_key(tmp_path: Path):
+    rows = _curve_export(tmp_path)["train_curves"]["rows"]
+    walk = [r for r in rows if r["arm"] == WALK and r["round"] == 2]
+    assert {
+        r["key"] for r in walk
+    } == _TRAIN_KEYS  # no eval/, perf/, side/, n_minibatches
+    assert len(walk) == len(_TRAIN_KEYS)
+    assert {(r["arm"], r["round"]) for r in rows} == {
+        (WALK, 2),
+        (WALK, 1),
+        ("maze/uniform/-", 2),
+    }
+    row = one_row(walk, key="train/curriculum_return")
+    assert set(row) == {
+        "row_id",
+        "group",
+        "task",
+        "arm",
+        "config",
+        "method",
+        "score",
+        "round",
+        "round_name",
+        "key",
+        "n_seeds",
+        "env_steps",
+        "value",
+    }
+    assert (row["group"], row["task"], row["config"]) == (
+        "maze",
+        "maze",
+        "walk[p_task=0.5]/rnd",
+    )
+    assert (row["method"], row["score"], row["round_name"]) == (
+        "walk",
+        "rnd",
+        "Final round",
+    )
+    assert json.loads(row["env_steps"]) == CURVE_GRID
+
+
+def test_train_curve_value_is_the_iqm_over_the_ok_seeds_at_each_grid_point(
+    tmp_path: Path,
+):
+    rows = _curve_export(tmp_path)["train_curves"]["rows"]
+    row = one_row(rows, arm=WALK, round=2, key="train/curriculum_return")
+    assert row["n_seeds"] == 4  # the failed seed 4 is not in it
+    value = json.loads(row["value"])
+    assert len(value) == 25 and value[0] is None  # nothing is logged at step 0
+    # Seeds 0-3 log seed + k at update k: the IQM of four drops the lowest and the highest.
+    assert value[1:] == [pytest.approx(iqm(np.arange(4.0) + k)) for k in range(1, 25)]
+    share = one_row(rows, arm=WALK, round=2, key="env_steps/walk_share")
+    assert json.loads(share["value"]) == [None, *[0.25] * 24]
+
+
+def test_train_curve_points_are_last_values_not_interpolated(tmp_path: Path):
+    runs = [
+        dataclasses.replace(r, step_budget=CURVE_BUDGET) for r in uniform_runs([0.5])
+    ]
+    history = [
+        {"_step": 0, "step": 150, "env_steps/total": 150.0, "ic/success": 0.2},
+        {"_step": 1, "step": 1250, "env_steps/total": 1250.0, "ic/success": 0.8},
+    ]
+    conn = _database(tmp_path / "s.sqlite", runs, histories={runs[0].wandb_id: history})
+    export_datasets(conn, tmp_path / "out")
+    (row,) = _load(tmp_path / "out" / "train_curves.json")["rows"]
+    assert json.loads(row["value"]) == [None, None, *[0.2] * 11, *[0.8] * 12]
+
+
+def test_runs_without_a_stored_history_are_left_out_and_counted(tmp_path: Path):
+    docs = _curve_export(tmp_path, without=(1, 2))
+    train = docs["train_curves"]
+    row = one_row(train["rows"], arm=WALK, round=2, key="train/curriculum_return")
+    assert row["n_seeds"] == 2  # seeds 0 and 3
+    assert json.loads(row["value"])[1] == pytest.approx(2.5)  # mean of 0 + 1 and 3 + 1
+    assert _meta(train)["Runs left out"]["value"].startswith(
+        "2 of 8 ok runs have no stored history"
+    )
+    runs = docs["run_curves"]
+    # Seeds 0 and 3, and the failed seed 4: its history is stored, so the per-run view has it.
+    assert {r["seed"] for r in runs["rows"] if r["arm"] == WALK} == {0, 3, 4}
+    assert _meta(runs)["Runs left out"]["value"].startswith(
+        "2 of 8 final-round runs have no stored history"
+    )
+
+
+def test_an_arm_round_with_no_stored_history_has_no_train_curve(tmp_path: Path):
+    docs = _curve_export(tmp_path, without=(0, 1, 2, 3))
+    assert not [
+        r for r in docs["train_curves"]["rows"] if r["arm"] == WALK and r["round"] == 2
+    ]
+    assert _meta(docs["train_curves"])["Runs left out"]["value"].startswith("4 of 8")
+
+
+def test_curve_meta_says_when_no_run_was_left_out(tmp_path: Path):
+    docs = _curve_export(tmp_path)
+    for dataset_id in ("train_curves", "run_curves"):
+        meta = _meta(docs[dataset_id])
+        assert meta["Runs left out"]["value"].startswith("0 of ")
+        assert meta["Keys left out for size"]["value"] == "none"
+        assert "25 points" in meta["Grid"]["value"]
+
+
+def test_run_curves_has_every_key_of_each_final_round_run(tmp_path: Path):
+    doc = _curve_export(tmp_path)["run_curves"]
+    rows = doc["rows"]
+    assert {r["round"] for r in rows} == {2}  # the round-2 run of the arm is not in it
+    assert (
+        len({r["wandb_id"] for r in rows}) == 8
+    )  # 3 uniform + 5 walk, the failed one too
+    one = [r for r in rows if r["arm"] == WALK and r["seed"] == 1]
+    assert {r["key"] for r in one} == {
+        "_step",
+        "_runtime",
+        "_timestamp",
+        "step",
+        "env_steps/total",
+        "env_steps/train",
+        "env_steps/walk",
+        "train/curriculum_return",
+        "ic/success",
+        "ppo/approx_kl",
+        "ppo/n_minibatches",
+        "method/buffer_size",
+        "perf/steps_per_s",
+        "side/wall_ms_per_update",
+        "eval/success",
+    }  # `first_reward_step` is NaN throughout: a key with no number has no row
+    row = one_row(one, key="eval/success")
+    assert set(row) == {
+        "row_id",
+        "wandb_id",
+        "group",
+        "arm",
+        "config",
+        "round",
+        "seed",
+        "key",
+        "env_steps",
+        "value",
+    }
+    assert row["wandb_id"] == f"{WALK}@r2s1" and row["config"] == "walk[p_task=0.5]/rnd"
+    assert json.loads(row["env_steps"]) == CURVE_GRID
+    assert json.loads(row["value"]) == [*[0] * 12, *[0.5] * 12, 1]
+    runtime = one_row(one, key="_runtime")
+    assert json.loads(runtime["value"]) == [None, *[0.5 * k for k in range(1, 25)]]
+    returns = one_row(one, key="train/curriculum_return")
+    assert json.loads(returns["value"]) == [None, *range(2, 26)]
+
+
+def test_run_curves_include_a_failed_final_round_run_that_has_a_history(
+    tmp_path: Path,
+):
+    runs = _curve_runs()
+    failed = next(r for r in runs if r.status == "not_ok")
+    histories = {r.wandb_id: _training_history(r.seed or 0, updates=3) for r in runs}
+    conn = _database(tmp_path / "f.sqlite", runs, histories=histories)
+    export_datasets(conn, tmp_path / "out")
+    rows = _load(tmp_path / "out" / "run_curves.json")["rows"]
+    row = one_row(rows, wandb_id=failed.wandb_id, key="ic/success")
+    assert json.loads(row["value"]) == [None, *[0.5] * 24]  # its last log, carried on
+    train = _load(tmp_path / "out" / "train_curves.json")["rows"]
+    assert one_row(train, arm=WALK, round=2, key="ic/success")["n_seeds"] == 4
+
+
+def test_a_key_that_is_not_a_number_is_named_in_the_meta(tmp_path: Path):
+    runs = [
+        dataclasses.replace(r, step_budget=CURVE_BUDGET) for r in uniform_runs([0.5])
+    ]
+    history = [
+        {"step": 100, "env_steps/total": 100.0, "ic/success": 0.2, "method/note": "a"},
+        {"ic/success": 0.9},  # no env steps: it cannot be placed
+    ]
+    conn = _database(tmp_path / "s.sqlite", runs, histories={runs[0].wandb_id: history})
+    export_datasets(conn, tmp_path / "out")
+    for dataset_id in ("train_curves", "run_curves"):
+        doc = _load(tmp_path / "out" / f"{dataset_id}.json")
+        assert "method/note" not in {r["key"] for r in doc["rows"]}
+        meta = _meta(doc)
+        assert meta["Keys left out as not numbers"]["value"] == "method/note (1 run)"
+        assert meta["History rows without env steps"]["value"].startswith("1 row")
+
+
+def test_curve_keys_are_cut_lowest_priority_first_when_the_file_would_be_too_big(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    full = _curve_export(tmp_path / "full")["train_curves"]
+    per_key = len(json.dumps(full["rows"]).encode()) / len(_TRAIN_KEYS)
+    # What the real cap leaves of a file for the meta; the rows must keep to their cap.
+    meta_room = DATASET_BYTES_MAX - ds.CURVE_ROWS_BYTES_MAX
+    assert 0 < meta_room <= 500_000
+    cap = int(3.5 * per_key)
+    monkeypatch.setattr(ds, "CURVE_ROWS_BYTES_MAX", cap)
+    docs = _curve_export(tmp_path / "cut")
+    train = docs["train_curves"]
+    kept = {r["key"] for r in train["rows"]}
+    assert kept == {"train/curriculum_return", "ic/success", "method/buffer_size"}
+    assert _meta(train)["Keys left out for size"]["value"].startswith(
+        "env_steps/walk_share, ppo/approx_kl, env_steps/train_share"
+    )
+    # Every arm-round keeps the same keys: a key is in for all of them or for none.
+    assert {
+        (r["arm"], r["round"]): 0 for r in train["rows"] if r["key"] == "ic/success"
+    }.keys() == {(r["arm"], r["round"]) for r in full["rows"]}
+    runs = docs["run_curves"]
+    assert "eval/success" in {r["key"] for r in runs["rows"]}
+    assert "_timestamp" in _meta(runs)["Keys left out for size"]["value"]
+    assert "_timestamp" not in {r["key"] for r in runs["rows"]}
+    for dataset_id in ("train_curves", "run_curves"):
+        assert len(json.dumps(docs[dataset_id]["rows"]).encode()) <= cap
+        size = len((tmp_path / "cut" / "out" / f"{dataset_id}.json").read_bytes())
+        assert size <= cap + meta_room  # so a file at the real cap is under 15 MB
+
+
+def test_curve_datasets_say_how_a_point_is_made(tmp_path: Path):
+    conn = _database(tmp_path / "s.sqlite", _curve_runs())
+    files = {f.id: f for f in export_datasets(conn, tmp_path / "out")}
+    for dataset_id in ("train_curves", "run_curves"):
+        text = files[dataset_id].description
+        assert "last value logged at or before" in text
+        assert "no interpolation" in text and "no smoothing" in text
+        code = _meta(_load(files[dataset_id].path))["Code"]["value"]
+        assert "def run_series" in code
+    assert "IQM" in files["train_curves"].description
+    assert (
+        "def _train_curve_rows"
+        in _meta(_load(files["train_curves"].path))["Code"]["value"]
+    )

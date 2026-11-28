@@ -267,7 +267,15 @@ and the read commands exit 1 when the database does not exist yet.
 does not match the current snapshot (rerun `analyse` after every `ingest`), or when the analysis
 disagrees with the sweep's `report.json`. `analyse` exits 1 when state files are present but the
 last `ingest` did not apply them. `ingest` exits 1 with one line when W&B stays unreachable.
-A database written before schema version 2 is refused: delete it and ingest again.
+A database written before schema version 3 is refused: delete it and ingest again.
+
+`ingest` keeps every run's whole W&B history, every key of every row as received (`_runtime` and
+`_timestamp` too), in the table `run_history`, one zlib-compressed row per run;
+`store.read_history`, `read_history_rows` and `iter_histories` read it back. The `dashboard`
+datasets `train_curves` (per arm and round) and `run_curves` (per final-round run) are built
+from it on a 25-point grid of the step budget. When either would pass the 15 MB a dataset file
+may hold, whole keys are left out in the priority order set in
+`src/resetsweep/results/dashboard/datasets.py`, and the file's meta names them.
 
 ## Known limits
 
