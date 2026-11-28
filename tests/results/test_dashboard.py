@@ -1,6 +1,7 @@
 """Dashboard datasets and page files for the claude.ai Data type: the exported JSON files, the
 store batch, and the static rules the page type sets for `index.html` and `app.js`."""
 
+import dataclasses
 import json
 import re
 import shutil
@@ -1108,3 +1109,150 @@ def test_duplicate_runs_are_counted_exported_and_shown(tmp_path: Path):
     export_datasets(without, tmp_path / "out2")
     (plain,) = _load(tmp_path / "out2" / "snapshot.json")["rows"]
     assert plain["duplicate_runs"] == 0
+
+
+# --- arm_rounds: end-of-training values and compute cost ------------------------------------------
+
+
+def _end_run(run: RunRecord, summary: dict[str, Any], **fields: Any) -> RunRecord:
+    return dataclasses.replace(run, summary_json=json.dumps(summary), **fields)
+
+
+def _end_value_runs() -> list[RunRecord]:
+    """maze, final round: uniform (wall 10, 12, 14 s) and a walk arm with three ok seeds and
+    one failed; claw: the walk arm alone, so it has no uniform to compare with."""
+    uniform = [
+        _end_run(r, {}, wall_s=w, steps_per_s=5.0e5)
+        for r, w in zip(uniform_runs(SEP_LOW), (10.0, 14.0, 12.0), strict=True)
+    ]
+    summaries = [
+        {
+            "ic/success": 0.2,
+            "ic/never_succeeded_share": 0.5,
+            "ic/sampling_entropy": 1.0,
+            "train/curriculum_return": 3.0,
+            "first_reward_step": 4096.0,
+            "ppo/explained_var": 0.9,
+            "ppo/approx_kl": 0.01,
+            "side/wall_ms_per_update": 2.0,
+        },
+        {
+            "ic/success": "NaN",  # W&B's NaN: this seed is not in the median
+            "ic/never_succeeded_share": 0.25,
+            "ic/sampling_entropy": 2.0,
+            "train/curriculum_return": 5.0,
+            "first_reward_step": "NaN",
+            "ppo/explained_var": 0.5,
+            "ppo/approx_kl": 0.03,
+            "side/wall_ms_per_update": 4.0,
+        },
+        {
+            "ic/success": 0.6,
+            "ic/never_succeeded_share": 0.0,
+            "ic/sampling_entropy": 4.0,
+            "train/curriculum_return": 4.0,
+            "ppo/explained_var": 0.7,
+            "ppo/approx_kl": 0.02,
+            "side/wall_ms_per_update": 9.0,
+        },
+    ]
+    budget = [  # (total, walk, scout, screen): overhead shares 0.5, 0.25, 0.0
+        (100.0, 30.0, 10.0, 10.0),
+        (100.0, 25.0, 0.0, 0.0),
+        (100.0, 0.0, 0.0, 0.0),
+    ]
+    walk = [
+        _end_run(
+            r,
+            summary,
+            wall_s=w,
+            steps_per_s=sps,
+            steps_to_first_reward=first,
+            env_steps_total=total,
+            env_steps_walk=walked,
+            env_steps_scout=scout,
+            env_steps_screen=screen,
+        )
+        for r, summary, w, sps, first, (total, walked, scout, screen) in zip(
+            walk_runs("rnd", SEP_HIGH),
+            summaries,
+            (20.0, 60.0, 30.0),
+            (1.0e5, 3.0e5, 2.0e5),
+            (8192.0, None, 4096.0),
+            budget,
+            strict=True,
+        )
+    ]
+    failed = _end_run(
+        make_run("walk", "rnd", method_kw=HALF, seed=3, status="not_ok"),
+        {"ic/success": 0.99, "ppo/approx_kl": 9.0},
+        wall_s=999.0,
+    )
+    alone = [
+        _end_run(r, {}, wall_s=50.0) for r in walk_runs("rnd", SEP_HIGH, task="claw")
+    ]
+    return [*uniform, *walk, failed, *alone]
+
+
+@pytest.fixture
+def end_values(tmp_path: Path) -> dict[str, dict[str, Any]]:
+    conn = _database(tmp_path / "e.sqlite", _end_value_runs())
+    files = export_datasets(conn, tmp_path / "out")
+    return {f.id: _load(f.path) for f in files}
+
+
+def test_arm_rounds_has_the_median_end_of_training_values_of_the_ok_seeds(end_values):
+    row = one_row(end_values["arm_rounds"]["rows"], arm="maze/walk[p_task=0.5]/rnd")
+    assert row["seeds_ok"] == 3 and row["seeds_not_ok"] == 1
+    assert (row["end_ic_success"], row["end_ic_success_seeds"]) == (
+        pytest.approx(0.4),
+        2,
+    )
+    assert row["end_ic_never_succeeded_share"] == 0.25
+    assert row["end_ic_never_succeeded_share_seeds"] == 3
+    assert row["end_ic_sampling_entropy"] == 2.0
+    assert row["end_curriculum_return"] == 4.0
+    assert (row["end_ppo_explained_var"], row["end_ppo_approx_kl"]) == (0.7, 0.02)
+    assert row["end_ppo_approx_kl_seeds"] == 3  # the failed seed's 9.0 is not in it
+    assert (row["first_reward_step"], row["first_reward_step_seeds"]) == (4096.0, 1)
+    assert row["steps_to_first_reward"] == pytest.approx(6144.0)
+    assert row["steps_to_first_reward_seeds"] == 2
+
+
+def test_arm_rounds_overhead_share_is_walk_scout_and_screen_over_total(end_values):
+    row = one_row(end_values["arm_rounds"]["rows"], arm="maze/walk[p_task=0.5]/rnd")
+    assert (row["overhead_share"], row["overhead_share_seeds"]) == (0.25, 3)
+
+
+def test_arm_rounds_has_compute_cost_against_uniform_of_the_same_group_and_round(
+    end_values,
+):
+    rows = end_values["arm_rounds"]["rows"]
+    walk = one_row(rows, arm="maze/walk[p_task=0.5]/rnd")
+    assert (walk["wall_s"], walk["wall_s_seeds"]) == (30.0, 3)
+    assert (walk["steps_per_s"], walk["steps_per_s_seeds"]) == (2.0e5, 3)
+    assert (walk["side_ms_per_update"], walk["side_ms_per_update_seeds"]) == (4.0, 3)
+    assert walk["wall_vs_uniform"] == pytest.approx(30.0 / 12.0)
+    uniform = one_row(rows, arm="maze/uniform/-")
+    assert uniform["wall_s"] == 12.0 and uniform["wall_vs_uniform"] == 1.0
+    assert uniform["side_ms_per_update"] is None
+    assert uniform["side_ms_per_update_seeds"] == 0
+    assert uniform["end_ic_success"] is None and uniform["overhead_share"] is None
+
+
+def test_arm_rounds_wall_vs_uniform_is_none_without_an_ok_uniform_run(end_values):
+    alone = one_row(end_values["arm_rounds"]["rows"], arm="claw/walk[p_task=0.5]/rnd")
+    assert alone["wall_s"] == 50.0 and alone["wall_vs_uniform"] is None
+
+
+def test_arm_rounds_meta_documents_every_added_column(end_values):
+    doc = end_values["arm_rounds"]
+    text = _meta(doc)["Columns the export adds"]["value"]
+    # `ok_seeds` is the analysis table's own list of seeds, not a count the export adds.
+    added = [c for c in doc["rows"][0] if c.endswith("_seeds") and c != "ok_seeds"]
+    assert len(added) == 12
+    for count in added:
+        assert f"`{count.removesuffix('_seeds')}`" in text
+    assert "`wall_vs_uniform`" in text and "`<column>_seeds`" in text
+    assert "shared GPU" in text and "9%" in text
+    assert "def _end_columns" in _meta(doc)["Export step"]["value"]

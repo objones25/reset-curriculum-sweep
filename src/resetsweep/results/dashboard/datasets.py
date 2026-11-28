@@ -17,8 +17,9 @@ Rules the rows follow:
 - A row with a verdict has `claim` (`common.is_claim`): only then may the page state the
   verdict as a finding. It also has `sweep_finished`, one of the things a claim needs.
 - The export adds columns the page needs side by side (`task`, `round_name`, `claim`, and on
-  `arm_rounds` the leaderboard's score and verdict of the same round); it changes no number
-  the analysis wrote. `curves` and `snapshot` are the two datasets computed here.
+  `arm_rounds` the leaderboard's score and verdict of the same round and the medians of
+  the ok runs' end-of-training values and compute cost); it changes no number the analysis
+  wrote. `curves`, `train_curves`, `run_curves` and `snapshot` are computed here.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from dataclasses import dataclass
 from functools import cache, partial
 from importlib import resources
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final
 from urllib.parse import quote
 
@@ -153,6 +155,9 @@ class _Spec:
     made_by: Callable[..., Any]
     rows: Callable[[_Inputs], list[Row]]
     export_step: Callable[..., Any] | None = None
+    notes: Mapping[str, str] = MappingProxyType(
+        {}
+    )  # further meta entries, label -> text
 
 
 # --- small helpers ------------------------------------------------------------------------------
@@ -483,11 +488,114 @@ def _board_rows(inputs: _Inputs, *, round: int) -> list[Row]:
     return rows
 
 
+# Median columns of `arm_rounds` read from a run's W&B summary: column -> summary key.
+_END_SUMMARY: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "end_ic_success": "ic/success",
+        "end_ic_never_succeeded_share": "ic/never_succeeded_share",
+        "end_ic_sampling_entropy": "ic/sampling_entropy",
+        "end_curriculum_return": "train/curriculum_return",
+        "end_ppo_explained_var": "ppo/explained_var",
+        "end_ppo_approx_kl": "ppo/approx_kl",
+        "first_reward_step": "first_reward_step",
+        "side_ms_per_update": "side/wall_ms_per_update",
+    }
+)
+# Median columns read from the stored run record: column -> `RunRecord` field.
+_END_RECORD: Final = ("steps_to_first_reward", "wall_s", "steps_per_s")
+_UNIFORM: Final = "uniform"
+
+_ARM_ROUND_COLUMNS_TEXT: Final = (
+    "Each of these is the median over the arm-round's ok seeds (one run per seed, as in "
+    "every statistic) of one number per run, taken from the run's W&B summary: the last "
+    "value the run logged. A seed whose value is missing or not a finite number is left "
+    "out, and `<column>_seeds` is the number of seeds the median was taken over; the "
+    "column is null when that is 0.\n"
+    "`end_ic_success`: `ic/success`, the success share over the start states the "
+    "curriculum used, at the end of training.\n"
+    "`end_ic_never_succeeded_share`: `ic/never_succeeded_share` at the end.\n"
+    "`end_ic_sampling_entropy`: `ic/sampling_entropy` at the end.\n"
+    "`end_curriculum_return`: `train/curriculum_return` at the end.\n"
+    "`end_ppo_explained_var`, `end_ppo_approx_kl`: `ppo/explained_var` and "
+    "`ppo/approx_kl` of the last PPO update.\n"
+    "`first_reward_step`: the summary's `first_reward_step`.\n"
+    "`steps_to_first_reward`: env steps charged when an evaluation first reached the "
+    "reward; a seed that never did is left out (see `reached_share`).\n"
+    "`overhead_share`: (walk + scout + screen env steps) / total env steps charged; a "
+    "seed needs all four counts.\n"
+    "`wall_s`: the run's wall-clock seconds.\n"
+    "`steps_per_s`: `perf/steps_per_s`, of the last update.\n"
+    "`side_ms_per_update`: `side/wall_ms_per_update`, the side model's wall time per "
+    "update; null for an arm that does not log it.\n"
+    "`wall_vs_uniform`: the arm-round's median `wall_s` divided by the median `wall_s` "
+    "of the ok runs of `uniform` in the same task group and round; null when uniform "
+    "has no ok run with a wall time there. It has no `_seeds` column.\n"
+    "Wall time on a shared GPU is noisy: identical uniform runs in one group and round "
+    "varied by about 9% (coefficient of variation) in this sweep's database, so a "
+    "`wall_vs_uniform` near 1 is not a difference."
+)
+
+
+def _overhead_share(run: RunRecord) -> float | None:
+    """(walk + scout + screen) / total env steps of one run; None unless all four are known."""
+    parts = (run.env_steps_walk, run.env_steps_scout, run.env_steps_screen)
+    total = run.env_steps_total
+    if total is None or total <= 0 or any(p is None for p in parts):
+        return None
+    return sum(p for p in parts if p is not None) / total
+
+
+def _median(values: Sequence[float | None]) -> tuple[float | None, int]:
+    """(median of the finite values, how many there were); (None, 0) without any."""
+    finite = [v for v in values if v is not None and math.isfinite(v)]
+    return (float(np.median(finite)) if finite else None), len(finite)
+
+
+def _end_columns(ok_runs: Sequence[RunRecord], uniform_wall_s: float | None) -> Row:
+    """The columns `_arm_round_rows` adds from an arm-round's ok runs: medians of the
+    end-of-training values and of the compute cost, each with `<column>_seeds`, and
+    `wall_vs_uniform` (`uniform_wall_s` is uniform's median wall time in the same group and
+    round, None when it has no ok run)."""
+    summaries = [json.loads(r.summary_json) for r in ok_runs]
+    per_run: dict[str, list[float | None]] = {
+        column: [_number(s.get(key)) for s in summaries]
+        for column, key in _END_SUMMARY.items()
+    }
+    per_run["overhead_share"] = [_overhead_share(r) for r in ok_runs]
+    for field in _END_RECORD:
+        per_run[field] = [getattr(r, field) for r in ok_runs]
+    out: Row = {}
+    for column, values in per_run.items():
+        out[column], out[f"{column}_seeds"] = _median(values)
+    wall = out["wall_s"]
+    out["wall_vs_uniform"] = (
+        None if wall is None or not uniform_wall_s else wall / uniform_wall_s
+    )
+    return out
+
+
 def _arm_round_rows(inputs: _Inputs) -> list[Row]:
     """`arm_rounds` as written, plus `task`, `round_name`, and the arm's row on the
     leaderboard of the same round: `on_leaderboard`, `rank`, `k`, `normalised`,
     `raw_diff_vs_uniform`, `prob_improvement`, `p_bh`, `verdict`, `evidence`, `statuses`,
-    `sweep_finished` and `claim` (None, and `claim` false, for an arm that is not on it)."""
+    `sweep_finished` and `claim` (None, and `claim` false, for an arm that is not on it).
+
+    It also adds the `_end_columns` of the row's ok runs (the ok runs among its
+    `wandb_ids`): medians of what each run logged last and of its compute cost. They are
+    computed here, from the stored runs, and the analysis table is left as it is."""
+    by_id = {r.wandb_id: r for r in inputs.runs}
+    ok_runs = {
+        (row["arm"], row["round"]): [
+            by_id[i] for i in row["wandb_ids"] if by_id[i].status == "ok"
+        ]
+        for row in inputs.tables["arm_rounds"]
+    }
+    uniform_wall: dict[tuple[str, int], list[float | None]] = {}
+    for row in inputs.tables["arm_rounds"]:
+        if row["method"] == _UNIFORM:
+            uniform_wall.setdefault((row["group"], row["round"]), []).extend(
+                r.wall_s for r in ok_runs[row["arm"], row["round"]]
+            )
     boards = {
         (row["arm"], round): row
         for round in ROUND_NAMES
@@ -519,6 +627,8 @@ def _arm_round_rows(inputs: _Inputs) -> list[Row]:
             statuses=board["statuses"],
             sweep_finished=finished,
         )
+        uniform_wall_s, _ = _median(uniform_wall.get((row["group"], row["round"]), []))
+        out.update(_end_columns(ok_runs[row["arm"], row["round"]], uniform_wall_s))
         rows.append(out)
     return rows
 
@@ -579,11 +689,14 @@ _SPECS: Final[tuple[_Spec, ...]] = (
     _Spec(
         "arm_rounds",
         "Arms by round",
-        "One row per arm and round: seeds, per-seed values, IQM AUC and its interval.",
+        "One row per arm and round: seeds, per-seed values, IQM AUC and its interval, "
+        "and medians over the ok seeds of the end-of-training values, the overhead share "
+        "and the compute cost (wall time, also against uniform).",
         "analyse",
         analysis.arm_rounds,
         _arm_round_rows,
         _arm_round_rows,
+        notes=MappingProxyType({"Columns the export adds": _ARM_ROUND_COLUMNS_TEXT}),
     ),
     *[
         _Spec(
@@ -715,6 +828,12 @@ _SPECS: Final[tuple[_Spec, ...]] = (
 )
 
 
+# Functions an export step calls whose source readers need beside it, by dataset id.
+_EXPORT_HELPERS: Final[Mapping[str, tuple[Callable[..., Any], ...]]] = MappingProxyType(
+    {"arm_rounds": (_end_columns, _median, _overhead_share)}
+)
+
+
 # --- export -------------------------------------------------------------------------------------
 
 
@@ -741,12 +860,18 @@ def _meta(spec: _Spec, analysis: Mapping[str, Any]) -> list[dict[str, str]]:
                 "label": "Export step",
                 # `_decorate` adds the columns in every reshaped table.
                 "value": "\n\n".join(
-                    inspect.getsource(f) for f in (spec.export_step, _decorate)
+                    inspect.getsource(f)
+                    for f in (
+                        spec.export_step,
+                        *_EXPORT_HELPERS.get(spec.id, ()),
+                        _decorate,
+                    )
                 ),
                 "type": "code",
                 "lang": "python",
             }
         )
+    meta.extend({"label": label, "value": value} for label, value in spec.notes.items())
     # The analysis the rows come from, which `_load` has tied to the current snapshot.
     words = provenance(analysis)
     words["Statuses"] = _STATUSES_TEXT[bool(analysis["statuses_authoritative"])]
