@@ -298,7 +298,15 @@ function forestRows(rows, top) {
     .sort((a, b) => a.rank - b.rank);
 }
 
-const firstGroup = (rows) => rows.map((r) => r.group).sort()[0] ?? null;
+/** The task group the Task view opens on before a choice: among groups whose final round has
+ *  an arm above uniform, the one with the most final-round arms (then any group; ties: by
+ *  name), so the first view has a leaderboard worth reading. `board` is the final-round
+ *  leaderboard. The same rule is written out in the task_board calc, where readers see it. */
+const firstGroup = (rows, board = []) => {
+  const above = new Set(board.filter((r) => r.raw_diff_vs_uniform > 0).map((r) => r.group));
+  return [...rows].sort((a, b) => (above.has(b.group) - above.has(a.group))
+    || ((b.arms_r2 ?? 0) - (a.arms_r2 ?? 0)) || (a.group < b.group ? -1 : a.group > b.group ? 1 : 0))[0]?.group ?? null;
+};
 const pick = (params, name) => {
   const value = params[name];
   return value === undefined || value === null ? DEFAULTS[name] : value;
@@ -338,12 +346,17 @@ dash.calc('headline', {
 
 dash.calc('task_board', {
   title: 'Leaderboard of the chosen task group and round',
-  description: 'The rows of one round\'s leaderboard for the task group chosen in the Task view. Nothing is recomputed: the rows are picked, not changed.',
+  description: 'The rows of one round\'s leaderboard for the task group chosen in the Task view (before a choice, among the groups whose final round has an arm above uniform, the one with the most final-round arms). Nothing is recomputed: the rows are picked, not changed.',
   inputs: ['leaderboard_r0', 'leaderboard_r1', 'leaderboard_r2', 'funnel'],
   fn: (leaderboard_r0, leaderboard_r1, leaderboard_r2, funnel) => {
     const params = dash.params();
     const round = Number(params.task_round ?? 2);
-    const group = params.task_group ?? funnel.map((r) => r.group).sort()[0];
+    // No group chosen yet: among groups whose final round has an arm above uniform, the one
+    // with the most final-round arms (ties: by name).
+    const above = new Set(leaderboard_r2.filter((r) => r.raw_diff_vs_uniform > 0).map((r) => r.group));
+    const opening = [...funnel].sort((a, b) => (above.has(b.group) - above.has(a.group))
+      || ((b.arms_r2 ?? 0) - (a.arms_r2 ?? 0)) || (a.group < b.group ? -1 : a.group > b.group ? 1 : 0))[0];
+    const group = params.task_group ?? opening?.group;
     return [leaderboard_r0, leaderboard_r1, leaderboard_r2][round].filter((r) => r.group === group);
   },
 });
@@ -500,7 +513,13 @@ function showTab(name, link) {
     else tab.removeAttribute('aria-current');
   });
   currentTab = name;
-  if (link) dash.setLink(name);
+  if (link) {
+    dash.setLink(name);
+    // Opened from further down the page: bring the new section's start into view under the
+    // sticky tabs instead of leaving the reader partway down it.
+    const tabs = document.getElementById('tabs');
+    if (tabs && tabs.getBoundingClientRect().top <= 1) tabs.scrollIntoView({ block: 'start' });
+  }
   return true;
 }
 
@@ -628,10 +647,32 @@ function glossaryLink(text, target) {
   return a;
 }
 
-function appendParts(el, parts) {
+
+/** Settings as a reader reads them: "[a=1,b=2]" -> "a=1, b=2". */
+const settingsText = (text) => text.replace(/^\[|\]$/g, '').replace(/,(?=\S)/g, ', ');
+
+/** An arm's name as chips: the method (filled) and the score (outlined), each followed by its
+ *  settings in quiet type; a task name in medium weight with its settings muted. */
+function appendArm(el, parts) {
+  const box = document.createElement('span');
+  box.className = 'rs-arm';
+  let last = null;
   for (const part of parts) {
-    el.append(part.key ? glossaryLink(part.text, { key: part.key }) : part.text);
+    if (part.key) {
+      const kind = part.key.slice(0, part.key.indexOf(':'));
+      const chip = document.createElement('span');
+      chip.className = kind === 'method' ? 'rs-chip rs-chip-m' : kind === 'score' ? 'rs-chip rs-chip-s' : 'rs-task';
+      chip.append(glossaryLink(part.text, { key: part.key }));
+      box.append(chip);
+      last = kind;
+    } else if (part.text.trim() !== '/') {
+      const kw = document.createElement('span');
+      kw.className = last === 'task' ? 'rs-task-kw' : 'rs-kw';
+      kw.textContent = settingsText(part.text);
+      box.append(kw);
+    }
   }
+  el.append(box);
 }
 
 const armText = (row) => nameParts(row).map((p) => p.text).join('');
@@ -678,9 +719,9 @@ function fillCell(td, fmt, field, row) {
   } else if (value === null || value === undefined) {
     td.textContent = DASH;
   } else if (fmt === 'group') {
-    appendParts(td, nameParts({ group: value }));
+    appendArm(td, nameParts({ group: value }));
   } else if (fmt === 'config') {
-    appendParts(td, nameParts({ config: value, method: row.method, score: row.score }));
+    appendArm(td, nameParts({ config: value, method: row.method, score: row.score }));
   } else if (fmt === 'task' || fmt === 'method') {
     td.append(glossaryLink(String(value), { key: `${fmt}:${value}` }));
   } else if (fmt === 'score' || fmt === 'scorekey') {
@@ -778,8 +819,10 @@ const inGroup = (name) => (row) => !param(name) || row.group === param(name);
 
 /** A chart's drawing surface inside `el`: an svg sized to the element's own width, labelled
  *  for screen readers, and a tooltip kept inside the same box. */
-function chartSvg(el, height, label) {
-  const width = Math.max(el.clientWidth, 220);
+function chartSvg(el, height, label, minWidth = 220) {
+  const style = getComputedStyle(el);
+  const inner = el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  const width = Math.max(inner, minWidth);
   const plot = d3.select(el).append('div').attr('class', 'rs-plot');
   const svg = plot.append('svg')
     .attr('class', 'rs-svg')
@@ -887,7 +930,10 @@ function drawSelect(source, options) {
     const choices = got.status === 'ok' ? options(got.data, sel) : [];
     sel.replaceChildren(...choices.map(([text, value]) => new Option(text, value)));
     const wanted = param(name);
-    sel.value = wanted === null && choices.length ? choices[0][1] : String(wanted ?? '');
+    const board = dash.data('leaderboard_r2');
+    const fallback = name === 'task_group' && got.status === 'ok'
+      ? firstGroup(got.data, board.status === 'ok' ? board.data : []) : choices[0]?.[1];
+    sel.value = wanted === null && choices.length ? fallback : String(wanted ?? '');
   };
 }
 
@@ -928,8 +974,8 @@ dash.draw('explorer-arm', (el) => {
 const taskGroup = () => {
   const chosen = param('task_group');
   if (chosen) return chosen;
-  const funnel = dash.data('funnel');
-  return funnel.status === 'ok' ? firstGroup(funnel.data) : null;
+  const [funnel, board] = [dash.data('funnel'), dash.data('leaderboard_r2')];
+  return funnel.status === 'ok' ? firstGroup(funnel.data, board.status === 'ok' ? board.data : []) : null;
 };
 const atRound = (name) => (row) => row.round === Number(param(name));
 
@@ -1066,10 +1112,11 @@ dash.draw('forest', (el) => {
   const all = rows.flatMap((r, i) => [r.iqm_k, r.ci_low, r.ci_high, ...seeds[i]]).filter(isNum);
   let [low, high] = d3.extent(all);
   if (low === high) [low, high] = [Math.max(0, low - 0.05), Math.max(0, low - 0.05) + 0.1];
-  const tickFormat = d3.format('.2f');
-  const edge = textWidth(svg, [tickFormat(high)], 'rs-dim') / 2 + 4;
+  const edge = textWidth(svg, [d3.format('.3f')(high)], 'rs-dim') / 2 + 4;
   const x = d3.scaleLinear().domain([low, high]).nice().range([edge, width - edge]);
   const ticks = x.ticks(Math.max(2, Math.floor((width - 2 * edge) / 80)));
+  // As many decimals as the tick step needs, so no two ticks print the same number.
+  const tickFormat = d3.format(`.${Math.max(2, d3.precisionFixed(ticks.length > 1 ? ticks[1] - ticks[0] : 0.01))}f`);
   const bottom = topPad + rows.length * rowH;
   svg.append('g').selectAll('line').data(ticks).join('line').attr('class', 'rs-gridline')
     .attr('x1', x).attr('x2', x).attr('y1', topPad).attr('y2', bottom);
@@ -1311,6 +1358,145 @@ dash.draw('heatmap', (el) => {
         }
       });
   });
+});
+
+// --- drawing: the results map (task group x method, final round) -------------------------------
+
+const MAP_FLOOR = 0.08; // the lightest fill, so a score just above uniform still shows
+
+dash.draw('map-ramp', (el) => {
+  const c = dash.colors[0];
+  el.style.background = `linear-gradient(to right, color-mix(in srgb, ${c} ${MAP_FLOOR * 100}%, transparent), ${c})`;
+});
+
+dash.draw('results-map', (el) => {
+  if (!ready(el, 'method_effect')) return;
+  const rows = dash.data('method_effect').data;
+  if (rows.length === 0) {
+    message(el, 'No method has an arm in this snapshot.');
+    return;
+  }
+  el.replaceChildren();
+  const cell = new Map(rows.map((r) => [`${r.group} | ${r.method}`, r]));
+  const groups = [...new Set(rows.map((r) => r.group))];
+  const scaled = new Set(rows.filter((r) => isNum(r.best_normalised)).map((r) => r.group));
+  groups.sort((a, b) => (scaled.has(b) - scaled.has(a)) || (a < b ? -1 : a > b ? 1 : 0));
+  const top = new Map(groups.map((g) => [g, d3.max(rows.filter((r) => r.group === g), (r) => r.best_normalised)]));
+  const leads = (r) => isNum(r.best_normalised) && r.best_normalised === top.get(r.group);
+  const ledBy = d3.rollup(rows.filter(leads), (v) => v.length, (r) => r.method);
+  const meanOf = (m) => d3.mean(rows.filter((r) => r.method === m && isNum(r.best_normalised)), (r) => r.best_normalised) ?? -Infinity;
+  const methods = [...new Set(rows.map((r) => r.method))]
+    .filter((m) => !CONTROL_METHODS.includes(m))
+    .sort((a, b) => ((ledBy.get(b) ?? 0) - (ledBy.get(a) ?? 0)) || (meanOf(b) - meanOf(a)));
+  const controls = CONTROL_METHODS.filter((m) => rows.some((r) => r.method === m));
+  const cols = [...methods, ...controls];
+  const rowOf = (g) => rows.find((r) => r.group === g);
+  const rightText = (g) => (scaled.has(g)
+    ? (isNum(rowOf(g).k) ? seedsText(rowOf(g).k) : DASH)
+    : flagsText(rowOf(g).group_flags));
+
+  const probe = chartSvg(el, 10, '');
+  const left = textWidth(probe.svg, groups) + 14;
+  const right = textWidth(probe.svg, groups.map(rightText), 'rs-dim') + 14;
+  const colW = textWidth(probe.svg, cols, 'rs-col');
+  el.replaceChildren();
+  const gap = controls.length ? 14 : 0;
+  const avail = Math.max(el.clientWidth - parseFloat(getComputedStyle(el).paddingLeft) * 2, 220);
+  const cw = Math.max(34, Math.min(92, (avail - left - right - gap) / cols.length));
+  const rotate = colW > cw - 8;
+  const headH = rotate ? colW * 0.72 + 14 : 26;
+  const [ch, footH] = [30, 34];
+  const width = left + cols.length * cw + gap + right;
+  const height = headH + groups.length * ch + footH;
+  const led = cols.map((m) => ledBy.get(m) ?? 0);
+  const { svg, tip } = chartSvg(
+    el, height,
+    `Best final-round normalised score of ${cols.length} methods in ${groups.length} task groups. Task groups led: ${cols.map((m, i) => `${m} ${led[i]}`).join(', ')}.`,
+    width,
+  );
+  const x = (i) => left + i * cw + (i >= methods.length ? gap : 0);
+  const y = (j) => headH + j * ch;
+
+  svg.append('g').selectAll('text').data(cols).join('text')
+    .attr('class', (m) => `rs-col${controls.includes(m) ? ' rs-dim' : ''}`)
+    .attr('transform', (m, i) => (rotate
+      ? `translate(${x(i) + cw / 2 + 4},${headH - 8}) rotate(-40)`
+      : `translate(${x(i) + cw / 2},${headH - 10})`))
+    .attr('text-anchor', rotate ? 'start' : 'middle')
+    .text((m) => m);
+  const rowG = svg.append('g').selectAll('g').data(groups).join('g')
+    .attr('transform', (g, j) => `translate(0,${y(j)})`);
+  rowG.append('text').attr('class', (g) => (scaled.has(g) ? 'rs-strong' : 'rs-dim'))
+    .attr('x', left - 12).attr('y', ch / 2).attr('dy', '0.32em').attr('text-anchor', 'end')
+    .text((g) => g);
+  rowG.append('text').attr('class', 'rs-dim').attr('x', width - right + 12).attr('y', ch / 2)
+    .attr('dy', '0.32em').text(rightText);
+
+  const cells = groups.flatMap((g, j) => cols.map((m, i) => ({ g, m, i, j, r: cell.get(`${g} | ${m}`) })));
+  const c = svg.append('g').selectAll('g').data(cells).join('g')
+    .attr('transform', (d) => `translate(${x(d.i)},${y(d.j)})`);
+  c.append('rect').attr('x', 1.5).attr('y', 1.5).attr('width', cw - 3).attr('height', ch - 3).attr('rx', 4)
+    .style('fill', 'none').style('stroke', 'var(--cds-chart-grid)');
+  const valued = c.filter((d) => d.r && isNum(d.r.best_normalised));
+  valued.append('rect').attr('x', 1.5).attr('y', 1.5).attr('width', cw - 3).attr('height', ch - 3).attr('rx', 4)
+    .style('fill', (d) => (d.r.best_normalised < 0 ? 'var(--color-bad)' : dash.colors[0]))
+    .attr('fill-opacity', (d) => {
+      const v = d.r.best_normalised;
+      return v < 0 ? 0.15 + 0.45 * Math.min(1, -v) : MAP_FLOOR + (1 - MAP_FLOOR) * Math.min(1, v);
+    })
+    .style('stroke', (d) => (leads(d.r) ? 'var(--color-fg)' : 'none'))
+    .attr('stroke-width', 1.5);
+  if (cw >= 38) {
+    valued.append('text').attr('class', 'rs-cellnum').attr('x', cw / 2).attr('y', ch / 2).attr('dy', '0.34em')
+      .attr('text-anchor', 'middle')
+      .style('fill', (d) => (d.r.best_normalised > 0.55 ? 'var(--color-bg)' : 'var(--color-fg)'))
+      .text((d) => fixed(d.r.best_normalised, 2));
+  }
+  c.filter((d) => d.r && !isNum(d.r.best_normalised) && d.r.n_final > 0)
+    .append('rect').attr('x', 1.5).attr('y', 1.5).attr('width', cw - 3).attr('height', ch - 3).attr('rx', 4)
+    .style('fill', 'var(--cds-chart-muted)').attr('fill-opacity', 0.22);
+  c.filter((d) => d.r && d.r.n_final === 0)
+    .append('circle').attr('cx', cw / 2).attr('cy', ch / 2).attr('r', 2.5)
+    .style('fill', 'var(--color-fg-muted)');
+
+  const foot = svg.append('g').attr('transform', `translate(0,${headH + groups.length * ch})`);
+  foot.append('line').attr('x1', left).attr('x2', width - right).attr('y1', 6).attr('y2', 6)
+    .style('stroke', 'var(--cds-chart-axis)');
+  foot.append('text').attr('class', 'rs-dim').attr('x', left - 12).attr('y', 22).attr('dy', '0.32em')
+    .attr('text-anchor', 'end').text('task groups led');
+  foot.selectAll('text.rs-led').data(cols).join('text').attr('class', 'rs-led rs-strong')
+    .attr('x', (m, i) => x(i) + cw / 2).attr('y', 22).attr('dy', '0.32em').attr('text-anchor', 'middle')
+    .text((m, i) => fmtInt(led[i]));
+
+  const configOf = (r) => (r.best_arm ? String(r.best_arm).slice(String(r.group).length + 1) : DASH);
+  const hits = c.filter((d) => d.r).append('rect').attr('class', 'rs-hit rs-focus')
+    .attr('width', cw).attr('height', ch).style('cursor', 'pointer');
+  const open = (d) => {
+    dash.setParams({ task_group: d.g });
+    showTab('task', true);
+  };
+  hits.on('click', (event, d) => open(d)).on('keydown', (event, d) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      open(d);
+    }
+  });
+  hover(
+    hits,
+    tip,
+    (d) => [
+      `${d.m} in ${d.g}`,
+      d.r.n_final === 0
+        ? `${fmtInt(d.r.n_configs)} arms ran; none reached the final round`
+        : `highest-scoring arm: ${configOf(d.r)}`,
+      ...(d.r.n_final > 0 ? [
+        `normalised score ${fixed(d.r.best_normalised, 3)}, IQM AUC ${fmtAuc(d.r.best_iqm_auc)}`,
+        `${fmtInt(d.r.n_final)} of ${fmtInt(d.r.n_configs)} arms reached the final round`,
+        `compared on ${isNum(d.r.k) ? seedsText(d.r.k) : DASH}${leads(d.r) ? '; leads the task group' : ''}`,
+      ] : []),
+      ...(flagsText(d.r.group_flags) !== DASH ? [`note: ${flagsText(d.r.group_flags)}`] : []),
+    ],
+  );
 });
 
 // --- drawing: glossary -----------------------------------------------------------------------------
