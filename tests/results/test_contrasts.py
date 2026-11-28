@@ -71,7 +71,11 @@ def test_contrast_tested_pair_carries_every_statistic():
 
 def test_contrast_verdict_is_a_claim_only_at_the_final_round_with_state_statuses():
     final = [*walk_runs("slope", SEP_LOW, score_kw=ABS), *walk_runs("random", SEP_HIGH)]
-    (row,) = contrasts(arm_rounds(final, state_of(final)), family="score_vs_random")
+    (row,) = contrasts(
+        arm_rounds(final, state_of(final)),
+        family="score_vs_random",
+        sweep_finished=True,
+    )
     assert (row["verdict"], row["statuses"], row["claim"]) == (
         "worse",
         "authoritative",
@@ -195,7 +199,9 @@ def test_contrast_with_an_arm_that_is_not_live_is_not_a_claim():
         *walk_runs("random", SEP_LOW, task="maze_trap"),
     ]
     state = state_of(runs, {"maze/walk[p_task=0.5]/random": "pruned"})
-    rows = contrasts(arm_rounds(runs, state), family="score_vs_random")
+    rows = contrasts(
+        arm_rounds(runs, state), family="score_vs_random", sweep_finished=True
+    )
     pruned = one_row(rows, group="maze")
     assert (pruned["verdict"], pruned["evidence"]) == ("better", "claim")
     assert pruned["statuses"] == "authoritative"
@@ -288,3 +294,17 @@ def test_method_setting_contrast_is_against_the_first_listed_round_zero_value():
 def test_contrasts_rejects_an_unknown_family():
     with pytest.raises(ValueError, match="family"):
         contrasts([], family="seed")  # pyright: ignore[reportArgumentType] # the bad value under test
+
+
+def test_contrast_claim_needs_the_sweep_finished():
+    """Final round, authoritative statuses, both arms live: still no claim while the sweep
+    runs (an `active` arm's k can grow)."""
+    final = [*walk_runs("slope", SEP_LOW, score_kw=ABS), *walk_runs("random", SEP_HIGH)]
+    rows = arm_rounds(final, state_of(final))
+    (unfinished,) = contrasts(rows, family="score_vs_random")
+    assert (unfinished["verdict"], unfinished["statuses"]) == ("worse", "authoritative")
+    assert unfinished["claim"] is False
+    (explicit,) = contrasts(rows, family="score_vs_random", sweep_finished=False)
+    assert explicit["claim"] is False
+    (finished,) = contrasts(rows, family="score_vs_random", sweep_finished=True)
+    assert finished["claim"] is True

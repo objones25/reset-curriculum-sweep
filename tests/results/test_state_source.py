@@ -106,6 +106,7 @@ def _db_with_runs(
         statuses_authoritative=False,
         code_commit="old",
         counts={"n": 1},
+        sweep_run_states=[],
     )
     return conn
 

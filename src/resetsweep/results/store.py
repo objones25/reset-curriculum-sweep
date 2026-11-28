@@ -19,7 +19,7 @@ from resetsweep.results.records import CurvePoint, RunKind, RunRecord
 
 _log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _IDENT = re.compile(r"^[a-z0-9_]+$")
 _BOOL_FIELDS = frozenset({"arm_id_verified", "auc_verified"})
@@ -85,7 +85,8 @@ CREATE TABLE snapshot (
     sweep_finished INTEGER NOT NULL,
     statuses_authoritative INTEGER NOT NULL,
     code_commit TEXT NOT NULL,
-    counts TEXT NOT NULL
+    counts TEXT NOT NULL,
+    sweep_run_states TEXT NOT NULL
 );
 CREATE TABLE sweep_progress (
     step INTEGER NOT NULL,
@@ -175,6 +176,18 @@ def _upsert_runs(conn: sqlite3.Connection, records: Sequence[RunRecord]) -> None
 def upsert_runs(conn: sqlite3.Connection, records: Sequence[RunRecord]) -> None:
     with conn:
         _upsert_runs(conn, records)
+
+
+def upsert_runs_as_inferred(
+    conn: sqlite3.Connection, records: Sequence[RunRecord]
+) -> None:
+    """Upsert records parsed from W&B (their statuses are inferred) and, in the same
+    transaction, mark an existing snapshot's statuses as not authoritative: the upsert has
+    just overwritten what the state files said, so the flag must not outlive it if the
+    ingest stops before it rewrites the snapshot."""
+    with _transaction(conn):
+        _upsert_runs(conn, records)
+        conn.execute("UPDATE snapshot SET statuses_authoritative = 0 WHERE id = 1")
 
 
 def _to_record(row: Sequence[Any]) -> RunRecord:
@@ -316,12 +329,15 @@ def write_snapshot(
     statuses_authoritative: bool,
     code_commit: str,
     counts: Mapping[str, int],
+    sweep_run_states: Sequence[str],
 ) -> None:
+    """`sweep_run_states` are the raw W&B states of every sweep-level run, oldest first: the
+    evidence behind `sweep_finished`."""
     with conn:
         conn.execute(
             "INSERT OR REPLACE INTO snapshot "
-            "(id, grp, taken_at, sweep_finished, statuses_authoritative, code_commit, counts) "
-            "VALUES (1, ?, ?, ?, ?, ?, ?)",
+            "(id, grp, taken_at, sweep_finished, statuses_authoritative, code_commit, counts, "
+            "sweep_run_states) VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
             (
                 group,
                 taken_at,
@@ -329,16 +345,18 @@ def write_snapshot(
                 int(statuses_authoritative),
                 code_commit,
                 json.dumps(counts, sort_keys=True),
+                json.dumps(list(sweep_run_states)),
             ),
         )
 
 
 def read_snapshot(conn: sqlite3.Connection) -> dict[str, Any] | None:
     """The snapshot row as `write_snapshot` took it (`group`, `taken_at`, `sweep_finished`,
-    `statuses_authoritative`, `code_commit`, `counts`), or None before the first ingest."""
+    `statuses_authoritative`, `code_commit`, `counts`, `sweep_run_states`), or None before the
+    first ingest."""
     row = conn.execute(
-        "SELECT grp, taken_at, sweep_finished, statuses_authoritative, code_commit, counts "
-        "FROM snapshot WHERE id = 1"
+        "SELECT grp, taken_at, sweep_finished, statuses_authoritative, code_commit, counts, "
+        "sweep_run_states FROM snapshot WHERE id = 1"
     ).fetchone()
     if row is None:
         return None
@@ -349,6 +367,7 @@ def read_snapshot(conn: sqlite3.Connection) -> dict[str, Any] | None:
         "statuses_authoritative": bool(row[3]),
         "code_commit": row[4],
         "counts": json.loads(row[5]),
+        "sweep_run_states": json.loads(row[6]),
     }
 
 
@@ -438,16 +457,14 @@ def _cell(value: Any) -> Any:
     raise TypeError(f"unsupported result value {value!r} ({type(value).__name__})")
 
 
-def write_result_table(
+def _write_result_table(
     conn: sqlite3.Connection,
     name: str,
     rows: Sequence[Mapping[str, Any]],
     *,
     description: str,
 ) -> None:
-    """Replace `res_<name>` with `rows` and record it in `res_index`. A column's type comes from
-    its first non-null value; list and dict values are stored as JSON text. Keys missing from a
-    row are NULL. With no rows only the index entry is written."""
+    """The statements of `write_result_table`, without a transaction of its own."""
     table = _quote(f"res_{_ident(name, 'result table name')}", "result table")
     columns: list[str] = []
     for row in rows:
@@ -465,23 +482,65 @@ def write_result_table(
     # half-rewritten table.
     values = [tuple(_cell(r.get(c)) for c in columns) for r in rows]
     quoted = [f'"{c}"' for c in columns]
-    with _transaction(conn):
-        conn.execute(f"DROP TABLE IF EXISTS {table}")
-        if columns:
-            defs = ", ".join(
-                f"{q} {types[c]}" for q, c in zip(quoted, columns, strict=True)
-            )
-            conn.execute(f"CREATE TABLE {table} ({defs})")
-            marks = ", ".join("?" for _ in columns)
-            conn.executemany(
-                f"INSERT INTO {table} ({', '.join(quoted)}) VALUES ({marks})",  # validated names
-                values,
-            )
-        conn.execute(
-            "INSERT OR REPLACE INTO res_index (name, description, n_rows, json_columns) "
-            "VALUES (?, ?, ?, ?)",
-            (name, description, len(rows), json.dumps(json_columns)),
+    conn.execute(f"DROP TABLE IF EXISTS {table}")
+    if columns:
+        defs = ", ".join(
+            f"{q} {types[c]}" for q, c in zip(quoted, columns, strict=True)
         )
+        conn.execute(f"CREATE TABLE {table} ({defs})")
+        marks = ", ".join("?" for _ in columns)
+        conn.executemany(
+            f"INSERT INTO {table} ({', '.join(quoted)}) VALUES ({marks})",  # validated names
+            values,
+        )
+    conn.execute(
+        "INSERT OR REPLACE INTO res_index (name, description, n_rows, json_columns) "
+        "VALUES (?, ?, ?, ?)",
+        (name, description, len(rows), json.dumps(json_columns)),
+    )
+
+
+def write_result_table(
+    conn: sqlite3.Connection,
+    name: str,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    description: str,
+) -> None:
+    """Replace `res_<name>` with `rows` and record it in `res_index`. A column's type comes from
+    its first non-null value; list and dict values are stored as JSON text. Keys missing from a
+    row are NULL. With no rows only the index entry is written."""
+    with _transaction(conn):
+        _write_result_table(conn, name, rows, description=description)
+
+
+def replace_result_tables(
+    conn: sqlite3.Connection,
+    tables: Sequence[tuple[str, Sequence[Mapping[str, Any]], str]],
+) -> None:
+    """In one transaction: write every (name, rows, description) of `tables` as
+    `write_result_table` does, and drop every other `res_*` table and index entry, so the
+    database holds exactly this set. Any failure leaves the previous set untouched."""
+    names = [name for name, _, _ in tables]
+    if len(set(names)) != len(names):
+        raise ValueError(f"result table names repeat: {sorted(names)}")
+    keep = {"res_index", *(f"res_{name}" for name in names)}
+    with _transaction(conn):
+        for name, rows, description in tables:
+            _write_result_table(conn, name, rows, description=description)
+        present = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND substr(name, 1, 4) = 'res_'"
+            )
+        ]
+        for table in present:
+            if table not in keep:
+                conn.execute(f"DROP TABLE {_quote(table, 'result table')}")
+        for (name,) in conn.execute("SELECT name FROM res_index").fetchall():
+            if name not in names:
+                conn.execute("DELETE FROM res_index WHERE name = ?", (name,))
 
 
 def read_result_tables(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:

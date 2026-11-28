@@ -8,6 +8,6 @@ const out = rows
   .filter((r) => r.verdict !== null && r.verdict !== undefined)
   .map((r) => ({
     row_id: r.row_id,
-    text: H.verdictText(r.verdict, r.claim, r.evidence, r.statuses, H.liveArms(r)),
+    text: H.verdictText(r.verdict, r.claim, r.evidence, r.statuses, H.liveArms(r), r.sweep_finished),
   }));
 process.stdout.write(JSON.stringify(out));

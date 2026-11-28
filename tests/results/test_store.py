@@ -24,9 +24,11 @@ from resetsweep.results.store import (
     read_progress,
     read_result_tables,
     read_runs,
+    read_snapshot,
     replace_curve,
     replace_progress,
     upsert_runs,
+    upsert_runs_as_inferred,
     write_result_table,
     write_run_with_curve,
     write_snapshot,
@@ -284,6 +286,7 @@ def test_snapshot_keeps_one_row(tmp_path: Path) -> None:
             statuses_authoritative=False,
             code_commit="abc123",
             counts={"runs": 5, "ok": 4},
+            sweep_run_states=[],
         )
     rows = c.execute(
         "select grp, taken_at, sweep_finished, statuses_authoritative, code_commit, counts "
@@ -431,3 +434,59 @@ def test_progress_conflicting_duplicate_raises_and_keeps_old_rows(
         )
     assert not c.in_transaction
     assert read_progress(c) == [(0, "spent_usd", 1.0)]
+
+
+# --- final-review fix wave, theme A -------------------------------------------------------------
+
+
+def test_a_version_1_database_is_refused(tmp_path: Path) -> None:
+    """Version 1 has no `sweep_run_states` column; nothing migrates it."""
+    path = tmp_path / "v1.sqlite"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE snapshot (id INTEGER PRIMARY KEY)")
+    old.execute("pragma user_version = 1")
+    old.commit()
+    old.close()
+    assert SCHEMA_VERSION == 2
+    with pytest.raises(StoreError, match="schema version 1"):
+        connect(path)
+
+
+def test_snapshot_round_trips_the_sweep_run_states(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    write_snapshot(
+        c,
+        group="g",
+        taken_at="t",
+        sweep_finished=False,
+        statuses_authoritative=False,
+        code_commit="c",
+        counts={},
+        sweep_run_states=["crashed", "running"],
+    )
+    snap = read_snapshot(c)
+    assert snap is not None
+    assert snap["sweep_run_states"] == ["crashed", "running"]
+
+
+def test_upsert_as_inferred_takes_the_authoritative_flag_down_with_it(
+    tmp_path: Path,
+) -> None:
+    c = _db(tmp_path)
+    upsert_runs_as_inferred(c, [REC])  # no snapshot yet: nothing to mark
+    assert read_snapshot(c) is None
+    write_snapshot(
+        c,
+        group="g",
+        taken_at="t",
+        sweep_finished=True,
+        statuses_authoritative=True,
+        code_commit="c",
+        counts={},
+        sweep_run_states=["finished"],
+    )
+    upsert_runs_as_inferred(c, [REC])
+    snap = read_snapshot(c)
+    assert snap is not None
+    assert snap["statuses_authoritative"] is False
+    assert snap["sweep_finished"] is True  # only the statuses flag is touched

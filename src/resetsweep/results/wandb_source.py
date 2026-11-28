@@ -6,11 +6,12 @@ calling thread (a connection is not shared across threads).
 """
 
 import dataclasses
+import logging
 import random
 import sqlite3
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -28,11 +29,15 @@ from resetsweep.results.records import (
 from resetsweep.results.store import (
     finished_ids_with_curves,
     replace_progress,
-    upsert_runs,
+    upsert_runs_as_inferred,
     write_run_with_curve,
     write_snapshot,
 )
 
+_log = logging.getLogger(__name__)
+
+W_AND_B_RUNNING = "running"
+W_AND_B_FINISHED = "finished"
 # The sweep's code at launch; `sweep_meta.json` may say otherwise (a later task reads it).
 CODE_COMMIT = "827bf3e79a45faae0716135d93482f817b963e83"
 _LIST_PAGE_SIZE = 500
@@ -150,6 +155,15 @@ def _as_bool(value: int | None) -> bool | None:
     return None if value is None else bool(value)
 
 
+def sweep_is_finished(sweep_run_states: Sequence[str]) -> bool:
+    """Whether the sweep is over, from the W&B states of its sweep-level runs: none is still
+    running and at least one finished. A crashed or killed sweep-level run alone is not a
+    finished sweep (it may be relaunched), and no sweep-level run at all proves nothing."""
+    return W_AND_B_RUNNING not in sweep_run_states and (
+        W_AND_B_FINISHED in sweep_run_states
+    )
+
+
 # --- ingest -----------------------------------------------------------------------------------
 
 
@@ -190,7 +204,12 @@ def ingest(
     """Fetch the group's runs into `conn`; resumable, and safe to rerun while the sweep runs.
 
     Snapshot statuses are never authoritative here: the sweep's state files are applied by the
-    caller afterwards."""
+    caller afterwards. The first write puts the listed runs' inferred statuses back, so it
+    also takes an earlier snapshot's authoritative flag down (same transaction).
+
+    `sweep_finished` follows `sweep_is_finished` over every sweep-level run (a relaunch
+    leaves more than one; that is logged as a warning), whose states the snapshot keeps.
+    Spend and progress come from the sweep-level run created last."""
     if workers < 1 or retries < 0:
         raise ValueError(
             f"need workers >= 1 and retries >= 0, got {workers}, {retries}"
@@ -221,7 +240,21 @@ def ingest(
     ladder = infer_ladder(sweep_budgets) if sweep_budgets else None
 
     done = finished_ids_with_curves(conn)
-    sweep_run = next((p for p in payloads if kinds[p["id"]] == "sweep_summary"), None)
+    sweep_runs = sorted(
+        (p for p in payloads if kinds[p["id"]] == "sweep_summary"),
+        key=lambda p: (str(p["created_at"]), str(p["id"])),
+    )
+    if len(sweep_runs) > 1:
+        _log.warning(
+            "%d sweep-level runs in group %s (a relaunch?): %s; progress and spend are "
+            "read from the latest, %s",
+            len(sweep_runs),
+            group,
+            ", ".join(f"{p['id']} ({p['state']})" for p in sweep_runs),
+            sweep_runs[-1]["id"],
+        )
+    sweep_run = sweep_runs[-1] if sweep_runs else None
+    sweep_run_states = [str(p["state"]) for p in sweep_runs]
     curve_payloads = {
         p["id"]: p
         for p in payloads
@@ -232,7 +265,7 @@ def ingest(
     # ingest treat the run as done while it still has a stale partial curve. The others have no
     # history in hand, so they keep the `auc_verified` computed when they were fetched.
     stored_verified = dict(conn.execute("SELECT wandb_id, auc_verified FROM runs"))
-    upsert_runs(
+    upsert_runs_as_inferred(
         conn,
         [
             dataclasses.replace(
@@ -271,10 +304,11 @@ def ingest(
         conn,
         group=group,
         taken_at=now(),
-        sweep_finished=sweep_run is not None and sweep_run["state"] != "running",
+        sweep_finished=sweep_is_finished(sweep_run_states),
         statuses_authoritative=False,
         code_commit=CODE_COMMIT,
         counts=by_kind,
+        sweep_run_states=sweep_run_states,
     )
     return IngestSummary(
         listed=len(payloads),

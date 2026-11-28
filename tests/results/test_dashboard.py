@@ -110,7 +110,11 @@ def _small_runs() -> list[RunRecord]:
 
 
 def _database(
-    path: Path, runs: list[RunRecord], *, authoritative: bool = False
+    path: Path,
+    runs: list[RunRecord],
+    *,
+    authoritative: bool = False,
+    finished: bool = False,
 ) -> sqlite3.Connection:
     conn = connect(path)
     upsert_runs(conn, runs)
@@ -121,10 +125,11 @@ def _database(
         conn,
         group="g",
         taken_at="2026-11-27T10:00:00Z",
-        sweep_finished=False,
+        sweep_finished=finished,
         statuses_authoritative=authoritative,
         code_commit="abc1234",
         counts={"sweep": len(runs)},
+        sweep_run_states=[],
     )
     replace_progress(conn, [{"_step": 3, "spent_usd": 4.0, "calibration_usd": 1.0}])
     if authoritative:
@@ -214,7 +219,9 @@ def test_datasets_written_with_meta_and_no_nan(exported, tmp_path: Path):
 
 
 def test_statuses_meta_names_the_state_files_when_authoritative(tmp_path: Path):
-    conn = _database(tmp_path / "a.sqlite", _small_runs(), authoritative=True)
+    conn = _database(
+        tmp_path / "a.sqlite", _small_runs(), authoritative=True, finished=True
+    )
     files = export_datasets(conn, tmp_path / "out")
     doc = _load(files[0].path)
     assert _meta(doc)["Statuses"]["value"] == "authoritative (sweep state files)"
@@ -260,6 +267,7 @@ def test_export_needs_the_analysis_tables(tmp_path: Path):
         statuses_authoritative=False,
         code_commit="c",
         counts={},
+        sweep_run_states=[],
     )
     with pytest.raises(ValueError, match="analyse"):
         export_datasets(conn, tmp_path / "out")
@@ -362,7 +370,9 @@ _BOOLEAN_COLUMNS = {
 
 
 def test_boolean_columns_are_json_booleans_never_0_or_1(tmp_path: Path):
-    conn = _database(tmp_path / "a.sqlite", _small_runs(), authoritative=True)
+    conn = _database(
+        tmp_path / "a.sqlite", _small_runs(), authoritative=True, finished=True
+    )
     files = export_datasets(conn, tmp_path / "out")
     seen: set[str] = set()
     for f in files:
@@ -396,6 +406,7 @@ def test_an_exported_claim_reaches_the_page_as_a_finding(tmp_path: Path):
             tmp_path / f"s{int(authoritative)}.sqlite",
             _small_runs(),
             authoritative=authoritative,
+            finished=True,
         )
         export_datasets(conn, out)
         rows = _load(out / "contrasts.json")["rows"]
@@ -498,6 +509,7 @@ def test_curves_use_only_the_checkpoints_every_ok_seed_has(tmp_path: Path):
         statuses_authoritative=False,
         code_commit="c",
         counts={},
+        sweep_run_states=[],
     )
     analyse(conn)
     export_datasets(conn, tmp_path / "out")
@@ -851,3 +863,82 @@ def test_tables_are_marked_once_with_a_row_key():
         assert 'data-source="' in attrs and 'data-row-key="' in attrs, attrs
         assert re.search(r"<th\b[^>]*data-field=", body), attrs
         assert not re.search(r"<td\b", body)  # the cells come from data
+
+
+# --- final-review fix wave, theme A -------------------------------------------------------------
+
+
+def test_authoritative_but_unfinished_sweep_exports_no_claim(tmp_path: Path):
+    conn = _database(tmp_path / "u.sqlite", _small_runs(), authoritative=True)
+    export_datasets(conn, tmp_path / "out")
+    for name in ("contrasts", "dense_check", "leaderboard_r2", "arm_rounds"):
+        rows = _load(tmp_path / "out" / f"{name}.json")["rows"]
+        assert not any(r["claim"] for r in rows), name
+        with_verdict = [r for r in rows if r.get("verdict") is not None]
+        assert with_verdict, name
+        assert {r["sweep_finished"] for r in with_verdict} == {False}, name
+    scores = _load(tmp_path / "out" / "score_effect.json")["rows"]
+    assert not any(r["best_claim"] for r in scores)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_a_decided_verdict_of_an_unfinished_sweep_is_printed_provisional(
+    tmp_path: Path,
+):
+    conn = _database(tmp_path / "u.sqlite", _small_runs(), authoritative=True)
+    out = tmp_path / "out"
+    export_datasets(conn, out)
+    row = one_row(
+        _load(out / "contrasts.json")["rows"], a_arm="maze/walk[p_task=0.5]/rnd"
+    )
+    assert (row["verdict"], row["statuses"]) == ("better", "authoritative")
+    result = subprocess.run(
+        [
+            "node",
+            str(Path(__file__).parent / "js" / "verdict_of.mjs"),
+            str(out / "contrasts.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    texts = {r["row_id"]: r["text"] for r in json.loads(result.stdout)}
+    assert texts[row["row_id"]] == "better: provisional (sweep unfinished)"
+
+
+def test_snapshot_dataset_and_every_meta_say_how_final_the_analysis_is(tmp_path: Path):
+    conn = _database(
+        tmp_path / "f.sqlite", _small_runs(), authoritative=True, finished=True
+    )
+    files = export_datasets(conn, tmp_path / "out")
+    (row,) = _load(tmp_path / "out" / "snapshot.json")["rows"]
+    assert row["matches_report"] == "not checked"
+    assert (row["sweep_finished"], row["statuses_authoritative"]) == (True, True)
+    assert row["code_commit"] == "abc1234"
+    for f in files:
+        meta = _meta(_load(f.path))
+        assert meta["Snapshot"]["value"] == "2026-11-27T10:00:00Z", f.id
+        assert meta["Commit"]["value"] == "abc1234", f.id
+        assert meta["Sweep finished"]["value"] == "yes", f.id
+        assert meta["Statuses"]["value"].startswith("authoritative"), f.id
+        assert meta["Matches the sweep's own report"]["value"] == "not checked", f.id
+
+
+def test_export_refuses_tables_of_another_snapshot(tmp_path: Path):
+    conn = _database(tmp_path / "s.sqlite", _small_runs())
+    conn.execute("UPDATE snapshot SET taken_at = '2026-11-28T00:00:00Z'")
+    conn.commit()
+    with pytest.raises(
+        ValueError, match="tables are stale: run `sweep-results analyse`"
+    ):
+        export_datasets(conn, tmp_path / "out")
+
+
+def test_export_refuses_without_the_analysis_meta(tmp_path: Path):
+    conn = _database(tmp_path / "s.sqlite", _small_runs())
+    conn.execute("DROP TABLE res_analysis_meta")
+    conn.execute("DELETE FROM res_index WHERE name = 'analysis_meta'")
+    conn.commit()
+    with pytest.raises(ValueError, match="res_analysis_meta is missing"):
+        export_datasets(conn, tmp_path / "out")

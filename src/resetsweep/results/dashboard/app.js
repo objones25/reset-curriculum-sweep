@@ -6,7 +6,8 @@
 // Rules this file keeps:
 // - Results of different rounds are never combined: every table and chart reads one round.
 // - "better" / "worse" are printed as findings only where the row's `claim` is true; anything
-//   else carries its evidence label (verdictText).
+//   else carries its evidence label (verdictText). A claim needs the final round, authoritative
+//   arm statuses and a finished sweep.
 // - Data reaches the page through textContent / d3 .text() only.
 'use strict';
 
@@ -118,15 +119,18 @@ function jsonList(value) {
  *  reason it is no finding: "(suggestive)" for Round 2, "(descriptive)" for Round 1,
  *  "(provisional)" for a final-round verdict whose arm statuses are still inferred, and, under
  *  authoritative statuses, "(not a finding: arm not live)" for a paired contrast one of whose
- *  arms the sweep dropped (`live` false). Every other verdict is printed as it is; none (a
+ *  arms the sweep dropped (`live` false), else ": provisional (sweep unfinished)" unless
+ *  `sweepFinished` is the boolean true. Every other verdict is printed as it is; none (a
  *  control, or a group without uniform) is "—". Throws on an unknown one. */
-function verdictText(verdict, claim, evidence, statuses, live) {
+function verdictText(verdict, claim, evidence, statuses, live, sweepFinished) {
   if (verdict === null || verdict === undefined) return DASH;
   if (!VERDICTS.includes(verdict)) throw new Error(`unknown verdict: ${verdict}`);
   if (!DECIDED.includes(verdict) || claim === true) return verdict;
   if (evidence === 'suggestive' || evidence === 'descriptive') return `${verdict} (${evidence})`;
   if (statuses !== 'authoritative') return `${verdict} (provisional)`;
-  return `${verdict} (not a finding${live === false ? ': arm not live' : ''})`;
+  if (live === false) return `${verdict} (not a finding: arm not live)`;
+  if (sweepFinished !== true) return `${verdict}: provisional (sweep unfinished)`;
+  return `${verdict} (not a finding)`;
 }
 
 /** Whether both arms of a paired-contrast row are still live in the sweep (the statuses of
@@ -669,7 +673,7 @@ function fillCell(td, fmt, field, row) {
     const decided = DECIDED.includes(value);
     const good = value === 'better' || value === "doesn't hurt";
     tag.className = `rs-tag${decided ? (claim ? (good ? ' rs-tag-ok' : ' rs-tag-bad') : ' rs-tag-warn') : ''}`;
-    tag.append(glossaryLink(verdictText(value, claim, row.evidence, row.statuses, liveArms(row)), { title: value }));
+    tag.append(glossaryLink(verdictText(value, claim, row.evidence, row.statuses, liveArms(row), row.sweep_finished), { title: value }));
     td.append(tag);
   } else if (fmt === 'bestarm') {
     td.textContent = hasBestArm(row) ? String(value) : DASH;
@@ -1027,7 +1031,7 @@ dash.draw('forest', (el) => {
   el.replaceChildren();
   const control = (r) => CONTROL_METHODS.includes(r.method);
   const names = rows.map((r) => `${r.rank}. ${configText(r)}${control(r) ? ' (control)' : ''}`);
-  const values = rows.map((r) => `${fmtAuc(r.iqm_k)} · ${seedsText(r.n_iqm)}${r.verdict ? ` · ${verdictText(r.verdict, r.claim, r.evidence, r.statuses)}` : ''}`);
+  const values = rows.map((r) => `${fmtAuc(r.iqm_k)} · ${seedsText(r.n_iqm)}${r.verdict ? ` · ${verdictText(r.verdict, r.claim, r.evidence, r.statuses, true, r.sweep_finished)}` : ''}`);
   const top = rows[0];
   const { svg, width, tip, resize } = chartSvg(
     el, 100,
@@ -1087,7 +1091,7 @@ dash.draw('forest', (el) => {
       isNum(r.ci_low) ? `95% interval ${fmtAuc(r.ci_low)} to ${fmtAuc(r.ci_high)}` : 'no interval: one seed',
       `each seed: ${TEXT_FORMATS.list(r.aucs_iqm)}`,
       r.verdict
-        ? `vs uniform: ${verdictText(r.verdict, r.claim, r.evidence, r.statuses)} (${seedsText(r.k)} compared${isNum(r.p_bh) ? `, adjusted p ${fmtP(r.p_bh)}` : ''})`
+        ? `vs uniform: ${verdictText(r.verdict, r.claim, r.evidence, r.statuses, true, r.sweep_finished)} (${seedsText(r.k)} compared${isNum(r.p_bh) ? `, adjusted p ${fmtP(r.p_bh)}` : ''})`
         : control(r) ? 'a control' : 'not compared with uniform',
     ],
   );

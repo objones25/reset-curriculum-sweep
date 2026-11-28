@@ -22,6 +22,7 @@ from resetsweep.results.store import (
     finished_ids_with_curves,
     read_progress,
     read_runs,
+    read_snapshot,
 )
 from resetsweep.results.wandb_source import IngestSummary, WandbClient, ingest
 
@@ -430,3 +431,99 @@ def test_reads_one_page_of_the_real_group() -> None:
     first = next(iter(api.runs(PROJECT, filters={"group": GROUP}, per_page=1)))
     assert first.id
     assert first.state
+
+
+# --- final-review fix wave, theme A -------------------------------------------------------------
+
+
+def _sweep_level(run_id: str, state: str, created_at: str) -> dict[str, Any]:
+    return {
+        **sweep_summary_payload(),
+        "id": run_id,
+        "state": state,
+        "created_at": created_at,
+    }
+
+
+@pytest.mark.parametrize(
+    ("states", "finished"),
+    [
+        (["crashed", "running"], False),
+        (["crashed", "finished"], True),
+        (["crashed"], False),
+        (["finished"], True),
+        (["running"], False),
+        (["finished", "running"], False),
+        (["killed", "failed"], False),
+    ],
+)
+def test_sweep_is_finished_only_when_no_sweep_run_runs_and_one_finished(
+    tmp_path: Path, states: list[str], finished: bool
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    sweeps = [
+        _sweep_level(f"sweep{i}", state, f"2026-11-26T0{i}:00:00Z")
+        for i, state in enumerate(states)
+    ]
+    _ingest(conn, FakeClient([*_ladder(), *sweeps]))
+    snap = read_snapshot(conn)
+    assert snap is not None
+    assert snap["sweep_finished"] is finished
+    assert snap["sweep_run_states"] == states
+
+
+def test_snapshot_stores_no_states_without_a_sweep_level_run(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    _ingest(conn, FakeClient(_ladder()))
+    snap = read_snapshot(conn)
+    assert snap is not None
+    assert (snap["sweep_finished"], snap["sweep_run_states"]) == (False, [])
+
+
+def test_several_sweep_level_runs_warn_and_the_latest_gives_the_progress(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    # Listed newest first: the order of the listing must not decide.
+    sweeps = [
+        _sweep_level("p8remenq", "finished", "2026-11-26T09:00:00Z"),
+        _sweep_level("older", "crashed", "2026-11-26T04:00:00Z"),
+    ]
+    client = FakeClient([*sweeps, *_ladder()])
+    with caplog.at_level(logging.WARNING):
+        _ingest(conn, client)
+    assert "2 sweep-level runs" in caplog.text
+    assert "older" in caplog.text and "p8remenq" in caplog.text
+    # Only "p8remenq" serves the progress rows; "older" would serve a run's history.
+    assert read_progress(conn) == [(0, "jobs_done", 1.0), (1, "jobs_done", 2.0)]
+    assert "older" not in client.history_calls
+    snap = read_snapshot(conn)
+    assert snap is not None
+    assert snap["sweep_run_states"] == ["crashed", "finished"]  # oldest first
+
+    one = connect(tmp_path / "one.sqlite")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _ingest(one, FakeClient([*_ladder(), sweep_summary_payload()]))
+    assert "sweep-level runs" not in caplog.text
+
+
+def test_a_reingest_that_fails_leaves_no_authoritative_flag_over_inferred_statuses(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    sweep = _sweep_level("p8remenq", "finished", "2026-11-26T04:48:47Z")
+    _ingest(conn, FakeClient([*_ladder(), sweep]))
+    # What `apply_state` leaves behind: state statuses on the runs, the flag set.
+    conn.execute("UPDATE runs SET status = 'not_ok', status_source = 'state'")
+    conn.execute("UPDATE snapshot SET statuses_authoritative = 1")
+    conn.commit()
+    client = FakeClient([*_ladder(), sweep])
+    client.fail["p8remenq"] = [KeyError("boom")]  # the history fetch, after the upsert
+    with pytest.raises(KeyError):
+        _ingest(conn, client)
+    # The upsert put the inferred statuses back, so the flag must be down too.
+    assert {r.status_source for r in read_runs(conn)} == {"inferred"}
+    snap = read_snapshot(conn)
+    assert snap is not None
+    assert snap["statuses_authoritative"] is False

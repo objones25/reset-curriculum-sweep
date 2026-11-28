@@ -173,9 +173,11 @@ def test_every_table_labels_its_evidence_level(
 
 
 def _authoritative(
-    tmp_path: Path, *, pruned: bool = False
+    tmp_path: Path, *, pruned: bool = False, finished: bool = True
 ) -> dict[str, list[dict[str, Any]]]:
-    conn = _database(tmp_path / "a.sqlite", _small_runs(), authoritative=True)
+    conn = _database(
+        tmp_path / "a.sqlite", _small_runs(), authoritative=True, finished=finished
+    )
     if pruned:
         conn.execute(
             "UPDATE state_arms SET status = 'pruned' WHERE arm_id LIKE '%walk%'"

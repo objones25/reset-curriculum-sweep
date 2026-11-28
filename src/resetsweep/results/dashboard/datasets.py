@@ -3,8 +3,10 @@
 `export_datasets` turns the analysed database into one JSON file per dataset,
 ``{"rows": [...], "meta": [...]}``: flat rows (a list or dict cell is JSON text; NaN and
 infinity become null) and the `meta` entries readers see beside each number: the command and
-function that made the rows, that function's source, the snapshot time, the code commit and
-whether the arm statuses are authoritative. `store_batch` builds the writes that put the
+function that made the rows, that function's source, the snapshot time, the code commit,
+whether the sweep had finished, whether the arm statuses are authoritative and whether the
+analysis matches the sweep's own report. The export refuses result tables that were not
+computed from the current snapshot (`questions.require_current`). `store_batch` builds the writes that put the
 datasets and the page (`index.html`, `app.js`, beside this module) into the page's store.
 Nothing here talks to claude.ai: uploading the files and sending the batch is the caller's.
 
@@ -13,7 +15,7 @@ Rules the rows follow:
 - Rounds are never mixed. A row with a `round` also has `round_name`, the label a reader
   sees (`common.ROUND_NAMES`); the page prints no other round label.
 - A row with a verdict has `claim` (`common.is_claim`): only then may the page state the
-  verdict as a finding.
+  verdict as a finding. It also has `sweep_finished`, one of the things a claim needs.
 - The export adds columns the page needs side by side (`task`, `round_name`, `claim`, and on
   `arm_rounds` the leaderboard's score and verdict of the same round); it changes no number
   the analysis wrote. `curves` and `snapshot` are the two datasets computed here.
@@ -38,7 +40,7 @@ from urllib.parse import quote
 import numpy as np
 
 from resetsweep.results import analysis, contrasts, cost, questions
-from resetsweep.results.common import ROUND_NAMES, is_claim
+from resetsweep.results.common import ROUND_NAMES, is_claim, provenance
 from resetsweep.results.glossary import Glossary, load_glossary
 from resetsweep.results.records import RunRecord
 from resetsweep.results.store import (
@@ -130,6 +132,7 @@ class _Inputs:
 
     tables: Mapping[str, list[Row]]
     snapshot: Mapping[str, Any]
+    analysis: Mapping[str, Any]  # the `analysis_meta` row, checked against the snapshot
     runs: Sequence[RunRecord]  # sweep runs, then tuning runs
     progress: Sequence[tuple[int, str, float | None]]
     curves: Mapping[str, list[tuple[int, float]]]
@@ -203,10 +206,13 @@ def _flat(row: Mapping[str, Any]) -> Row:
     return out
 
 
-def _decorate(row: Mapping[str, Any], *, verdict: str = "verdict") -> Row:
+def _decorate(
+    row: Mapping[str, Any], *, sweep_finished: bool, verdict: str = "verdict"
+) -> Row:
     """The row plus the columns the page shows: `task` (the group without its settings),
-    `round_name` (and `furthest_round_name` beside a `furthest_round`), and `claim` for a row
-    that has a verdict but no claim flag yet."""
+    `round_name` (and `furthest_round_name` beside a `furthest_round`), and for a row with a
+    verdict `sweep_finished` (the snapshot's flag the analysis used) and, when it has no
+    claim flag yet, `claim`."""
     out = dict(row)
     if "group" in out and "task" not in out:
         out["task"] = _task_of(out["group"])
@@ -215,9 +221,14 @@ def _decorate(row: Mapping[str, Any], *, verdict: str = "verdict") -> Row:
     if "furthest_round" in out:
         out["furthest_round_name"] = ROUND_NAMES[out["furthest_round"]]
     claim = "claim" if verdict == "verdict" else verdict.replace("verdict", "claim")
+    if verdict in out:
+        out["sweep_finished"] = sweep_finished
     if verdict in out and claim not in out:
         out[claim] = is_claim(
-            out[verdict], evidence=out["evidence"], statuses=out["statuses"]
+            out[verdict],
+            evidence=out["evidence"],
+            statuses=out["statuses"],
+            sweep_finished=sweep_finished,
         )
     return out
 
@@ -235,7 +246,10 @@ def _last_value(
 
 def _snapshot_rows(inputs: _Inputs) -> list[Row]:
     """One row: when the snapshot was taken, the two flags behind the provisional banner
-    (`provisional` is true unless the sweep finished and the statuses are authoritative), and
+    (`provisional` is true unless the sweep finished and the statuses are authoritative),
+    `sweep_run_states` (the W&B states of the sweep-level runs behind `sweep_finished`),
+    `matches_report` (whether the analysis was checked against the sweep's own report:
+    "yes" or "not checked"; a mismatch is never exported), and
     counts over the sweep runs: per round (`runs_<round>`, and `arms_<round>`: distinct arms
     with any run there), by status, the task groups, and the tuning runs. Money is the last
     `spent_usd` the sweep logged, the part of it spent on tuning (`calibration_usd`), and
@@ -254,6 +268,8 @@ def _snapshot_rows(inputs: _Inputs) -> list[Row]:
         "sweep_finished": finished,
         "statuses_authoritative": authoritative,
         "provisional": not (finished and authoritative),
+        "sweep_run_states": list(snapshot["sweep_run_states"]),
+        "matches_report": provenance(inputs.analysis)["Matches the sweep's own report"],
         "runs_sweep": len(sweep),
         "runs_tuning": sum(r.kind == "tuning" for r in inputs.runs),
         "runs_ok": status["ok"],
@@ -419,7 +435,11 @@ def _glossary_rows(inputs: _Inputs) -> list[Row]:
 
 def _table_rows(inputs: _Inputs, *, name: str, verdict: str = "verdict") -> list[Row]:
     """An analysis table as written, plus `task`, `round_name` and the claim flag."""
-    return [_decorate(row, verdict=verdict) for row in inputs.tables[name]]
+    finished = bool(inputs.analysis["sweep_finished"])
+    return [
+        _decorate(row, sweep_finished=finished, verdict=verdict)
+        for row in inputs.tables[name]
+    ]
 
 
 def _board_rows(inputs: _Inputs, *, round: int) -> list[Row]:
@@ -432,12 +452,13 @@ def _board_rows(inputs: _Inputs, *, round: int) -> list[Row]:
         for r in inputs.tables["arm_rounds"]
         if r["round"] == round
     }
+    finished = bool(inputs.analysis["sweep_finished"])
     rows: list[Row] = []
     for row in inputs.tables[f"leaderboard_r{round}"]:
         arm = arms[row["arm"], round]
         rows.append(
             {
-                **_decorate(row),
+                **_decorate(row, sweep_finished=finished),
                 "iqm_final_success": arm["iqm_final_success"],
                 "reached_share": arm["reached_share"],
                 "zero_final_share": arm["zero_final_share"],
@@ -450,8 +471,8 @@ def _board_rows(inputs: _Inputs, *, round: int) -> list[Row]:
 def _arm_round_rows(inputs: _Inputs) -> list[Row]:
     """`arm_rounds` as written, plus `task`, `round_name`, and the arm's row on the
     leaderboard of the same round: `on_leaderboard`, `rank`, `k`, `normalised`,
-    `raw_diff_vs_uniform`, `prob_improvement`, `p_bh`, `verdict`, `evidence`, `statuses` and
-    `claim` (None, and `claim` false, for an arm that is not on it)."""
+    `raw_diff_vs_uniform`, `prob_improvement`, `p_bh`, `verdict`, `evidence`, `statuses`,
+    `sweep_finished` and `claim` (None, and `claim` false, for an arm that is not on it)."""
     boards = {
         (row["arm"], round): row
         for round in ROUND_NAMES
@@ -468,15 +489,20 @@ def _arm_round_rows(inputs: _Inputs) -> list[Row]:
         "evidence",
         "statuses",
     )
+    finished = bool(inputs.analysis["sweep_finished"])
     rows: list[Row] = []
     for row in inputs.tables["arm_rounds"]:
         board = boards.get((row["arm"], row["round"]))
-        out = _decorate(row)
+        out = _decorate(row, sweep_finished=finished)
         out["on_leaderboard"] = board is not None
         for column in joined:
             out[column] = None if board is None else board[column]
+        out["sweep_finished"] = None if board is None else finished
         out["claim"] = board is not None and is_claim(
-            board["verdict"], evidence=board["evidence"], statuses=board["statuses"]
+            board["verdict"],
+            evidence=board["evidence"],
+            statuses=board["statuses"],
+            sweep_finished=finished,
         )
         rows.append(out)
     return rows
@@ -488,7 +514,7 @@ def _diagnostic_rows(inputs: _Inputs) -> list[Row]:
     rows: list[Row] = []
     for name in ("diagnostics_trap_vs_twin", "diagnostics_ic"):
         for row in inputs.tables[name]:
-            out = _decorate(row)
+            out = _decorate(row, sweep_finished=bool(inputs.analysis["sweep_finished"]))
             out["row_key"] = " | ".join(
                 str(out.get(c, "")) for c in ("kind", "group", "config", "round")
             )
@@ -677,7 +703,7 @@ _SPECS: Final[tuple[_Spec, ...]] = (
 # --- export -------------------------------------------------------------------------------------
 
 
-def _meta(spec: _Spec, snapshot: Mapping[str, Any]) -> list[dict[str, str]]:
+def _meta(spec: _Spec, analysis: Mapping[str, Any]) -> list[dict[str, str]]:
     made = spec.made_by
     meta = [
         {
@@ -706,16 +732,10 @@ def _meta(spec: _Spec, snapshot: Mapping[str, Any]) -> list[dict[str, str]]:
                 "lang": "python",
             }
         )
-    meta.extend(
-        [
-            {"label": "Snapshot", "value": str(snapshot["taken_at"])},
-            {"label": "Commit", "value": str(snapshot["code_commit"])},
-            {
-                "label": "Statuses",
-                "value": _STATUSES_TEXT[bool(snapshot["statuses_authoritative"])],
-            },
-        ]
-    )
+    # The analysis the rows come from, which `_load` has tied to the current snapshot.
+    words = provenance(analysis)
+    words["Statuses"] = _STATUSES_TEXT[bool(analysis["statuses_authoritative"])]
+    meta.extend({"label": label, "value": value} for label, value in words.items())
     return meta
 
 
@@ -724,6 +744,7 @@ def _load(conn: sqlite3.Connection, wandb_project: str | None) -> _Inputs:
     if snapshot is None:
         raise ValueError("no snapshot row: run the W&B ingest before the export")
     tables = read_result_tables(conn)
+    analysis = questions.require_current(tables, snapshot)
     needed = {"arm_rounds", "funnel", *(f"leaderboard_r{r}" for r in ROUND_NAMES)}
     if not needed <= set(tables):
         raise ValueError(
@@ -733,6 +754,7 @@ def _load(conn: sqlite3.Connection, wandb_project: str | None) -> _Inputs:
     return _Inputs(
         tables=tables,
         snapshot=snapshot,
+        analysis=analysis,
         runs=[*read_runs(conn, kind="sweep"), *read_runs(conn, kind="tuning")],
         progress=read_progress(conn),
         curves=read_curves(conn),
@@ -757,7 +779,8 @@ def export_datasets(
     Raises ValueError when `wandb_project` is not two plain parts joined by one slash
     (letters, digits, ``_``, ``.`` and ``-``; never ``.`` or ``..``), when the database has
     no snapshot row or no analysis tables (run the ingest and `questions.analyse` first),
-    and when a file would exceed 15 MB.
+    when the tables were computed from another snapshot or disagree with the sweep's own
+    report (`questions.require_current`), and when a file would exceed 15 MB.
     """
     if wandb_project is not None and (
         not _WANDB_PROJECT.fullmatch(wandb_project)
@@ -776,7 +799,7 @@ def export_datasets(
             {"row_id": f"r{i}", **_flat(row)} for i, row in enumerate(spec.rows(inputs))
         ]
         text = json.dumps(
-            {"rows": rows, "meta": _meta(spec, inputs.snapshot)},
+            {"rows": rows, "meta": _meta(spec, inputs.analysis)},
             allow_nan=False,
             ensure_ascii=False,
         )

@@ -320,7 +320,7 @@ def _measure(row: Row, a: _Arm, b: _Arm) -> bool:
     return True
 
 
-def _adjust(family_rows: Sequence[Row]) -> None:
+def _adjust(family_rows: Sequence[Row], *, sweep_finished: bool) -> None:
     adjusted = bh_adjust([r["p_perm"] for r in family_rows])
     for row, p_bh in zip(family_rows, adjusted, strict=True):
         row["p_bh"] = p_bh
@@ -333,11 +333,16 @@ def _adjust(family_rows: Sequence[Row]) -> None:
         # sweep dropped is shown but is not a claim.
         live = row["a_status"] in LIVE_STATUSES and row["b_status"] in LIVE_STATUSES
         row["claim"] = live and is_claim(
-            row["verdict"], evidence=row["evidence"], statuses=row["statuses"]
+            row["verdict"],
+            evidence=row["evidence"],
+            statuses=row["statuses"],
+            sweep_finished=sweep_finished,
         )
 
 
-def contrasts(arm_rounds_rows: Rows, *, family: ContrastFamily) -> list[Row]:
+def contrasts(
+    arm_rounds_rows: Rows, *, family: ContrastFamily, sweep_finished: bool = False
+) -> list[Row]:
     """Q4/Q5, one row per pair of arms of one group that differ in exactly one field: `a`
     against the reference `b` (`mean_diff` and the verdict are a relative to b).
 
@@ -363,7 +368,9 @@ def contrasts(arm_rounds_rows: Rows, *, family: ContrastFamily) -> list[Row]:
     Arms are not filtered by status: a pruned arm's ok seeds are measured and its status is
     in the row (`a_status`, `b_status`). `claim` is True only for a ``better``/``worse``
     verdict at the final round under authoritative statuses with both arms live
-    (`scheduler.LIVE_STATUSES`), as on the final leaderboard.
+    (`scheduler.LIVE_STATUSES`), as on the final leaderboard, and only when `sweep_finished`
+    (the snapshot's flag; it defaults to False, so nothing is a claim unless the caller says
+    the sweep is over).
     """
     if family not in _PAIRINGS:
         raise ValueError(f"family must be one of {sorted(_PAIRINGS)}, got {family!r}")
@@ -376,6 +383,6 @@ def contrasts(arm_rounds_rows: Rows, *, family: ContrastFamily) -> list[Row]:
         if pair.a and pair.b and _measure(row, pair.a, pair.b):
             families.setdefault((row["group"], row["round"]), []).append(row)
     for family_rows in families.values():
-        _adjust(family_rows)
+        _adjust(family_rows, sweep_finished=sweep_finished)
     out.sort(key=lambda r: (r["group"], r["a_arm"] or "", r["b_arm"] or ""))
     return out

@@ -20,6 +20,12 @@ VERDICT_DOESNT_HURT: Final = "doesn't hurt"
 VERDICT_HURTS: Final = "hurts"
 VERDICT_INCONCLUSIVE: Final = "inconclusive"
 _INFERRED_PREFIX: Final = "inferred:"
+DECIDED_VERDICTS: Final = (
+    VERDICT_BETTER,
+    VERDICT_WORSE,
+    VERDICT_DOESNT_HURT,
+    VERDICT_HURTS,
+)
 # What a reader calls each round (`round` 0, 1, 2 in the data): every round label shown on the
 # dashboard and in the report comes from here.
 ROUND_NAMES: Final[Mapping[int, str]] = {0: "Round 1", 1: "Round 2", 2: "Final round"}
@@ -27,14 +33,41 @@ ROUND_NAMES: Final[Mapping[int, str]] = {0: "Round 1", 1: "Round 2", 2: "Final r
 Rows = Sequence[Mapping[str, Any]]
 
 
-def is_claim(verdict: str | None, *, evidence: str | None, statuses: str) -> bool:
+def is_claim(
+    verdict: str | None,
+    *,
+    evidence: str | None,
+    statuses: str,
+    sweep_finished: bool,
+) -> bool:
     """Whether a verdict may be stated as a finding: a decided verdict at the final round,
-    computed under the sweep's own (authoritative) arm statuses."""
+    computed under the sweep's own (authoritative) arm statuses, once the sweep has finished.
+    While it runs an `active` arm still counts as live and its seed count can grow, so the
+    membership and k behind the verdict are not final."""
     return (
-        verdict in (VERDICT_BETTER, VERDICT_WORSE, VERDICT_DOESNT_HURT, VERDICT_HURTS)
+        verdict in DECIDED_VERDICTS
         and evidence == EVIDENCE[FINAL_ROUND]
         and statuses == STATUSES_AUTHORITATIVE
+        and sweep_finished is True
     )
+
+
+def provenance(meta: Mapping[str, Any]) -> dict[str, str]:
+    """What a reader must know about where a number comes from, from the `analysis_meta`
+    row (`questions.analyse`): label -> words, the same in the report captions and in the
+    dashboard's Sources."""
+    matches = {"match": "yes", "mismatch": "no", "not checked": "not checked"}
+    return {
+        "Snapshot": str(meta["taken_at"]),
+        "Commit": str(meta["code_commit"]),
+        "Sweep finished": "yes" if meta["sweep_finished"] else "no",
+        "Statuses": (
+            STATUSES_AUTHORITATIVE
+            if meta["statuses_authoritative"]
+            else STATUSES_INFERRED
+        ),
+        "Matches the sweep's own report": matches[meta["cross_check"]],
+    }
 
 
 def one_value(values: Iterable[str], *, what: str, empty: str) -> str:

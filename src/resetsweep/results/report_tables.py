@@ -22,7 +22,7 @@ from resetsweep.results.analysis import (
     FLAG_UNSCALED,
     MIN_COMMON_SEEDS,
 )
-from resetsweep.results.common import ROUND_NAMES, is_claim
+from resetsweep.results.common import ROUND_NAMES, is_claim, provenance
 
 ROWS_MAX: Final = 40
 MISSING: Final = "—"
@@ -147,7 +147,25 @@ def _with(rows: Sequence[Row], **constants: Any) -> list[Row]:
     return [{**row, **constants} for row in rows]
 
 
+def _meta(tables: Tables) -> Row:
+    """The `analysis_meta` row: the snapshot the tables were computed from."""
+    (meta,) = _need(tables, "analysis_meta")
+    return meta
+
+
+def _provenance_note(tables: Tables) -> str:
+    """The caption's closing sentence: which snapshot the table's numbers come from."""
+    words = provenance(_meta(tables))
+    matches = words["Matches the sweep's own report"]
+    return (
+        f" Snapshot {words['Snapshot']}, commit {words['Commit']}; "
+        f"sweep finished: {words['Sweep finished']}; statuses: {words['Statuses']}; "
+        f"matches the sweep's own report: {matches}."
+    )
+
+
 def _render(
+    tables: Tables,
     caption: str,
     rows: Sequence[Row],
     columns: Sequence[tuple[str, str]],
@@ -158,6 +176,7 @@ def _render(
     note = f" At most {ROWS_MAX} rows are shown."
     if verdicts:
         note += " A verdict is a finding only where Claim is yes."
+    note += _provenance_note(tables)
     return f"Table: {caption}{note}\n\n{table_markdown(rows, columns, fmt=fmt)}"
 
 
@@ -203,7 +222,7 @@ _FLAG_WORDS: Final = {
 _NO_LEADER: Final = (FLAG_UNSCALED, FLAG_ANCHORLESS)
 
 
-def _headline_row(members: Sequence[Row]) -> Row:
+def _headline_row(members: Sequence[Row], *, sweep_finished: bool) -> Row:
     leader = min(members, key=lambda r: r["rank"])
     flags: list[str] = list(leader["group_flags"])
     note = "; ".join(_FLAG_WORDS[f] for f in flags) or None
@@ -226,7 +245,10 @@ def _headline_row(members: Sequence[Row]) -> Row:
             "statuses": leader["statuses"],
         }
     claim = is_claim(
-        leader["verdict"], evidence=leader["evidence"], statuses=leader["statuses"]
+        leader["verdict"],
+        evidence=leader["evidence"],
+        statuses=leader["statuses"],
+        sweep_finished=sweep_finished,
     )
     return {
         **row,
@@ -242,10 +264,14 @@ def headline(tables: Tables) -> str:
     for r in _need(tables, "leaderboard_r2"):
         groups.setdefault(r["group"], []).append(r)
     return _render(
+        tables,
         "Final round, one row per task group: the leading config (IQM of the seeds' AUC with "
         "its seed counts, difference from uniform, verdict against uniform), or why no config "
         "is called best.",
-        [_headline_row(members) for members in groups.values()],
+        [
+            _headline_row(members, sweep_finished=bool(_meta(tables)["sweep_finished"]))
+            for members in groups.values()
+        ],
         [
             ("group", "Group"),
             ("config", "Leading config"),
@@ -284,6 +310,7 @@ def overall(tables: Tables) -> str:
         {**r, "seeds_k": _k_range(r["k_by_group"])} for r in _need(tables, "overall")
     ]
     return _render(
+        tables,
         "Final round across task groups: normalised IQM per config (0 = uniform) with the "
         "seeds per group, and in how many groups the config is better or worse than uniform.",
         rows,
@@ -314,6 +341,7 @@ def overall(tables: Tables) -> str:
 
 def controls(tables: Tables) -> str:
     return _render(
+        tables,
         "Score against random and score against inverted, paired by seed; A is the first "
         "arm of the contrast, B the reference.",
         _contrast_rows(tables, ["score_vs_random", "score_vs_inverted"]),
@@ -325,6 +353,7 @@ def controls(tables: Tables) -> str:
 
 def p_task(tables: Tables) -> str:
     return _render(
+        tables,
         "The p_task setting compared in pairs, paired by seed; A is the first arm of the "
         "contrast, B the reference.",
         _contrast_rows(tables, ["p_task"]),
@@ -336,6 +365,7 @@ def p_task(tables: Tables) -> str:
 
 def dense(tables: Tables) -> str:
     return _render(
+        tables,
         "Dense-task check: finalists against uniform with the margin that counts as "
         "'doesn't hurt'.",
         _need(tables, "dense_check"),
@@ -388,6 +418,7 @@ def pruning(tables: Tables) -> str:
         ("statuses", "Statuses"),
     ]
     return _render(
+        tables,
         "Pruning audit: rank correlation of the arms between rounds, whether the first "
         "round's leader also leads at the end, and uniform's spread across seeds.",
         _with(_need(tables, "pruning_audit"), evidence="descriptive"),
@@ -402,6 +433,7 @@ def cost(tables: Tables) -> str:
         *_need(tables, "cost_by_score"),
     ]
     return _render(
+        tables,
         "Cost per method and per score: worker time, USD attributed by worker time "
         "(approximate), and environment steps.",
         _with(rows, evidence="descriptive"),
@@ -438,6 +470,7 @@ def funnel(tables: Tables) -> str:
         fmt[f"added_r{r}"] = "int"
     columns.append(("evidence", "Evidence level"))
     return _render(
+        tables,
         "Funnel: arms per task group and round, and arms added by expansion.",
         _need(tables, "funnel"),
         columns,

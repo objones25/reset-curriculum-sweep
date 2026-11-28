@@ -12,8 +12,9 @@ every table:
   ``suggestive`` / ``claim``: the tier of the round its numbers come from, not a statement
   about the row) and `statuses` (``authoritative`` when the arms'
   statuses come from the sweep's state files, else ``inferred``). A verdict is a *claim* only
-  at the final round under authoritative statuses (`is_claim`); under inferred statuses the
-  final-round membership and the common seed count can still change.
+  at the final round under authoritative statuses once the sweep has finished (`is_claim`);
+  under inferred statuses, or while the sweep still runs, the final-round membership and the
+  common seed count can still change.
 - **No invented values.** Where a number cannot be computed the cell is None and a `reason`
   or note column says why. Anchorless and unscaled groups have no normalised score and are
   left out of `overall`'s score.
@@ -81,7 +82,7 @@ from resetsweep.results.store import (
     read_progress,
     read_runs,
     read_snapshot,
-    write_result_table,
+    replace_result_tables,
 )
 from resetsweep.sweep.arms import DENSE_TASKS
 from resetsweep.sweep.scheduler import ANCHOR_METHOD
@@ -106,6 +107,16 @@ IC_METRICS: Final = (
     "worst_group_success",
 )
 _ROUNDS: Final = tuple(sorted(EVIDENCE))
+ANALYSIS_META: Final = "analysis_meta"
+CROSS_CHECK_MATCH: Final = "match"
+CROSS_CHECK_MISMATCH: Final = "mismatch"
+CROSS_CHECK_NOT_CHECKED: Final = "not checked"
+_META_SNAPSHOT_KEYS: Final = (
+    "taken_at",
+    "statuses_authoritative",
+    "sweep_finished",
+    "code_commit",
+)
 _PRUNED: Final = "pruned"
 _VERDICT_COLUMNS: Final[Mapping[str | None, str]] = {
     VERDICT_NO_DIFFERENCE: "no_clear_difference",
@@ -187,14 +198,21 @@ def _overall_row(
     *,
     n_groups: int,
     statuses: str,
+    sweep_finished: bool,
 ) -> Row:
     evidence = EVIDENCE[FINAL_ROUND]
     authoritative = statuses == STATUSES_AUTHORITATIVE
+    can_claim = authoritative and sweep_finished
     counts = Counter[str]()
     for row in finals:
         verdict = row["verdict"]
         if verdict in (VERDICT_BETTER, VERDICT_WORSE):
-            claim = is_claim(verdict, evidence=evidence, statuses=statuses)
+            claim = is_claim(
+                verdict,
+                evidence=evidence,
+                statuses=statuses,
+                sweep_finished=sweep_finished,
+            )
             counts[verdict if claim else f"provisional_{verdict}"] += 1
         else:
             counts[_VERDICT_COLUMNS[verdict]] += 1
@@ -232,9 +250,10 @@ def _overall_row(
         **_furthest_counts(arms),
         **pruned,
         "n_groups_final": len(finals),
-        # None, not 0, under inferred statuses: no verdict can be a claim there.
-        VERDICT_BETTER: counts[VERDICT_BETTER] if authoritative else None,
-        VERDICT_WORSE: counts[VERDICT_WORSE] if authoritative else None,
+        # None, not 0, under inferred statuses or an unfinished sweep: no verdict can be a
+        # claim there.
+        VERDICT_BETTER: counts[VERDICT_BETTER] if can_claim else None,
+        VERDICT_WORSE: counts[VERDICT_WORSE] if can_claim else None,
         "provisional_better": counts[f"provisional_{VERDICT_BETTER}"],
         "provisional_worse": counts[f"provisional_{VERDICT_WORSE}"],
         **{column: counts[column] for column in _VERDICT_COLUMNS.values()},
@@ -250,7 +269,9 @@ def _overall_row(
     }
 
 
-def overall(leaderboard_final: Rows, arm_rounds_rows: Rows) -> list[Row]:
+def overall(
+    leaderboard_final: Rows, arm_rounds_rows: Rows, *, sweep_finished: bool = False
+) -> list[Row]:
     """Q2, one row per configuration (the arm label without its task), by label.
 
     Across the task groups: in how many the config ran (`n_groups_run`, and
@@ -261,7 +282,8 @@ def overall(leaderboard_final: Rows, arm_rounds_rows: Rows) -> list[Row]:
 
     Final-round verdicts against `uniform` are counted over the `n_groups_final` groups where
     the config is on the final leaderboard: `better` / `worse` only when they are claims
-    (`is_claim`; both are None under inferred statuses), else `provisional_better` /
+    (`is_claim`; both are None under inferred statuses and while the sweep is not finished:
+    `sweep_finished` defaults to False), else `provisional_better` /
     `provisional_worse`; `no_clear_difference`,
     `no_signal`, `one_seed`, `too_few_seeds` (k = 2) and `not_compared` (`uniform` itself, or
     an anchorless group). `k_by_group` is the seed count behind each.
@@ -291,6 +313,7 @@ def overall(leaderboard_final: Rows, arm_rounds_rows: Rows) -> list[Row]:
             board,
             n_groups=n_groups,
             statuses=statuses,
+            sweep_finished=sweep_finished,
         )
         for config in sorted(arms_by_config)
     ]
@@ -539,11 +562,12 @@ def dense_verdict(ci_low: float, ci_high: float) -> str:
     return VERDICT_INCONCLUSIVE
 
 
-def dense_check(leaderboard_final: Rows) -> list[Row]:
+def dense_check(leaderboard_final: Rows, *, sweep_finished: bool = False) -> list[Row]:
     """Q7, one row per finalist on a dense task (`arms.DENSE_TASKS`) other than `uniform`:
     the 95% bootstrap interval of mean(arm) - mean(uniform) on the group's common k seeds
     (`inference.diff_of_means_ci`, seed 0) and `dense_verdict`. ``not tested`` (with the
-    `reason`) when k < 3 or the group has no `uniform`. `claim` as in `is_claim`."""
+    `reason`) when k < 3 or the group has no `uniform`. `claim` as in `is_claim`, which
+    needs `sweep_finished` (False unless the caller says the sweep is over)."""
     out: list[Row] = []
     for group, rows in sorted(_final_board(leaderboard_final).items()):
         if _task_of(group) not in DENSE_TASKS:
@@ -583,7 +607,10 @@ def dense_check(leaderboard_final: Rows) -> list[Row]:
                     "margin": DENSE_MARGIN,
                     "verdict": verdict,
                     "claim": is_claim(
-                        verdict, evidence=row["evidence"], statuses=row["statuses"]
+                        verdict,
+                        evidence=row["evidence"],
+                        statuses=row["statuses"],
+                        sweep_finished=sweep_finished,
                     ),
                     "reason": reason,
                 }
@@ -774,14 +801,22 @@ def _arm_status(conn: sqlite3.Connection) -> dict[str, tuple[str, int]]:
 def analyse(
     conn: sqlite3.Connection, *, report: Mapping[str, Any] | None = None
 ) -> list[str]:
-    """Compute every result table from the database's sweep runs and write each with
-    `store.write_result_table` (replacing an earlier one); returns the table names.
+    """Compute every result table from the database's sweep runs and replace the database's
+    result tables with them in one transaction (`store.replace_result_tables`): a `res_*`
+    table this run did not write is dropped, and a failure leaves the previous tables as
+    they were. Returns the table names.
+
+    `analysis_meta` (one row) binds the tables to the snapshot they were computed from: its
+    `taken_at`, `statuses_authoritative`, `sweep_finished` and `code_commit`, the
+    `cross_check` status (``match`` / ``mismatch`` / ``not checked``) and the number of
+    `mismatches`. `require_current` compares it with the snapshot.
 
     Arm statuses come from `state_arms` when the snapshot says they are authoritative, else
-    they are inferred from the runs; every description names which. `report` is the sweep's
-    own `report.json` (`state_source.SweepState.report`, not stored in the database): when
-    given, `cross_check` compares it with the leaderboard of its `rank_rung` and the
-    mismatches are written to `cross_check` (no rows = the two agree).
+    they are inferred from the runs; every description names which, and whether the sweep had
+    finished. `report` is the sweep's own `report.json` (`state_source.SweepState.report`,
+    not stored in the database): when given, `cross_check` compares it with the leaderboard
+    of its `rank_rung` and the mismatches are written to `cross_check` (no rows = the two
+    agree); without it no `cross_check` table is left behind.
 
     Raises ValueError when the snapshot row is missing (no ingest yet) or says the statuses
     are authoritative while `state_arms` is empty.
@@ -790,6 +825,7 @@ def analyse(
     if snapshot is None:
         raise ValueError("no snapshot row: run the W&B ingest before the analysis")
     authoritative: bool = snapshot["statuses_authoritative"]
+    finished: bool = snapshot["sweep_finished"]
     arm_status = _arm_status(conn) if authoritative else None
     if authoritative and not arm_status:
         raise ValueError(
@@ -804,7 +840,12 @@ def analyse(
     final = boards[FINAL_ROUND]
     diagnostic = diagnostics(rows, runs)
     costs = cost(runs, snapshot, read_progress(conn))
-    tag = "statuses " + (STATUSES_AUTHORITATIVE if authoritative else STATUSES_INFERRED)
+    tag = (
+        "statuses "
+        + (STATUSES_AUTHORITATIVE if authoritative else STATUSES_INFERRED)
+        + "; sweep "
+        + ("finished" if finished else "unfinished")
+    )
     claim = f"final round (evidence: {EVIDENCE[FINAL_ROUND]}; {tag})"
     tables: list[tuple[str, Rows, str]] = [
         (
@@ -825,7 +866,7 @@ def analyse(
         ],
         (
             "overall",
-            overall(final, rows),
+            overall(final, rows, sweep_finished=finished),
             f"Q2: per config, verdict counts and IQM normalised score over groups, {claim}.",
         ),
         (
@@ -843,7 +884,7 @@ def analyse(
             [
                 row
                 for family in CONTRAST_FAMILIES
-                for row in contrasts(rows, family=family)
+                for row in contrasts(rows, family=family, sweep_finished=finished)
             ],
             (
                 "Q4/Q5: paired contrasts (score v random, score v inverted, p_task, method "
@@ -876,7 +917,7 @@ def analyse(
         ),
         (
             "dense_check",
-            dense_check(final),
+            dense_check(final, sweep_finished=finished),
             f"Q7: dense-task finalists against uniform, margin {DENSE_MARGIN} AUC, {claim}.",
         ),
         (
@@ -917,20 +958,87 @@ def analyse(
             f"AUC against final success: rank agreement per group, {claim}.",
         ),
     ]
+    checked, problems = CROSS_CHECK_NOT_CHECKED, list[str]()
     if report is not None:
         rung = report["rank_rung"]
         if rung not in boards:
             raise ValueError(f"the report's rank_rung {rung} is not a round")
+        problems = cross_check(boards[rung], report)
+        checked = CROSS_CHECK_MISMATCH if problems else CROSS_CHECK_MATCH
         tables.append(
             (
                 "cross_check",
-                [{"problem": p} for p in cross_check(boards[rung], report)],
+                [{"problem": p} for p in problems],
                 (
                     f"Mismatches between the round-{rung} leaderboard and the sweep's own "
                     f"report.json; no rows = they agree ({tag})."
                 ),
             )
         )
-    for name, table, description in tables:
-        write_result_table(conn, name, table, description=description)
+    meta: Row = {
+        "taken_at": snapshot["taken_at"],
+        "statuses_authoritative": authoritative,
+        "sweep_finished": finished,
+        "code_commit": snapshot["code_commit"],
+        "cross_check": checked,
+        "mismatches": len(problems),
+    }
+    tables.insert(
+        0,
+        (
+            ANALYSIS_META,
+            [meta],
+            (
+                "The snapshot these result tables were computed from, and whether they "
+                f"match the sweep's own report ({tag})."
+            ),
+        ),
+    )
+    replace_result_tables(conn, tables)
     return [name for name, _, _ in tables]
+
+
+def require_current(
+    tables: Mapping[str, Sequence[Mapping[str, Any]]],
+    snapshot: Mapping[str, Any] | None,
+) -> Mapping[str, Any]:
+    """The `analysis_meta` row of `tables` (`store.read_result_tables`), once it is shown to
+    describe `snapshot` (`store.read_snapshot`) and an analysis that may be published.
+
+    Raises ValueError when there is no snapshot, when `analysis_meta` is missing, when its
+    `taken_at`, `statuses_authoritative`, `sweep_finished` or `code_commit` differ from the
+    snapshot's (the tables are stale), and when the cross-check found mismatches.
+    """
+    if snapshot is None:
+        raise ValueError("no snapshot row: run `sweep-results ingest` first")
+    rows = tables.get(ANALYSIS_META)
+    if not rows:
+        raise ValueError(
+            "res_analysis_meta is missing, so the result tables cannot be tied to a "
+            "snapshot: run `sweep-results analyse`"
+        )
+    (meta,) = rows
+    stale = [
+        f"{key} was {_meta_value(key, meta[key])!r}, the snapshot has "
+        f"{_meta_value(key, snapshot[key])!r}"
+        for key in _META_SNAPSHOT_KEYS
+        if _meta_value(key, meta[key]) != _meta_value(key, snapshot[key])
+    ]
+    if stale:
+        raise ValueError(
+            f"tables are stale: run `sweep-results analyse` ({'; '.join(stale)})"
+        )
+    if meta["cross_check"] == CROSS_CHECK_MISMATCH:
+        n = meta["mismatches"]
+        raise ValueError(
+            "the analysis disagrees with the sweep's own report: "
+            f"{n} mismatch{'es' if n != 1 else ''}, see res_cross_check"
+        )
+    if meta["cross_check"] not in (CROSS_CHECK_MATCH, CROSS_CHECK_NOT_CHECKED):
+        raise ValueError(f"unknown cross_check status {meta['cross_check']!r}")
+    return meta
+
+
+def _meta_value(key: str, value: Any) -> Any:
+    """SQLite hands a stored flag back as 0 or 1."""
+    return bool(value) if key in ("statuses_authoritative", "sweep_finished") else value

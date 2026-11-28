@@ -18,10 +18,15 @@ from typing import Final
 
 from resetsweep.launch.env_file import MissingSecret, load_secrets
 from resetsweep.results.dashboard.datasets import export_datasets, store_batch
-from resetsweep.results.questions import analyse
+from resetsweep.results.questions import analyse, require_current
 from resetsweep.results.report_tables import REPORT_TABLES, fill_markers, marker_names
 from resetsweep.results.state_source import apply_state, load_state
-from resetsweep.results.store import StoreError, connect, read_result_tables
+from resetsweep.results.store import (
+    StoreError,
+    connect,
+    read_result_tables,
+    read_snapshot,
+)
 from resetsweep.results.wandb_source import RunsClient, WandbClient, ingest
 
 _log = logging.getLogger(__name__)
@@ -182,6 +187,7 @@ def _report_tables(args: argparse.Namespace) -> int:
         raise ValueError(f"no table markers in {args.report}")
     with closing(connect(args.db)) as conn:
         results = read_result_tables(conn)
+        require_current(results, read_snapshot(conn))
     tables = {name: build(results) for name, build in REPORT_TABLES.items()}
     args.report.write_text(fill_markers(text, tables), encoding="utf-8")
     print(f"filled {count} table marker{'s' if count != 1 else ''} in {args.report}")
@@ -198,8 +204,8 @@ _COMMANDS: Final = {
 
 def main(argv: Sequence[str] | None = None) -> int:
     """`sweep-results`. Exit 0 on success; 1 for a failed run: a missing .env or key, bad
-    state or database, a missing result table, or an analysis that disagrees with the sweep's
-    own report."""
+    state or database, a missing result table, result tables that were not computed from the
+    current snapshot, or an analysis that disagrees with the sweep's own report."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     args = _parser().parse_args(argv)
     try:

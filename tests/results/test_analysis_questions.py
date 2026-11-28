@@ -76,7 +76,7 @@ def test_dense_check_compares_finalists_with_uniform_on_the_common_seeds():
         *walk_runs("rnd", good),  # maze is not a dense task
     ]
     board, _ = final_board(runs, state_of(runs))
-    rows = dense_check(board)
+    rows = dense_check(board, sweep_finished=True)
     assert {r["group"] for r in rows} == {"claw", "arm_dense", "pendulum_dense"}
     assert all(r["method"] != "uniform" for r in rows)
     ok = one_row(rows, arm="claw/walk[p_task=0.5]/rnd")
@@ -230,7 +230,7 @@ def test_overall_counts_verdicts_and_where_each_arm_ended():
         },
     )
     board, rows = final_board(runs, state)
-    table = overall(board, rows)
+    table = overall(board, rows, sweep_finished=True)
     rnd = one_row(table, config="walk[p_task=0.5]/rnd")
     assert (rnd["evidence"], rnd["statuses"]) == ("claim", "authoritative")
     assert rnd["n_groups_run"] == 4 and rnd["n_groups_not_run"] == 0
@@ -610,6 +610,7 @@ def test_metric_agreement_uses_the_seeds_behind_the_auc_iqm():
 # --- analyse ------------------------------------------------------------------------------------
 
 EXPECTED_TABLES = [
+    "analysis_meta",
     "arm_rounds",
     "leaderboard_r0",
     "leaderboard_r1",
@@ -648,7 +649,9 @@ def _analyse_runs() -> list[RunRecord]:
     ]
 
 
-def _database(tmp_path: Path, *, authoritative: bool = False) -> Any:
+def _database(
+    tmp_path: Path, *, authoritative: bool = False, finished: bool = False
+) -> Any:
     conn = connect(tmp_path / "s.sqlite")
     runs = _analyse_runs()
     upsert_runs(conn, runs)
@@ -656,10 +659,11 @@ def _database(tmp_path: Path, *, authoritative: bool = False) -> Any:
         conn,
         group="g",
         taken_at="2026-11-27T10:00:00Z",
-        sweep_finished=False,
+        sweep_finished=finished,
         statuses_authoritative=authoritative,
         code_commit="abc",
         counts={"sweep": len(runs)},
+        sweep_run_states=["finished"] if finished else ["running"],
     )
     replace_progress(conn, [{"_step": 3, "spent_usd": 4.0, "calibration_usd": 1.0}])
     if authoritative:
@@ -682,6 +686,7 @@ def test_read_snapshot_returns_the_row_or_none(tmp_path: Path):
         "statuses_authoritative": False,
         "code_commit": "abc",
         "counts": {"sweep": len(_analyse_runs())},
+        "sweep_run_states": ["running"],
     }
 
 
@@ -713,7 +718,7 @@ def test_analyse_writes_every_table_and_index(tmp_path: Path):
 
 
 def test_analyse_uses_the_state_statuses_when_they_were_applied(tmp_path: Path):
-    conn = _database(tmp_path, authoritative=True)
+    conn = _database(tmp_path, authoritative=True, finished=True)
     analyse(conn)
     tables = read_result_tables(conn)
     assert {r["statuses"] for r in tables["leaderboard_r2"]} == {"authoritative"}
@@ -747,3 +752,127 @@ def test_analyse_rejects_authoritative_statuses_without_state_arms(tmp_path: Pat
     conn.commit()
     with pytest.raises(ValueError, match="state_arms"):
         analyse(conn)
+
+
+# --- final-review fix wave, theme A -------------------------------------------------------------
+
+
+def test_dense_check_claim_needs_the_sweep_finished():
+    runs = [
+        *uniform_runs(SEP_LOW, task="claw"),
+        *walk_runs("rnd", SEP_HIGH, task="claw"),
+    ]
+    board, _ = final_board(runs, state_of(runs))
+    (unfinished,) = dense_check(board)
+    assert (unfinished["verdict"], unfinished["statuses"]) == (
+        "doesn't hurt",
+        "authoritative",
+    )
+    assert unfinished["claim"] is False
+    (finished,) = dense_check(board, sweep_finished=True)
+    assert finished["claim"] is True
+
+
+def test_overall_counts_no_claims_while_the_sweep_runs():
+    runs = [*uniform_runs(SEP_LOW), *walk_runs("rnd", SEP_HIGH)]
+    board, rows = final_board(runs, state_of(runs))
+    unfinished = one_row(overall(board, rows), config="walk[p_task=0.5]/rnd")
+    assert unfinished["statuses"] == "authoritative"
+    assert (unfinished["better"], unfinished["provisional_better"]) == (None, 1)
+    finished = one_row(
+        overall(board, rows, sweep_finished=True), config="walk[p_task=0.5]/rnd"
+    )
+    assert (finished["better"], finished["provisional_better"]) == (1, 0)
+
+
+def test_analyse_makes_no_claim_under_authoritative_statuses_until_the_sweep_finished(
+    tmp_path: Path,
+):
+    conn = _database(tmp_path, authoritative=True)  # the sweep is still running
+    analyse(conn)
+    tables = read_result_tables(conn)
+    assert {r["statuses"] for r in tables["leaderboard_r2"]} == {"authoritative"}
+    assert any(r["verdict"] == "better" for r in tables["leaderboard_r2"])
+    assert not any(r["claim"] for r in tables["contrasts"])
+    assert not any(r["claim"] for r in tables["dense_check"])
+    rnd = one_row(tables["overall"], config="walk[p_task=0.5]/rnd")
+    assert (rnd["better"], rnd["provisional_better"]) == (None, 2)
+    index = dict(conn.execute("SELECT name, description FROM res_index"))
+    assert "sweep unfinished" in index["overall"]
+
+
+def test_analyse_records_the_snapshot_it_used(tmp_path: Path):
+    conn = _database(tmp_path, authoritative=True, finished=True)
+    analyse(conn)
+    (meta,) = read_result_tables(conn)["analysis_meta"]
+    assert meta == {
+        "taken_at": "2026-11-27T10:00:00Z",
+        "statuses_authoritative": 1,
+        "sweep_finished": 1,
+        "code_commit": "abc",
+        "cross_check": "not checked",
+        "mismatches": 0,
+    }
+    analyse(conn, report={"rank_rung": 2, "groups": []})
+    (meta,) = read_result_tables(conn)["analysis_meta"]
+    assert (meta["cross_check"], meta["mismatches"]) == ("mismatch", 2)
+
+
+def test_analyse_without_a_report_removes_an_old_cross_check(tmp_path: Path):
+    conn = _database(tmp_path, authoritative=True)
+    analyse(conn, report={"rank_rung": 2, "groups": []})
+    assert read_result_tables(conn)["cross_check"]
+    analyse(conn)
+    assert "cross_check" not in read_result_tables(conn)
+    left = [
+        name
+        for (name,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE name = 'res_cross_check'"
+        )
+    ]
+    assert left == []
+    (meta,) = read_result_tables(conn)["analysis_meta"]
+    assert meta["cross_check"] == "not checked"
+
+
+def test_analyse_drops_a_result_table_it_did_not_write(tmp_path: Path):
+    from resetsweep.results.store import write_result_table
+
+    conn = _database(tmp_path)
+    write_result_table(conn, "old_question", [{"a": 1}], description="stale")
+    analyse(conn)
+    assert "old_question" not in read_result_tables(conn)
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'res_old_question'"
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_a_failure_midway_through_analyse_keeps_the_previous_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from resetsweep.results import store
+
+    conn = _database(tmp_path)
+    analyse(conn)
+    before = read_result_tables(conn)
+    conn.execute("UPDATE snapshot SET taken_at = 'later', sweep_finished = 1")
+    conn.execute("UPDATE runs SET auc = 0.123 WHERE status = 'ok'")
+    conn.commit()
+    real = store._write_result_table  # pyright: ignore[reportPrivateUsage] # the seam under test
+    calls: list[str] = []
+
+    def failing(conn: Any, name: str, rows: Any, *, description: str) -> None:
+        calls.append(name)
+        if len(calls) == 5:
+            raise RuntimeError("disk full")
+        real(conn, name, rows, description=description)
+
+    monkeypatch.setattr(store, "_write_result_table", failing)
+    with pytest.raises(RuntimeError, match="disk full"):
+        analyse(conn)
+    assert len(calls) == 5  # four tables were rewritten before the failure
+    assert read_result_tables(conn) == before
+    assert before["analysis_meta"][0]["taken_at"] == "2026-11-27T10:00:00Z"

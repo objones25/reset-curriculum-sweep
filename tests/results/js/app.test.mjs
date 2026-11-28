@@ -378,3 +378,20 @@ test('every field marked on a calc is a column the calc returns', () => {
   }
   assert.deepEqual([...checked].sort(), Object.keys(samples).sort());
 });
+
+// --- final-review fix wave, theme A ----------------------------------------------------------------
+
+test('a final-round verdict of an unfinished sweep is provisional, whatever the statuses', () => {
+  for (const v of ['better', 'worse', "doesn't hurt", 'hurts']) {
+    const label = `${v}: provisional (sweep unfinished)`;
+    assert.equal(H.verdictText(v, false, 'claim', 'authoritative', true, false), label);
+    // Anything but the boolean true is "not shown to be finished".
+    assert.equal(H.verdictText(v, false, 'claim', 'authoritative', true, undefined), label);
+    assert.equal(H.verdictText(v, false, 'claim', 'authoritative', true, 1), label);
+    assert.equal(H.verdictText(v, true, 'claim', 'authoritative', true, true), v);
+    assert.equal(H.verdictText(v, false, 'claim', 'authoritative', true, true), `${v} (not a finding)`);
+    assert.equal(H.verdictText(v, false, 'claim', 'inferred', true, false), `${v} (provisional)`);
+    assert.equal(H.verdictText(v, false, 'suggestive', 'authoritative', true, false), `${v} (suggestive)`);
+  }
+  assert.equal(H.verdictText('no clear difference', false, 'claim', 'authoritative', true, false), 'no clear difference');
+});
