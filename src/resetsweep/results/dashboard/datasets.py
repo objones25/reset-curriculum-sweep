@@ -24,6 +24,7 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -32,6 +33,7 @@ from functools import cache, partial
 from importlib import resources
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import quote
 
 import numpy as np
 
@@ -77,6 +79,22 @@ UPDATED_BY: Final = "sweep-results"
 # wandb 0.31.2 builds a run's page as app_url + "entity/project/runs/id" (`Run.url`), and
 # the app URL of this deployment is the Forge host plus `urls.FORGE_APP_PATH`.
 WANDB_APP_URL: Final = "https://forge.coreweave.com/wandb"
+# `entity/project`, each one plain path part: nothing that could add a part or a query.
+_WANDB_PROJECT: Final = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# Columns that hold a yes/no. SQLite hands them back as 0/1; the page tests `=== true`.
+_BOOL_COLUMNS: Final = frozenset(
+    {
+        "claim",
+        "best_claim",
+        "sweep_finished",
+        "statuses_authoritative",
+        "provisional",
+        "on_leaderboard",
+        "leader_same",
+        "final_leader_ran_at_r0",
+        "disagree",
+    }
+)
 _BLOB_PREFIX: Final = "/_blob/"
 _PACKAGE: Final = "resetsweep.results.dashboard"
 # The defaults of `stats.bootstrap_ci`, which the curve band reproduces per checkpoint.
@@ -168,10 +186,15 @@ def _clean(value: Any) -> Any:
 
 
 def _flat(row: Mapping[str, Any]) -> Row:
-    """A flat row: a list or dict cell becomes JSON text, NaN and infinity become None."""
+    """A flat row: a list or dict cell becomes JSON text, NaN and infinity become None, and
+    a yes/no column (`_BOOL_COLUMNS`) holds a real boolean, never 0 or 1."""
     out: Row = {}
     for key, value in row.items():
         cleaned = _clean(value)
+        if key in _BOOL_COLUMNS and cleaned is not None:
+            if cleaned not in (0, 1):  # True and False included
+                raise ValueError(f"column {key} holds {cleaned!r}, not a yes/no value")
+            cleaned = bool(cleaned)
         out[key] = (
             json.dumps(cleaned, allow_nan=False)
             if isinstance(cleaned, (list, dict))
@@ -182,12 +205,15 @@ def _flat(row: Mapping[str, Any]) -> Row:
 
 def _decorate(row: Mapping[str, Any], *, verdict: str = "verdict") -> Row:
     """The row plus the columns the page shows: `task` (the group without its settings),
-    `round_name`, and `claim` for a row that has a verdict but no claim flag yet."""
+    `round_name` (and `furthest_round_name` beside a `furthest_round`), and `claim` for a row
+    that has a verdict but no claim flag yet."""
     out = dict(row)
     if "group" in out and "task" not in out:
         out["task"] = _task_of(out["group"])
     if "round" in out:
         out["round_name"] = None if out["round"] is None else ROUND_NAMES[out["round"]]
+    if "furthest_round" in out:
+        out["furthest_round_name"] = ROUND_NAMES[out["furthest_round"]]
     claim = "claim" if verdict == "verdict" else verdict.replace("verdict", "claim")
     if verdict in out and claim not in out:
         out[claim] = is_claim(
@@ -256,7 +282,7 @@ def _run_rows(inputs: _Inputs) -> list[Row]:
         url = (
             None
             if inputs.wandb_project is None
-            else f"{WANDB_APP_URL}/{inputs.wandb_project}/runs/{r.wandb_id}"
+            else f"{WANDB_APP_URL}/{inputs.wandb_project}/runs/{quote(r.wandb_id, safe='')}"
         )
         rows.append(
             {
@@ -725,11 +751,22 @@ def export_datasets(
     text, NaN and infinity as null), each with a `row_id` unique in its file, and the meta
     entries of the module docstring.
     `wandb_project` is the W&B ``entity/project`` of the runs; with it every run row links
-    to its W&B page.
+    to its W&B page, ``https://forge.coreweave.com/wandb/<entity>/<project>/runs/<id>``
+    (the id percent-encoded).
 
-    Raises ValueError when the database has no snapshot row or no analysis tables (run the
-    ingest and `questions.analyse` first), and when a file would exceed 15 MB.
+    Raises ValueError when `wandb_project` is not two plain parts joined by one slash
+    (letters, digits, ``_``, ``.`` and ``-``; never ``.`` or ``..``), when the database has
+    no snapshot row or no analysis tables (run the ingest and `questions.analyse` first),
+    and when a file would exceed 15 MB.
     """
+    if wandb_project is not None and (
+        not _WANDB_PROJECT.fullmatch(wandb_project)
+        or {".", ".."} & set(wandb_project.split("/"))
+    ):
+        raise ValueError(
+            f"wandb_project must be entity/project, for example "
+            f"'some-team/reset-curriculum-sweep'; got {wandb_project!r}"
+        )
     inputs = _load(conn, wandb_project)
     out_dir.mkdir(parents=True, exist_ok=True)
     files: list[DatasetFile] = []
@@ -767,6 +804,14 @@ def page_text(name: str) -> str:
 
 
 def _set(collection: str, doc_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    """A `set` of one whole document. The size that counts is the document's as stored
+    (JSON, with its escapes), not the raw text inside it."""
+    size = len(json.dumps(data).encode("utf-8"))
+    if size > FILE_BYTES_MAX:
+        raise ValueError(
+            f"{collection}/{doc_id} is {size} bytes as a stored document; "
+            "a store document holds at most 256 KB"
+        )
     return {"op": "set", "collection": collection, "doc_id": doc_id, "data": data}
 
 
@@ -784,7 +829,7 @@ def store_batch(
     `updated_at` is the ISO time written to each dataset as its update time.
 
     Raises ValueError for a dataset without an address, an address that is not an upload's,
-    and a page file over 256 KB (the store's limit for one document).
+    and a document over 256 KB once serialised as JSON (the store's limit for one document).
     """
     writes = [_set("dash", "meta", {"title": PAGE_TITLE})]
     for dataset in datasets:
@@ -815,11 +860,5 @@ def store_batch(
             )
         )
     for name in PAGE_FILES:
-        text = page_text(name)
-        size = len(text.encode("utf-8"))
-        if size > FILE_BYTES_MAX:
-            raise ValueError(
-                f"files/{name} is {size} bytes; a store document holds at most 256 KB"
-            )
-        writes.append(_set("files", name, {"text": text}))
+        writes.append(_set("files", name, {"text": page_text(name)}))
     return writes

@@ -15,6 +15,12 @@ const ROUND_NAMES = ['Round 1', 'Round 2', 'Final round'];
 const FINAL_ROUND = ROUND_NAMES.length - 1;
 const CONTROL_METHODS = ['uniform', 'point'];
 const DECIDED = ['better', 'worse', "doesn't hurt", 'hurts'];
+const LIVE_STATUSES = ['active', 'promoted', 'final'];
+const FLAG_WORDS = {
+  unscaled: 'no arm beats uniform',
+  anchorless: 'no uniform at this round',
+  insufficient_seeds: 'fewer than 2 common seeds',
+};
 const NO_VERDICT = ['1 seed — no verdict', 'fewer than 3 seeds — no verdict'];
 const VERDICTS = [
   ...DECIDED, 'no clear difference', 'no signal', ...NO_VERDICT, 'not tested', 'inconclusive',
@@ -108,16 +114,74 @@ function jsonList(value) {
 }
 
 /** What the page prints for a verdict. A decided verdict ("better", "worse", "doesn't hurt",
- *  "hurts") is printed bare only when `claim` is true; otherwise it carries the evidence level
- *  it has: "(suggestive)" for Round 2, "(descriptive)" for Round 1, and "(provisional)" for a
- *  final-round verdict whose arm statuses are still inferred. Every other verdict is printed
- *  as it is; none (a control, or a group without uniform) is "—". Throws on an unknown one. */
-function verdictText(verdict, claim, evidence) {
+ *  "hurts") is printed bare only when `claim` is the boolean true; otherwise it carries the
+ *  reason it is no finding: "(suggestive)" for Round 2, "(descriptive)" for Round 1,
+ *  "(provisional)" for a final-round verdict whose arm statuses are still inferred, and, under
+ *  authoritative statuses, "(not a finding: arm not live)" for a paired contrast one of whose
+ *  arms the sweep dropped (`live` false). Every other verdict is printed as it is; none (a
+ *  control, or a group without uniform) is "—". Throws on an unknown one. */
+function verdictText(verdict, claim, evidence, statuses, live) {
   if (verdict === null || verdict === undefined) return DASH;
   if (!VERDICTS.includes(verdict)) throw new Error(`unknown verdict: ${verdict}`);
   if (!DECIDED.includes(verdict) || claim === true) return verdict;
-  const level = evidence === 'suggestive' || evidence === 'descriptive' ? evidence : 'provisional';
-  return `${verdict} (${level})`;
+  if (evidence === 'suggestive' || evidence === 'descriptive') return `${verdict} (${evidence})`;
+  if (statuses !== 'authoritative') return `${verdict} (provisional)`;
+  return `${verdict} (not a finding${live === false ? ': arm not live' : ''})`;
+}
+
+/** Whether both arms of a paired-contrast row are still live in the sweep (the statuses of
+ *  scheduler.LIVE_STATUSES); true for a row that is not a contrast. */
+function liveArms(row) {
+  if (!('a_status' in row)) return true;
+  return LIVE_STATUSES.includes(row.a_status) && LIVE_STATUSES.includes(row.b_status);
+}
+
+/** A group's flags (a JSON list cell) in plain words, joined by "; "; "—" for none. Throws
+ *  on a flag this page has no words for. */
+function flagsText(value) {
+  const flags = jsonList(value);
+  const unknown = flags.find((f) => !(f in FLAG_WORDS));
+  if (unknown !== undefined) throw new Error(`unknown group flag: ${unknown}`);
+  return flags.map((f) => FLAG_WORDS[f]).join('; ') || DASH;
+}
+
+/** False for a group where no arm can be called best: no arm beats uniform (every arm may be
+ *  tied with it, often at zero), or the group has no uniform to compare with. */
+function hasBestArm(row) {
+  const flags = jsonList(row.group_flags);
+  return !flags.includes('unscaled') && !flags.includes('anchorless');
+}
+
+/** The evidence level of a round's numbers, in the words the page uses: "descriptive",
+ *  "suggestive", and for the final round "can support a finding" under authoritative arm
+ *  statuses, else "provisional"; "—" for none. */
+function evidenceText(evidence, statuses) {
+  if (evidence === 'descriptive' || evidence === 'suggestive') return evidence;
+  if (evidence === 'claim') return statuses === 'authoritative' ? 'can support a finding' : 'provisional';
+  return DASH;
+}
+
+/** The value when it is a run page of the sweep's W&B deployment
+ *  (https://forge.coreweave.com/wandb/<entity>/<project>/runs/<id>), else null: the page
+ *  links to nothing else. */
+function wandbRunUrl(value) {
+  const part = '[A-Za-z0-9_.%-]+';
+  const page = new RegExp(`^https://forge\\.coreweave\\.com/wandb/${part}/${part}/runs/${part}$`);
+  return typeof value === 'string' && page.test(value) ? value : null;
+}
+
+/** The index of the value in the ascending list `steps` that is closest to `x`. */
+function nearestIndex(steps, x) {
+  let best = 0;
+  for (let i = 1; i < steps.length; i += 1) {
+    if (Math.abs(steps[i] - x) < Math.abs(steps[best] - x)) best = i;
+  }
+  return best;
+}
+
+/** The line under a table that shows only its first rows. */
+function cappedText(shown, total) {
+  return `Showing the first ${fmtInt(shown)} of ${fmtInt(total)} — use the filters above or the explorer to narrow it.`;
 }
 
 /** The arms of ONE round, grouped by the columns in `keys` (none = one group of all arms).
@@ -231,7 +295,8 @@ const byKeys = (value) => (value === 'none' ? [] : Array.isArray(value) ? value 
 
 globalThis.ResetSweepHelpers = {
   ROUND_NAMES, VERDICTS, iqm, median, fmtAuc, fmtSigned, fmtPct, fmtP, fmtCompact, jsonList,
-  verdictText, groupArms, nameParts, forestRows,
+  verdictText, liveArms, flagsText, hasBestArm, evidenceText, wandbRunUrl, nearestIndex,
+  cappedText, groupArms, nameParts, forestRows,
 };
 
 // --- values worked out from the datasets (readers see each formula in Sources) -------------------
@@ -272,7 +337,7 @@ dash.calc('task_board', {
 
 dash.calc('matrix_cells', {
   title: 'Method by score: how far each pair got',
-  description: 'Per method and score, over the arms of the chosen task group (or of all groups): the furthest round any of them ran in, how many arms and task groups, in how many groups the pair ran in the final round, and, for one task group only, the best final-round normalised score among its arms.',
+  description: 'Per method and score, over the arms of the chosen task group (or of all groups): the furthest round any of them ran in, how many arms and task groups, in how many groups the pair ran in the final round, and, for one task group only, the best final-round normalised score among its arms with `k`, the seeds that arm was compared with uniform on. `evidence` and `statuses` are the evidence level of the furthest round, as the leaderboard of that round states it.',
   inputs: ['arm_rounds'],
   fn: (arm_rounds) => {
     const group = dash.params().mx_group || '';
@@ -285,7 +350,8 @@ dash.calc('matrix_cells', {
       if (!cells.has(key)) {
         cells.set(key, {
           method: row.method, score, arms: new Set(), groups: new Set(), finalGroups: new Set(),
-          finalArms: 0, furthest: -1, furthestName: null, best: null,
+          finalArms: 0, furthest: -1, furthestName: null, best: null, k: null,
+          evidence: null, statuses: null,
         });
       }
       const cell = cells.get(key);
@@ -294,6 +360,12 @@ dash.calc('matrix_cells', {
       if (row.round > cell.furthest) {
         cell.furthest = row.round;
         cell.furthestName = row.round_name;
+        cell.evidence = null;
+        cell.statuses = null;
+      }
+      if (row.round === cell.furthest && row.evidence && cell.evidence === null) {
+        cell.evidence = row.evidence;
+        cell.statuses = row.statuses;
       }
       if (row.round === final) {
         cell.finalGroups.add(row.group);
@@ -301,6 +373,7 @@ dash.calc('matrix_cells', {
         const value = row.normalised;
         if (group && typeof value === 'number' && (cell.best === null || value > cell.best)) {
           cell.best = value;
+          cell.k = row.k;
         }
       }
     }
@@ -316,6 +389,9 @@ dash.calc('matrix_cells', {
       furthest_round: cell.furthest,
       furthest_round_name: cell.furthestName,
       best_normalised: cell.best,
+      k: cell.k,
+      evidence: cell.evidence,
+      statuses: cell.statuses,
     }));
   },
 });
@@ -469,14 +545,16 @@ window.addEventListener('beforeprint', () => {
 window.addEventListener('afterprint', () => { showTab(currentTab, false); });
 
 dash.onData(() => {
-  // The provisional banner: shown unless the sweep finished AND the statuses are authoritative.
+  // The provisional banner is stored visible and stays up unless the snapshot itself proves
+  // otherwise: hidden only when the sweep finished AND the statuses are authoritative, and
+  // each of its two reasons only when its own flag is true. Loading, a failed load, no row
+  // or a value that is not a boolean all leave it showing.
   const snapshot = dash.data('snapshot');
-  if (snapshot.status === 'ok' && snapshot.data.length) {
-    const s = snapshot.data[0];
-    setHidden('#provisional-banner', s.sweep_finished === true && s.statuses_authoritative === true);
-    setHidden('#banner-unfinished', s.sweep_finished === true);
-    setHidden('#banner-inferred', s.statuses_authoritative === true);
-  }
+  const s = snapshot.status === 'ok' && snapshot.data.length ? snapshot.data[0] : {};
+  const [finished, authoritative] = [s.sweep_finished === true, s.statuses_authoritative === true];
+  setHidden('#provisional-banner', finished && authoritative);
+  setHidden('#banner-unfinished', finished);
+  setHidden('#banner-inferred', authoritative);
   document.querySelectorAll('select[data-param]:not([data-draw])').forEach((sel) => {
     if (document.activeElement !== sel) sel.value = String(param(sel.dataset.param) ?? '');
   });
@@ -557,6 +635,7 @@ const TEXT_FORMATS = {
   date: (v) => (v ? fmtDate(v) : DASH),
   bool: (v) => (v === true || v === 1 ? 'yes' : v === false || v === 0 ? 'no' : DASH),
   list: (v) => jsonList(v).map(fmtAuc).join(', ') || DASH,
+  flags: flagsText,
 };
 
 function pickButton(text, params) {
@@ -590,17 +669,20 @@ function fillCell(td, fmt, field, row) {
     const decided = DECIDED.includes(value);
     const good = value === 'better' || value === "doesn't hurt";
     tag.className = `rs-tag${decided ? (claim ? (good ? ' rs-tag-ok' : ' rs-tag-bad') : ' rs-tag-warn') : ''}`;
-    tag.append(glossaryLink(verdictText(value, claim, row.evidence), { title: value }));
+    tag.append(glossaryLink(verdictText(value, claim, row.evidence, row.statuses, liveArms(row)), { title: value }));
     td.append(tag);
+  } else if (fmt === 'bestarm') {
+    td.textContent = hasBestArm(row) ? String(value) : DASH;
   } else if (fmt === 'pick') {
     td.append(pickButton(String(value), { ex_pick: value, ex_arm: null }));
   } else if (fmt === 'pickarm') {
     td.append(pickButton(String(value), { ex_arm: value }));
   } else if (fmt === 'link') {
-    if (/^https?:\/\//.test(String(value))) {
+    const url = wandbRunUrl(value);
+    if (url) {
       const a = document.createElement('a');
       a.className = 'rs-g';
-      a.href = String(value);
+      a.href = url;
       a.target = '_blank';
       a.rel = 'noopener noreferrer';
       a.textContent = row.wandb_id ?? 'open';
@@ -660,7 +742,7 @@ function drawTable(tbody, source, options = {}) {
     return tr;
   });
   if (rows.length > shown.length) {
-    trs.push(messageRow(table, `Showing the first ${fmtInt(shown.length)} of ${fmtInt(rows.length)} rows. Narrow the filters to see the rest.`));
+    trs.push(messageRow(table, cappedText(shown.length, rows.length)));
   }
   tbody.replaceChildren(...trs);
 }
@@ -806,6 +888,13 @@ dash.draw('matrix-pick', (el) => {
 dash.draw('explorer-pick', (el) => {
   el.textContent = param('ex_pick') ?? 'none yet: select a group above';
 });
+dash.draw('task-flags', (el) => {
+  const got = dash.data('task_board');
+  if (got.status === 'loading') return;
+  const row = got.status === 'ok' ? got.data[0] : null;
+  if (!row) el.textContent = DASH;
+  else el.textContent = jsonList(row.group_flags).length ? flagsText(row.group_flags) : 'none';
+});
 dash.draw('explorer-arm', (el) => {
   el.textContent = param('ex_arm') ?? 'none yet: select an arm above';
 });
@@ -821,9 +910,14 @@ const taskGroup = () => {
 const atRound = (name) => (row) => row.round === Number(param(name));
 
 dash.draw('tbl-headline', (el) => drawTable(el, 'leaderboard_r2', {
-  filter: (r) => r.rank === 1,
+  filter: (r) => r.rank === 1 && hasBestArm(r),
   sort: byText('group'),
-  empty: 'No task group has final-round results yet.',
+  empty: 'No task group has a best arm in the final round yet.',
+}));
+dash.draw('tbl-no-best', (el) => drawTable(el, 'leaderboard_r2', {
+  filter: (r) => r.rank === 1 && !hasBestArm(r),
+  sort: byText('group'),
+  empty: 'Every task group with final-round results has a best arm.',
 }));
 dash.draw('tbl-board', (el) => drawTable(el, 'task_board', {
   sort: (a, b) => a.rank - b.rank,
@@ -933,11 +1027,11 @@ dash.draw('forest', (el) => {
   el.replaceChildren();
   const control = (r) => CONTROL_METHODS.includes(r.method);
   const names = rows.map((r) => `${r.rank}. ${configText(r)}${control(r) ? ' (control)' : ''}`);
-  const values = rows.map((r) => `${fmtAuc(r.iqm_k)} · ${seedsText(r.n_iqm)}${r.verdict ? ` · ${verdictText(r.verdict, r.claim, r.evidence)}` : ''}`);
+  const values = rows.map((r) => `${fmtAuc(r.iqm_k)} · ${seedsText(r.n_iqm)}${r.verdict ? ` · ${verdictText(r.verdict, r.claim, r.evidence, r.statuses)}` : ''}`);
   const top = rows[0];
   const { svg, width, tip, resize } = chartSvg(
     el, 100,
-    `Leaderboard of ${top.group} in the ${top.round_name}: IQM AUC, 95% interval and per-seed AUC of ${rows.length} arms. Best: ${configText(top)} at ${fmtAuc(top.iqm_k)} over ${seedsText(top.n_iqm)}.`,
+    `Leaderboard of ${top.group} in the ${top.round_name}: IQM AUC, 95% interval and per-seed AUC of ${rows.length} arms. ${hasBestArm(top) ? `Best: ${configText(top)} at ${fmtAuc(top.iqm_k)} over ${seedsText(top.n_iqm)}` : `No best arm: ${flagsText(top.group_flags)}`}.`,
   );
   const oneLine = textWidth(svg, names) + textWidth(svg, values, 'rs-dim') + 16 <= width;
   const [labelH, marksH, gap, topPad, axisH] = [oneLine ? 16 : 32, 18, 8, 20, 26];
@@ -993,7 +1087,7 @@ dash.draw('forest', (el) => {
       isNum(r.ci_low) ? `95% interval ${fmtAuc(r.ci_low)} to ${fmtAuc(r.ci_high)}` : 'no interval: one seed',
       `each seed: ${TEXT_FORMATS.list(r.aucs_iqm)}`,
       r.verdict
-        ? `vs uniform: ${verdictText(r.verdict, r.claim, r.evidence)} (${seedsText(r.k)} compared${isNum(r.p_bh) ? `, adjusted p ${fmtP(r.p_bh)}` : ''})`
+        ? `vs uniform: ${verdictText(r.verdict, r.claim, r.evidence, r.statuses)} (${seedsText(r.k)} compared${isNum(r.p_bh) ? `, adjusted p ${fmtP(r.p_bh)}` : ''})`
         : control(r) ? 'a control' : 'not compared with uniform',
     ],
   );
@@ -1065,16 +1159,17 @@ dash.draw('curves', (el) => {
     .attr('stroke-dasharray', (s) => (s.dashed ? '6 4' : null)).style('stroke', (s) => s.colour);
   const rule = svg.append('line').attr('y1', topPad).attr('y2', height - bottomPad)
     .style('stroke', 'var(--cds-chart-axis)').attr('visibility', 'hidden');
-  const steps = series[0].points.map((p) => p.step);
+  const stepText = d3.format('.3~s');
   const show = (event) => {
     const px = event.clientX === undefined ? width - rightPad : d3.pointer(event, svg.node())[0];
-    const i = d3.bisectCenter(steps, x.invert(px));
-    rule.attr('x1', x(steps[i])).attr('x2', x(steps[i])).attr('visibility', 'visible');
+    const at = Math.max(0, Math.min(maxStep, x.invert(px)));
+    rule.attr('x1', x(at)).attr('x2', x(at)).attr('visibility', 'visible');
     tip.show(event, [
-      `${d3.format('.3~s')(steps[i])} env steps charged`,
+      `nearest checkpoint to ${stepText(at)} env steps charged`,
+      // Arms are charged different steps for the same checkpoint: each line names its own.
       ...series.map((s) => {
-        const p = s.points[Math.min(i, s.points.length - 1)];
-        return `${s.name}: ${fmtAuc(p.y)}${isNum(p.lo) ? ` (95% ${fmtAuc(p.lo)} to ${fmtAuc(p.hi)})` : ''}`;
+        const p = s.points[nearestIndex(s.points.map((q) => q.step), at)];
+        return `${s.name}: ${fmtAuc(p.y)} at ${stepText(p.step)}${isNum(p.lo) ? ` (95% ${fmtAuc(p.lo)} to ${fmtAuc(p.hi)})` : ''}`;
       }),
     ]);
   };
@@ -1181,7 +1276,8 @@ dash.draw('heatmap', (el) => {
       `furthest round: ${d.cell.furthest_round_name}`,
       `${fmtInt(d.cell.n_arms)} arms in ${fmtInt(d.cell.n_groups)} task groups`,
       `in the final round in ${fmtInt(d.cell.n_groups_final)} task groups (${fmtInt(d.cell.n_final_arms)} arms)`,
-      ...(oneGroup ? [`best final-round normalised score: ${fixed(d.cell.best_normalised, 3)}`] : []),
+      `evidence at that round: ${evidenceText(d.cell.evidence, d.cell.statuses)}`,
+      ...(oneGroup ? [`best final-round normalised score: ${fixed(d.cell.best_normalised, 3)}${isNum(d.cell.k) ? `, compared with uniform on ${seedsText(d.cell.k)}` : ''}`] : []),
     ]);
     hit.on('click', (event, d) => choose(d))
       .on('keydown', (event, d) => {

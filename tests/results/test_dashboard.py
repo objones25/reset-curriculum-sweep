@@ -3,7 +3,9 @@ store batch, and the static rules the page type sets for `index.html` and `app.j
 
 import json
 import re
+import shutil
 import sqlite3
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -96,6 +98,10 @@ def _small_runs() -> list[RunRecord]:
         ],
         make_run("walk", "rnd", method_kw=HALF, seed=3, status="not_ok"),
         *walk_runs("random", [0.4, 0.5, 0.6]),
+        *uniform_runs(
+            SEP_LOW, task_kw={"lanes": 5}
+        ),  # a variant: task_variants has rows
+        *walk_runs("rnd", SEP_HIGH, task_kw={"lanes": 5}),
         *uniform_runs(SEP_LOW, task="claw"),
         *walk_runs("rnd", SEP_HIGH, task="claw"),
         *arm_runs("uniform", None, SEP_LOW, task="maze_trap"),
@@ -204,7 +210,7 @@ def test_datasets_written_with_meta_and_no_nan(exported, tmp_path: Path):
         for row in doc["rows"]:  # flat: a list or dict is JSON text
             for value in row.values():
                 assert value is None or isinstance(value, (str, int, float))
-    assert all(docs[i]["rows"] for i in DATASET_IDS if i != "task_variants")
+    assert all(docs[i]["rows"] for i in DATASET_IDS)
 
 
 def test_statuses_meta_names_the_state_files_when_authoritative(tmp_path: Path):
@@ -284,8 +290,8 @@ def test_snapshot_dataset_counts_runs_and_carries_the_provisional_flags(exported
     assert row["runs_final_round"] == sum(r.round == 2 for r in runs)
     assert row["runs_ok"] == sum(r.status == "ok" for r in runs)
     assert row["runs_not_ok"] == 1
-    assert row["arms_final_round"] == 7
-    assert row["task_groups"] == 4
+    assert row["arms_final_round"] == 9
+    assert row["task_groups"] == 5
     assert (row["spent_usd"], row["tuning_usd"], row["sweep_spend_usd"]) == (
         4.0,
         1.0,
@@ -298,9 +304,10 @@ def test_runs_dataset_has_one_row_per_run_with_link_and_health(exported):
     rows = docs["runs"]["rows"]
     assert len(rows) == len(_small_runs())
     row = one_row(rows, wandb_id="maze/walk[p_task=0.5]/rnd@r2s0")
+    # The id is percent-encoded: nothing in it can add a path part or a query.
     assert row["wandb_url"] == (
         "https://forge.coreweave.com/wandb/someone/reset-curriculum-sweep/runs/"
-        "maze/walk[p_task=0.5]/rnd@r2s0"
+        "maze%2Fwalk%5Bp_task%3D0.5%5D%2Frnd%40r2s0"
     )
     assert (row["arm"], row["status"], row["auc"]) == (
         "maze/walk[p_task=0.5]/rnd",
@@ -319,6 +326,126 @@ def test_runs_dataset_has_no_link_without_a_project(tmp_path: Path):
     export_datasets(conn, tmp_path / "out")
     rows = _load(tmp_path / "out" / "runs.json")["rows"]
     assert {r["wandb_url"] for r in rows} == {None}
+
+
+@pytest.mark.parametrize(
+    "project",
+    ["reset-curriculum-sweep", "a/b/c", "a b/c", "a/b?x=1", "../a/b", "../b", "a/", ""],
+)
+def test_export_rejects_a_wandb_project_that_is_not_entity_slash_project(
+    tmp_path: Path, project: str
+):
+    conn = _database(tmp_path / "s.sqlite", _small_runs())
+    with pytest.raises(ValueError, match="entity/project"):
+        export_datasets(conn, tmp_path / "out", wandb_project=project)
+
+
+def test_score_effect_names_its_furthest_round(exported):
+    _, docs = exported
+    rows = docs["score_effect"]["rows"]
+    assert rows
+    for row in rows:
+        assert row["furthest_round_name"] == ROUND_NAMES[row["furthest_round"]]
+
+
+_BOOLEAN_COLUMNS = {
+    "claim",
+    "best_claim",
+    "sweep_finished",
+    "statuses_authoritative",
+    "provisional",
+    "on_leaderboard",
+    "leader_same",
+    "final_leader_ran_at_r0",
+    "disagree",
+}
+
+
+def test_boolean_columns_are_json_booleans_never_0_or_1(tmp_path: Path):
+    conn = _database(tmp_path / "a.sqlite", _small_runs(), authoritative=True)
+    files = export_datasets(conn, tmp_path / "out")
+    seen: set[str] = set()
+    for f in files:
+        for row in _load(f.path)["rows"]:
+            for column in _BOOLEAN_COLUMNS & set(row):
+                assert row[column] is None or isinstance(row[column], bool), (
+                    f.id,
+                    column,
+                    row[column],
+                )
+                seen.add(column)
+    assert seen == _BOOLEAN_COLUMNS
+    contrast = one_row(
+        _load(tmp_path / "out" / "contrasts.json")["rows"],
+        a_arm="maze/walk[p_task=0.5]/rnd",
+    )
+    assert (contrast["verdict"], contrast["claim"]) == ("better", True)
+    dense = one_row(_load(tmp_path / "out" / "dense_check.json")["rows"], group="claw")
+    assert (dense["verdict"], dense["claim"]) == ("doesn't hurt", True)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_an_exported_claim_reaches_the_page_as_a_finding(tmp_path: Path):
+    """End to end: a contrast the analysis calls a claim is printed bare by the page's own
+    `verdictText`, and the same contrast under inferred statuses is not."""
+    script = Path(__file__).parent / "js" / "verdict_of.mjs"
+    printed: dict[bool, str] = {}
+    for authoritative in (True, False):
+        out = tmp_path / f"out{int(authoritative)}"
+        conn = _database(
+            tmp_path / f"s{int(authoritative)}.sqlite",
+            _small_runs(),
+            authoritative=authoritative,
+        )
+        export_datasets(conn, out)
+        rows = _load(out / "contrasts.json")["rows"]
+        row = one_row(rows, a_arm="maze/walk[p_task=0.5]/rnd")
+        result = subprocess.run(
+            ["node", str(script), str(out / "contrasts.json")],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+        texts = {r["row_id"]: r["text"] for r in json.loads(result.stdout)}
+        printed[authoritative] = texts[row["row_id"]]
+    assert printed == {True: "better", False: "better (provisional)"}
+
+
+def _marked_fields() -> list[tuple[str, str]]:
+    """(source, field) of every mark in index.html: table headers and inline values."""
+    marks: list[tuple[str, str]] = []
+    for attrs, body in re.findall(
+        r"<table\b([^>]*)>(.*?)</table>", INDEX, flags=re.DOTALL
+    ):
+        (table_source,) = re.findall(r'data-source="([^"]+)"', attrs)
+        for th in re.findall(r"<th\b([^>]*)>", body):
+            own = re.findall(r'data-source="([^"]+)"', th)
+            (field,) = re.findall(r'data-field="([^"]+)"', th)
+            marks.append((own[0] if own else table_source, field))
+    outside = re.sub(r"<table\b.*?</table>", "", INDEX, flags=re.DOTALL)
+    for tag in re.findall(r'<[a-z0-9]+\b[^>]*data-field="[^"]+"[^>]*>', outside):
+        (source,) = re.findall(r'data-source="([^"]+)"', tag)
+        (field,) = re.findall(r'data-field="([^"]+)"', tag)
+        marks.append((source, field))
+    return marks
+
+
+def test_every_marked_field_is_a_column_of_its_dataset(exported):
+    _, docs = exported
+    columns = {i: set().union(*(row.keys() for row in docs[i]["rows"])) for i in docs}
+    # `task_board` hands on leaderboard rows unchanged; the other calcs are checked against
+    # what they return in tests/results/js/app.test.mjs.
+    columns["task_board"] = columns["leaderboard_r2"]
+    marks = _marked_fields()
+    assert len(marks) > 150
+    checked = 0
+    for source, field in marks:
+        if source in _CALCS and source != "task_board":
+            continue
+        assert field in columns[source], f"{source} has no column {field}"
+        checked += 1
+    assert checked > 150
 
 
 def test_arm_rounds_dataset_joins_the_leaderboard_of_its_round(exported):
@@ -497,6 +624,22 @@ def test_store_batch_rejects_file_over_256kb(exported, monkeypatch: pytest.Monke
         store_batch(files, _urls(files), updated_at="2026-11-27T12:00:00Z")
 
 
+def test_store_batch_measures_the_stored_document_not_the_raw_text(
+    exported, monkeypatch: pytest.MonkeyPatch
+):
+    files, _ = exported
+    # 200,000 quotes are 200 KB of text but 400 KB once they are escaped in the document.
+    quotes = '"' * 200_000
+    assert len(quotes) < FILE_BYTES_MAX < len(json.dumps({"text": quotes}))
+    monkeypatch.setattr(ds, "page_text", lambda name: quotes)
+    with pytest.raises(ValueError, match=r"index\.html.*256"):
+        store_batch(files, _urls(files), updated_at="2026-11-27T12:00:00Z")
+    fits = "x" * (FILE_BYTES_MAX - len(json.dumps({"text": ""})))
+    monkeypatch.setattr(ds, "page_text", lambda name: fits)
+    batch = store_batch(files, _urls(files), updated_at="2026-11-27T12:00:00Z")
+    assert len(json.dumps(batch[-1]["data"])) == FILE_BYTES_MAX
+
+
 def test_store_batch_needs_every_asset_url(exported):
     files, _ = exported
     urls = _urls(files)
@@ -617,18 +760,47 @@ def test_every_chart_svg_is_labelled_for_screen_readers():
     assert ".attr('role', 'img')" in body and ".attr('aria-label'," in body
 
 
-def test_provisional_banner_text_present():
+def _text(html: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", html)).strip()
+
+
+def test_provisional_banner_is_stored_visible_with_its_two_reasons():
     match = re.search(
         r'<div[^>]*\bid="provisional-banner"[^>]*>(.*?)</div>', INDEX, flags=re.DOTALL
     )
     assert match, "no banner element"
-    assert re.search(r"\bhidden\b", match.group(0).split(">", 1)[0])
-    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", match.group(1)))
-    assert "Provisional" in text
-    assert "not finished" in text and "inferred" in text
-    # A drawing cannot unhide its own container: the toggle runs from onData.
+    # Stored visible: only a snapshot that proves otherwise hides it (app.test.mjs).
+    assert not re.search(r"\bhidden\b", match.group(0).split(">", 1)[0])
+    body = match.group(1)
+    assert "Provisional" in _text(body)
+    parts = dict(
+        re.findall(r'<span id="(banner-[a-z]+)"[^>]*>(.*?)</span>', body, re.DOTALL)
+    )
+    assert set(parts) == {"banner-inferred", "banner-unfinished"}
+    assert not re.search(r"\bhidden\b", body)
+    inferred, unfinished = (
+        _text(parts["banner-inferred"]),
+        _text(parts["banner-unfinished"]),
+    )
+    # "Nothing here is a finding" holds only while the statuses are inferred.
+    assert "inferred" in inferred
+    assert 'no "better" or "worse" on this page is a finding' in inferred
+    # An unfinished sweep with authoritative statuses can already hold findings.
+    assert "not finished" in unfinished
+    assert "findings so far can still change as the sweep adds seeds" in unfinished
+    assert "no " not in unfinished.lower().split("findings so far")[0][-40:]
+    outside = _text(re.sub(r"<span id=\"banner-.*?</span>", "", body, flags=re.DOTALL))
+    assert outside == "Provisional results."
     assert "dash.onData(" in APP and "provisional-banner" in APP
     assert "statuses_authoritative" in APP and "sweep_finished" in APP
+
+
+def test_group_flags_are_shown_in_the_headline_and_task_views():
+    overview = INDEX.split('id="overview"', 1)[1].split("</section>", 1)[0]
+    task = INDEX.split('id="task"', 1)[1].split("</section>", 1)[0]
+    assert 'data-field="group_flags"' in overview
+    assert 'data-field="group_flags"' in task
+    assert "no arm beats uniform" in overview  # the page says what the notes mean
 
 
 def test_every_section_id_present():

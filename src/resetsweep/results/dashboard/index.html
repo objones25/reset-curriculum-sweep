@@ -78,7 +78,7 @@
 <header class="rs-head" id="head">
 <h1 class="rs-title" id="page-title">Reset-curriculum sweep results</h1>
 <p class="rs-lede" id="lede">In <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups_with_finding" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups" data-row="0" data-fmt="int">—</b> task groups with final-round results, at least one arm beats the <a class="rs-g" href="#glossary" data-g="method:uniform">uniform</a> control as a finding. In <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups_with_unconfirmed" data-row="0" data-fmt="int">—</b> more, an arm looks better in the final round but that is not yet a finding. Snapshot taken <b class="rs-v dash-skeleton" data-draw="snap" data-source="snapshot" data-field="taken_at" data-row="0" data-fmt="date">—</b>.</p>
-<div class="rs-banner" id="provisional-banner" role="status" hidden><b>Provisional results.</b> <span id="banner-unfinished">The sweep was not finished when this snapshot was taken: more runs will arrive, and rankings can change.</span> <span id="banner-inferred">Arm statuses here are inferred from the W&amp;B export, not read from the sweep's own state files, so which arms count as finalists, and on how many seeds they are compared, can still change.</span> Until both are settled, no "better" or "worse" on this page is a finding. Each one is labelled <a class="rs-g" href="#glossary" data-g="concept:provisional">provisional</a>.</div>
+<div class="rs-banner" id="provisional-banner" role="status"><b>Provisional results.</b> <span id="banner-inferred">Arm statuses here are inferred from the W&amp;B export, not read from the sweep's own state files, so which arms count as finalists, and on how many seeds they are compared, can still change. Until they are read, no "better" or "worse" on this page is a finding: each one is labelled <a class="rs-g" href="#glossary" data-g="concept:provisional">provisional</a>.</span> <span id="banner-unfinished">The sweep was not finished when this snapshot was taken: more runs will arrive, and findings so far can still change as the sweep adds seeds.</span></div>
 </header>
 <nav class="rs-tabs" id="tabs" aria-label="Sections">
 <button type="button" class="rs-tab rs-tab-on" data-tab="overview" aria-current="page">Overview</button>
@@ -107,7 +107,7 @@
 <div class="rs-card" id="tile-final-round"><p class="rs-card-label">Final round: up to 5 seeds, 9× longer</p><p class="rs-card-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="arms_final_round" data-row="0" data-fmt="int">—</span> arms</p><p class="rs-card-sub"><span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_final_round" data-row="0" data-fmt="int">—</span> runs. The only basis for a <a class="rs-g" href="#glossary" data-gt="claim">finding</a>.</p></div>
 </div>
 <h3 class="rs-h3" id="headline-title">The best arm of each task group in the final round</h3>
-<p class="rs-how">How to read this: one row per task group that has final-round results. The score is the <a class="rs-g" href="#glossary" data-g="metric:iqm">IQM</a> of <a class="rs-g" href="#glossary" data-g="metric:auc">AUC</a> (0 to 1, higher is faster learning) over the seeds counted in the Seeds column, with a 95% <a class="rs-g" href="#glossary" data-g="metric:bootstrap_ci">bootstrap interval</a> when there are at least two. The top arm of many is picked after the fact, so its score flatters it. The verdict compares it with uniform on those seeds.</p>
+<p class="rs-how">How to read this: one row per task group that has final-round results. The score is the <a class="rs-g" href="#glossary" data-g="metric:iqm">IQM</a> of <a class="rs-g" href="#glossary" data-g="metric:auc">AUC</a> (0 to 1, higher is faster learning) over the seeds counted in the Seeds column, with a 95% <a class="rs-g" href="#glossary" data-g="metric:bootstrap_ci">bootstrap interval</a> when there are at least two. The top arm of many is picked after the fact, so its score flatters it. The verdict compares it with uniform on those seeds. Normalised is 1 for a group's best arm by definition (uniform = 0); it is shown so the scale is not mistaken for a result.</p>
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="headline-table" data-source="leaderboard_r2" data-row-key="row_id"><thead><tr>
 <th data-field="group" data-fmt="group">Task group</th>
 <th data-field="config" data-fmt="config">Best arm</th>
@@ -116,8 +116,17 @@
 <th data-field="ci_high" data-fmt="auc" class="rs-num">95% high</th>
 <th data-field="raw_diff_vs_uniform" data-fmt="signed" class="rs-num">AUC minus uniform's</th>
 <th data-field="k" data-fmt="int" class="rs-num">Seeds</th>
+<th data-field="normalised" data-fmt="num" class="rs-num">Normalised</th>
 <th data-field="verdict" data-fmt="verdict">Verdict vs uniform</th>
+<th data-field="group_flags" data-fmt="flags">Note on the group</th>
 </tr></thead><tbody data-draw="tbl-headline"></tbody></table></div>
+<h3 class="rs-h3" id="no-best-title">Task groups where no arm can be called best</h3>
+<p class="rs-how">How to read this: these task groups have final-round results but no best arm, so none is named. The note "no arm beats uniform" means no arm's IQM AUC is above uniform's: often every arm is tied with it, at zero when nothing learned the task in the budget. The note "no uniform at this round" means there is nothing to compare with. The note "fewer than 2 common seeds" means the comparison rests on a single seed, and such a group can still have a best arm. The Task view shows every arm of such a group.</p>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="no-best-table" data-source="leaderboard_r2" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="group_flags" data-fmt="flags">Why no arm is named</th>
+<th data-field="n_iqm" data-fmt="int" class="rs-num">Seeds per arm</th>
+</tr></thead><tbody data-draw="tbl-no-best"></tbody></table></div>
 </section>
 
 <section class="rs-section" id="task" hidden>
@@ -130,6 +139,7 @@
 <p class="rs-p" id="task-evidence-2" data-evidence="2">Final round: up to 5 seeds per arm. Only here can "better" or "worse" be a finding, and only when the arm statuses come from the sweep's own state files. Every arm of the group is scored on the same number of seeds (<a class="rs-g" href="#glossary" data-g="concept:common_seeds">common seeds</a>).</p>
 <p class="rs-p" id="task-evidence-1" data-evidence="1" hidden>Round 2: up to 3 seeds per arm. Differences here are suggestive, never findings. Each arm is scored on its own ok seeds.</p>
 <p class="rs-p" id="task-evidence-0" data-evidence="0" hidden>Round 1: 1 seed per arm. Descriptive only: it shows what was eliminated, not what is better. One seed has no interval and no verdict.</p>
+<p class="rs-p" id="task-flags-line">Notes on this task group in this round: <b data-draw="task-flags" data-source="task_board" data-field="group_flags" data-row="0">—</b>. With "no arm beats uniform" or "no uniform at this round", the order below names no best arm: tied arms are listed by name.</p>
 <h3 class="rs-h3" id="forest-title">Leaderboard: IQM AUC with its interval and every seed</h3>
 <p class="rs-how">How to read this: one line per arm, best first. The large dot is the IQM of AUC over the arm's seeds, the bar is its 95% bootstrap interval (none with one seed), and each small dot is one seed. The vertical line marks uniform's IQM. The controls <a class="rs-g" href="#glossary" data-g="method:uniform">uniform</a> and <a class="rs-g" href="#glossary" data-g="method:point">point</a> are always shown and labelled.</p>
 <ul class="rs-legend" id="forest-legend"><li class="rs-legend-item"><span class="rs-sw" data-swatch="0"></span>IQM of an arm</li><li class="rs-legend-item"><span class="rs-sw" data-swatch="1"></span>IQM of a control</li><li class="rs-legend-item"><span class="rs-sw" data-swatch="muted"></span>one seed</li><li class="rs-legend-item"><span class="rs-sw rs-sw-line"></span>95% interval</li></ul>
@@ -155,6 +165,7 @@
 <th data-field="seeds_ok" data-fmt="int" class="rs-num">Ok seeds</th>
 <th data-field="seeds_not_ok" data-fmt="int" class="rs-num">Seeds not ok</th>
 <th data-field="status" data-fmt="text">Arm status</th>
+<th data-field="group_flags" data-fmt="flags">Note on the group</th>
 </tr></thead><tbody data-draw="tbl-board"></tbody></table></div>
 <h3 class="rs-h3" id="curves-title">Learning curves of the top three arms and the controls</h3>
 <p class="rs-how">How to read this: <a class="rs-g" href="#glossary" data-g="metric:eval_success">eval success</a> (IQM over the arm's ok seeds) against <a class="rs-g" href="#glossary" data-g="concept:env_steps">env steps charged</a> to the run. Lines join the evaluation checkpoints; nothing is smoothed. The band is the 95% bootstrap interval of the IQM, drawn only with at least two seeds. The seed count is next to each name.</p>
@@ -217,7 +228,7 @@
 </tr></thead><tbody data-draw="tbl-overall"></tbody></table></div>
 
 <h3 class="rs-h3" id="q3-method-title">3a. Method effect: the best and the median configuration of each method</h3>
-<p class="rs-how">How to read this: final round. For each task group and method, how many of its configurations ran and how far they got, then the best and the median over those in the final round, each on the group's common seed count. The best of several settings is an optimistic pick.</p>
+<p class="rs-how">How to read this: final round. For each task group and method, how many of its configurations ran and how far they got, then the best and the median over those in the final round, each on the group's common seed count. The best of several settings is an optimistic pick. Where the note says no arm beats uniform, or there is no uniform, no best arm is named.</p>
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="method-effect-table" data-source="method_effect" data-row-key="row_id"><thead><tr>
 <th data-field="group" data-fmt="group">Task group</th>
 <th data-field="method" data-fmt="method">Method</th>
@@ -226,11 +237,12 @@
 <th data-field="furthest_round_1" data-fmt="int" class="rs-num">Furthest round: Round 2</th>
 <th data-field="n_final" data-fmt="int" class="rs-num">In the final round</th>
 <th data-field="k" data-fmt="int" class="rs-num">Seeds per arm</th>
-<th data-field="best_arm" data-fmt="text">Best arm</th>
+<th data-field="best_arm" data-fmt="bestarm">Best arm</th>
 <th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Best IQM AUC</th>
 <th data-field="best_normalised" data-fmt="num" class="rs-num">Best normalised</th>
 <th data-field="median_iqm_auc" data-fmt="auc" class="rs-num">Median IQM AUC</th>
 <th data-field="median_normalised" data-fmt="num" class="rs-num">Median normalised</th>
+<th data-field="group_flags" data-fmt="flags">Note on the group</th>
 </tr></thead><tbody data-draw="tbl-method-effect"></tbody></table></div>
 
 <h3 class="rs-h3" id="q3-score-title">3b. Score effect, inside each method that takes a score</h3>
@@ -248,6 +260,7 @@
 <th data-field="best_raw_diff_vs_uniform" data-fmt="signed" class="rs-num">AUC minus uniform's</th>
 <th data-field="best_p_bh" data-fmt="p" class="rs-num">Adjusted p</th>
 <th data-field="best_verdict" data-fmt="verdict">Verdict vs uniform</th>
+<th data-field="group_flags" data-fmt="flags">Note on the group</th>
 </tr></thead><tbody data-draw="tbl-score-effect"></tbody></table></div>
 
 <h3 class="rs-h3" id="q4-title">4 and 5. Does the score matter, and do the settings?</h3>

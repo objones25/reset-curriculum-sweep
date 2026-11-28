@@ -1,32 +1,8 @@
 // Pure helpers of the dashboard page (src/resetsweep/results/dashboard/app.js), loaded with a
 // stub `dash` and no `d3`: drawing code is not exercised here.
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-
-const calcs = {};
-let params = {};
-globalThis.dash = {
-  colors: ['var(--c0)', 'var(--c1)', 'var(--c2)'],
-  draw() {},
-  onData() {},
-  calc(id, spec) { calcs[id] = spec; },
-  data() { return { status: 'loading', data: [] }; },
-  params: () => params,
-  setParams() {},
-  setLink() {},
-};
-globalThis.window = globalThis;
-globalThis.location = { hash: '' };
-globalThis.document = { querySelectorAll: () => [], addEventListener() {} };
-globalThis.addEventListener = () => {};
-
-const app = fileURLToPath(
-  new URL('../../../src/resetsweep/results/dashboard/app.js', import.meta.url),
-);
-createRequire(import.meta.url)(app);
-const H = globalThis.ResetSweepHelpers;
+import { H, calcs, hooks, indexHtml, state } from './load_app.mjs';
 
 test('iqm matches the values pinned from Python stats.iqm', () => {
   // uv run python: resetsweep.sweep.stats.iqm(np.array(x)), printed with repr().
@@ -194,9 +170,9 @@ test('nameParts splits an arm label into linked task, method and score names', (
 test('the explorer calc reads its keys and round from the filters', () => {
   const calc = calcs.explorer_groups;
   assert.deepEqual(calc.inputs, ['arm_rounds']);
-  params = {};
+  state.params = {};
   assert.deepEqual(calc.fn(ROWS), []);  // no round chosen: nothing is aggregated
-  params = { ex_round: '2', ex_by: ['method'], ex_method: 'walk' };
+  state.params = { ex_round: '2', ex_by: ['method'], ex_method: 'walk' };
   const rows = calc.fn(ROWS);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].n_arms, 3);
@@ -216,4 +192,189 @@ test('jsonList reads a JSON list cell and nothing else', () => {
   assert.deepEqual(H.jsonList(null), []);
   assert.deepEqual(H.jsonList('not json'), []);
   assert.deepEqual(H.jsonList('{"a": 1}'), []);
+});
+
+test('a claim must be the boolean true: a number is never a finding', () => {
+  assert.equal(H.verdictText('better', true, 'claim', 'authoritative'), 'better');
+  assert.equal(H.verdictText('better', 1, 'claim', 'inferred'), 'better (provisional)');
+});
+
+test('a final-round verdict under authoritative statuses that is no claim says why', () => {
+  // Only a paired contrast can be here: one of its two arms is not live.
+  assert.equal(
+    H.verdictText('better', false, 'claim', 'authoritative', false),
+    'better (not a finding: arm not live)',
+  );
+  assert.equal(H.verdictText('worse', false, 'claim', 'inferred', false), 'worse (provisional)');
+  assert.equal(H.verdictText('better', false, 'suggestive', 'authoritative', false), 'better (suggestive)');
+  assert.equal(H.liveArms({ a_status: 'final', b_status: 'pruned' }), false);
+  assert.equal(H.liveArms({ a_status: 'final', b_status: 'promoted' }), true);
+  assert.equal(H.liveArms({ status: 'final' }), true); // not a contrast row
+});
+
+test('flagsText says a group flag in plain words', () => {
+  assert.equal(H.flagsText('["unscaled"]'), 'no arm beats uniform');
+  assert.equal(H.flagsText('["anchorless"]'), 'no uniform at this round');
+  assert.equal(H.flagsText('["insufficient_seeds"]'), 'fewer than 2 common seeds');
+  assert.equal(
+    H.flagsText('["unscaled","insufficient_seeds"]'),
+    'no arm beats uniform; fewer than 2 common seeds',
+  );
+  assert.equal(H.flagsText('[]'), '—');
+  assert.equal(H.flagsText(null), '—');
+  assert.throws(() => H.flagsText('["new_flag"]'), /flag/);
+});
+
+test('hasBestArm is false where no arm can be called best', () => {
+  assert.equal(H.hasBestArm({ group_flags: '[]' }), true);
+  assert.equal(H.hasBestArm({ group_flags: '["insufficient_seeds"]' }), true);
+  assert.equal(H.hasBestArm({ group_flags: '["unscaled"]' }), false);
+  assert.equal(H.hasBestArm({ group_flags: '["anchorless","insufficient_seeds"]' }), false);
+});
+
+test('evidenceText names the evidence level of a round in reader words', () => {
+  assert.equal(H.evidenceText('descriptive', 'inferred'), 'descriptive');
+  assert.equal(H.evidenceText('suggestive', 'authoritative'), 'suggestive');
+  assert.equal(H.evidenceText('claim', 'inferred'), 'provisional');
+  assert.equal(H.evidenceText('claim', 'authoritative'), 'can support a finding');
+  assert.equal(H.evidenceText(null, 'inferred'), '—');
+});
+
+test('wandbRunUrl accepts only a run page of the W&B deployment', () => {
+  const ok = 'https://forge.coreweave.com/wandb/some-one/reset.sweep_1/runs/g0hr77xc';
+  assert.equal(H.wandbRunUrl(ok), ok);
+  for (const bad of [
+    'http://forge.coreweave.com/wandb/a/b/runs/c',
+    'https://forge.coreweave.com.evil.example/wandb/a/b/runs/c',
+    'https://evil.example/wandb/a/b/runs/c',
+    'https://forge.coreweave.com/wandb/a/b/runs/c?x=1',
+    'https://forge.coreweave.com/wandb/a/b/c/runs/d',
+    'javascript:alert(1)',
+    null,
+  ]) assert.equal(H.wandbRunUrl(bad), null, String(bad));
+});
+
+test('nearestIndex finds each curve its own closest checkpoint', () => {
+  assert.equal(H.nearestIndex([0, 100, 200], 140), 1);
+  assert.equal(H.nearestIndex([0, 100, 200], 160), 2);
+  assert.equal(H.nearestIndex([0, 100, 200], -5), 0);
+  assert.equal(H.nearestIndex([0, 100, 200], 900), 2);
+  assert.equal(H.nearestIndex([0, 150, 400], 140), 1); // another series, other steps
+});
+
+test('cappedText points to the way to narrow a capped table', () => {
+  assert.equal(
+    H.cappedText(300, 814),
+    'Showing the first 300 of 814 — use the filters above or the explorer to narrow it.',
+  );
+});
+
+test('matrix_cells carries the seed count and evidence behind each cell', () => {
+  const rows = [
+    { arm: 'maze/walk/rnd', group: 'maze', method: 'walk', score: 'rnd', round: 2,
+      round_name: 'Final round', normalised: 0.8, k: 5, evidence: 'claim', statuses: 'inferred' },
+    { arm: 'maze/walk[p=1]/rnd', group: 'maze', method: 'walk', score: 'rnd', round: 2,
+      round_name: 'Final round', normalised: 0.3, k: 5, evidence: 'claim', statuses: 'inferred' },
+    { arm: 'maze/ball/rnd', group: 'maze', method: 'ball', score: 'rnd', round: 1,
+      round_name: 'Round 2', normalised: 0.5, k: 3, evidence: 'suggestive', statuses: 'inferred' },
+    { arm: 'maze/point/-', group: 'maze', method: 'point', score: null, round: 0,
+      round_name: 'Round 1', normalised: null, k: null, evidence: null, statuses: null },
+  ];
+  state.params = { mx_group: 'maze' };
+  const cells = Object.fromEntries(calcs.matrix_cells.fn(rows).map((c) => [c.method, c]));
+  assert.equal(cells.walk.best_normalised, 0.8);
+  assert.equal(cells.walk.k, 5);
+  assert.equal(cells.walk.evidence, 'claim');
+  assert.equal(cells.walk.statuses, 'inferred');
+  assert.equal(cells.ball.best_normalised, null); // never reached the final round
+  assert.equal(cells.ball.k, null);
+  assert.equal(cells.ball.evidence, 'suggestive');
+  assert.equal(cells.point.evidence, null);
+});
+
+// --- the provisional banner (dash.onData) ----------------------------------------------------------
+
+function bannerAfter(snapshot) {
+  const made = {};
+  const element = (selector) => {
+    made[selector] ??= { hidden: false, dataset: {}, style: {} };
+    return made[selector];
+  };
+  state.params = {};
+  state.data = (id) => (id === 'snapshot' ? snapshot : { status: 'loading', data: [] });
+  state.elements = (selector) => (selector.startsWith('#') ? [element(selector)] : []);
+  for (const hook of hooks) hook();
+  return {
+    banner: !made['#provisional-banner'].hidden,
+    inferred: !made['#banner-inferred'].hidden,
+    unfinished: !made['#banner-unfinished'].hidden,
+  };
+}
+const snap = (finished, authoritative) => ({
+  status: 'ok', data: [{ sweep_finished: finished, statuses_authoritative: authoritative }],
+});
+
+test('the banner hides only when the snapshot proves finished and authoritative', () => {
+  assert.deepEqual(bannerAfter(snap(true, true)), { banner: false, inferred: false, unfinished: false });
+  assert.deepEqual(bannerAfter(snap(false, false)), { banner: true, inferred: true, unfinished: true });
+  assert.deepEqual(bannerAfter(snap(false, true)), { banner: true, inferred: false, unfinished: true });
+  assert.deepEqual(bannerAfter(snap(true, false)), { banner: true, inferred: true, unfinished: false });
+});
+
+test('the banner stays up when the snapshot is loading, failed, empty or not boolean', () => {
+  const all = { banner: true, inferred: true, unfinished: true };
+  assert.deepEqual(bannerAfter({ status: 'loading', data: [] }), all);
+  assert.deepEqual(bannerAfter({ status: 'error', data: [] }), all);
+  assert.deepEqual(bannerAfter({ status: 'ok', data: [] }), all);
+  assert.deepEqual(bannerAfter(snap(1, 1)), all);
+  // A banner hidden by an earlier good snapshot comes back when the data stops proving it.
+  bannerAfter(snap(true, true));
+  assert.deepEqual(bannerAfter({ status: 'error', data: [] }), all);
+});
+
+// --- every field the page marks exists -------------------------------------------------------------
+
+test('every field marked on a calc is a column the calc returns', () => {
+  const samples = {
+    headline: () => calcs.headline.fn([
+      { group: 'maze', verdict: 'better', claim: true },
+      { group: 'claw', verdict: null, claim: false },
+    ]),
+    explorer_groups: () => {
+      state.params = { ex_round: '2', ex_by: ['method'] };
+      return calcs.explorer_groups.fn(ROWS);
+    },
+    cost_shares: () => calcs.cost_shares.fn([{
+      row_id: 'r0', kind: 'method', key: 'walk', env_steps_total: 10, env_steps_walk: 2,
+      env_steps_screen: 1, env_steps_scout: 0,
+    }]),
+    health_by_method: () => {
+      state.params = {};
+      return calcs.health_by_method.fn([{
+        kind: 'sweep', status: 'ok', round: 2, round_name: 'Final round', method: 'walk',
+        ppo_approx_kl: 0.01, ppo_clip_frac: 0.1, ppo_explained_var: 0.9, steps_per_s: 5e5,
+      }]);
+    },
+  };
+  const marks = [];
+  for (const [, attrs, body] of indexHtml.matchAll(/<table\b([^>]*)>([\s\S]*?)<\/table>/g)) {
+    const tableSource = /data-source="([^"]+)"/.exec(attrs)[1];
+    for (const [, th] of body.matchAll(/<th\b([^>]*)>/g)) {
+      const source = (/data-source="([^"]+)"/.exec(th) ?? [null, tableSource])[1];
+      marks.push([source, /data-field="([^"]+)"/.exec(th)[1]]);
+    }
+  }
+  const outside = indexHtml.replace(/<table\b[\s\S]*?<\/table>/g, '');
+  for (const [tag] of outside.matchAll(/<[a-z0-9]+\b[^>]*data-field="[^"]+"[^>]*>/g)) {
+    marks.push([/data-source="([^"]+)"/.exec(tag)[1], /data-field="([^"]+)"/.exec(tag)[1]]);
+  }
+  const checked = new Set();
+  for (const [source, field] of marks) {
+    if (!samples[source]) continue; // a dataset, or task_board: checked against the export
+    const rows = samples[source]();
+    assert.ok(rows.length > 0, source);
+    assert.ok(field in rows[0], `${source} has no column ${field}`);
+    checked.add(source);
+  }
+  assert.deepEqual([...checked].sort(), Object.keys(samples).sort());
 });
