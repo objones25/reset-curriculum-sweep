@@ -5,7 +5,7 @@ fixed-prior shrunk sd, a minimum seed count on both sides, and protected arms.""
 import math
 import random
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import replace
 
 import pytest
@@ -417,14 +417,30 @@ def test_rejects_a_bad_tie_tol_or_tie_seed_even_with_room_for_everyone():
 
 # --- Pruning intervals (spec 4.4) ---
 
-_PRUNE = {"min_seeds": 2, "beta": 2.0, "prior_sd": 0.20, "prior_dof": 2.0}
+
+def _dominated(
+    by_seed: Mapping[str, Mapping[int, float]],
+    protected: Collection[str] = (),
+    tie_seed: int = 0,
+) -> tuple[frozenset[str], str | None]:
+    return dominated(
+        by_seed,
+        protected=protected,
+        min_seeds=2,
+        beta=2.0,
+        prior_sd=0.20,
+        prior_dof=2.0,
+        tie_seed=tie_seed,
+        decision_id=("g", 1),
+    )
 
 
 def _dom(
-    values: dict[str, list[float]], protected: Collection[str] = ()
+    values: dict[str, list[float]], protected: Collection[str] = (), tie_seed: int = 0
 ) -> tuple[frozenset[str], str | None]:
-    by_seed = {k: dict(enumerate(v)) for k, v in values.items()}
-    return dominated(by_seed, protected=protected, **_PRUNE)
+    return _dominated(
+        {k: dict(enumerate(v)) for k, v in values.items()}, protected, tie_seed
+    )
 
 
 def _equal_lengths(max_keys: int) -> st.SearchStrategy[dict[str, list[float]]]:
@@ -503,23 +519,21 @@ def test_keys_with_different_seed_sets_are_an_error():  # comparisons are on com
     with pytest.raises(ValueError, match="common"):
         _dom({"a": [0.1, 0.2], "b": [0.3]})
     with pytest.raises(ValueError, match="common"):
-        dominated(
-            {"a": {0: 0.1, 1: 0.2}, "b": {0: 0.3, 7: 0.4}}, protected=(), **_PRUNE
-        )
+        _dominated({"a": {0: 0.1, 1: 0.2}, "b": {0: 0.3, 7: 0.4}})
 
 
 def test_insertion_order_of_the_seeds_changes_nothing():  # G1
-    a = dominated(
-        {"lead": {0: 0.1, 1: 0.2, 2: 0.3}, "z": {0: 0.0, 1: 0.0, 2: 0.0}},
-        protected=(),
-        **_PRUNE,
+    # 0.1 + 0.2 + 0.3 != 0.3 + 0.2 + 0.1 in floats, so a plain sum in insertion order fails here.
+    forward = {0: 0.1, 1: 0.2, 2: 0.3}
+    backward = {2: 0.3, 1: 0.2, 0: 0.1}
+    kw = {"beta": 2.0, "prior_sd": 0.20, "prior_dof": 2.0}
+    assert interval(list(forward.values()), **kw) == interval(
+        list(backward.values()), **kw
     )
-    b = dominated(
-        {"lead": {2: 0.3, 1: 0.2, 0: 0.1}, "z": {2: 0.0, 1: 0.0, 0: 0.0}},
-        protected=(),
-        **_PRUNE,
+    zeros = {0: 0.0, 1: 0.0, 2: 0.0}
+    assert _dominated({"lead": forward, "z": zeros}) == _dominated(
+        {"lead": backward, "z": zeros}
     )
-    assert a == b
 
 
 @settings(max_examples=100, deadline=None, derandomize=True)
@@ -537,9 +551,7 @@ def test_dominated_ignores_key_and_seed_insertion_order(
         rnd.shuffle(order)
         shuffled[k] = {s: by_seed[k][s] for s in order}
     protected = set(keys[:1])
-    assert dominated(shuffled, protected=protected, **_PRUNE) == dominated(
-        by_seed, protected=protected, **_PRUNE
-    )
+    assert _dominated(shuffled, protected) == _dominated(by_seed, protected)
 
 
 def test_protected_arms_can_lead_and_are_never_pruned():
@@ -551,3 +563,44 @@ def test_protected_arms_can_lead_and_are_never_pruned():
         frozenset({"a"}),
         "uniform",
     )
+
+
+def test_tied_leaders_are_broken_by_priority_not_by_order_or_name():  # G1
+    forward = {"b": [0.9, 0.9], "a": [0.9, 0.9], "z": [0.0, 0.0]}
+    backward = dict(reversed(list(forward.items())))
+    # Guard: with tie_seed 0 the smallest key has the lower priority; with 1, the higher.
+    assert priority(0, "g", 1, "a") < priority(0, "g", 1, "b")
+    assert priority(1, "g", 1, "a") > priority(1, "g", 1, "b")
+    assert (
+        _dom(forward, tie_seed=0)
+        == _dom(backward, tie_seed=0)
+        == (
+            frozenset({"z"}),
+            "b",
+        )
+    )
+    assert (
+        _dom(forward, tie_seed=1)
+        == _dom(backward, tie_seed=1)
+        == (
+            frozenset({"z"}),
+            "a",
+        )
+    )
+
+
+def test_a_bare_string_as_protected_is_rejected():  # "uniform" would protect "u", "n", ...
+    with pytest.raises(TypeError, match="protected"):
+        _dom({"u": [0.0, 0.0], "a": [0.9, 0.9]}, protected="uniform")
+
+
+def test_audit_maze_case_lucky_leader_on_three_seeds_prunes_nothing():  # audit defect 2
+    values = {"lead": [0.32, 0.0, 0.0], **{f"z{i}": [0.0, 0.0, 0.0] for i in range(5)}}
+    pruned, leader = _dom(values)
+    assert leader == "lead"
+    assert pruned == frozenset()
+
+
+def test_keys_with_no_seeds_are_an_error():
+    with pytest.raises(ValueError, match="no seeds"):
+        _dominated({"a": {}, "b": {}})

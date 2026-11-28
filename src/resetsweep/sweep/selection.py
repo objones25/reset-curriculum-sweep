@@ -35,9 +35,11 @@ Pruning (`dominated`, spec 4.4):
   a key with another seed set is a `ValueError`. Values are read in seed order.
 - **Minimum seeds.** With fewer than `min_seeds` seeds there is no leader and nothing is
   pruned, so a single lucky seed cannot remove anyone.
-- **Leader and prune.** The leader has the highest lower bound (ties: the smallest key, which
-  changes nothing, since only the bound prunes). An unprotected key is pruned when its upper
-  bound is below the leader's lower bound. Protected keys can lead but are never pruned.
+- **Leader and prune.** The leader has the highest lower bound; an exact tie of bounds goes to
+  the higher `priority(tie_seed, *decision_id, key)`, as in `select`, and the key only breaks
+  an exact tie of two float priorities. So neither insertion order nor names pick the leader.
+  An unprotected key is pruned when its upper bound is below the leader's lower bound.
+  Protected keys can lead but are never pruned.
 """
 
 import hashlib
@@ -186,15 +188,28 @@ def dominated(
     beta: float,
     prior_sd: float,
     prior_dof: float,
+    tie_seed: int,
+    decision_id: tuple[str | int, ...],
 ) -> tuple[frozenset[str], str | None]:
     """(keys to prune, the leader's key or None) for one checkpoint (module docstring).
-    `values_by_key` maps each key to its values by base seed; every key has the same seeds."""
+    `values_by_key` maps each key to its values by base seed; every key has the same seeds.
+    `tie_seed` and `decision_id` (e.g. (group, rung, k)) seed the leader's tie priority."""
+    if isinstance(protected, str):
+        # A str is a Collection[str] of its characters: "uniform" would protect "u", "n", ...
+        raise TypeError(
+            f"protected must be a collection of keys, not the str {protected!r}"
+        )
     if isinstance(min_seeds, bool) or not isinstance(min_seeds, int) or min_seeds < 1:
         raise ValueError(f"min_seeds must be an int >= 1, got {min_seeds!r}")
+    _check_tie_seed(tie_seed)
     seed_sets = {k: frozenset(v) for k, v in values_by_key.items()}
     if len(set(seed_sets.values())) > 1:
         detail = {k: sorted(s) for k, s in sorted(seed_sets.items())}
         raise ValueError(f"every key must have the common seed set; got {detail}")
+    if values_by_key and not next(iter(seed_sets.values())):
+        raise ValueError(
+            f"no seeds: every key has an empty seed set ({len(seed_sets)} keys)"
+        )
     bounds = {
         k: interval(
             [v[s] for s in sorted(v)], beta=beta, prior_sd=prior_sd, prior_dof=prior_dof
@@ -204,7 +219,8 @@ def dominated(
     seeds = next(iter(seed_sets.values()), frozenset())
     if len(seeds) < min_seeds:
         return frozenset(), None
-    leader = min(bounds, key=lambda k: (-bounds[k][0], k))
+    prio = {k: priority(tie_seed, *decision_id, k) for k in bounds}
+    leader = min(bounds, key=lambda k: (-bounds[k][0], -prio[k], k))
     best_lcb = bounds[leader][0]
     pruned = frozenset(
         k for k, (_, ucb) in bounds.items() if k not in protected and ucb < best_lcb
