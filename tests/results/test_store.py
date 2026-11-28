@@ -1,4 +1,5 @@
 import dataclasses
+import logging
 import sqlite3
 from pathlib import Path
 
@@ -387,8 +388,44 @@ def test_progress_failure_inside_the_transaction_keeps_old_rows(
 ) -> None:
     c = _db(tmp_path)
     replace_progress(c, [{"_step": 0, "spent_usd": 1.0}])
-    # The duplicate (step, key) hits the primary key after the DELETE ran.
-    with pytest.raises(sqlite3.IntegrityError):
+
+    def boom(*_args: object) -> None:
+        raise sqlite3.OperationalError("disk full")
+
+    # Fail inside the transaction, after the DELETE ran.
+    c.create_function("boom", 1, boom)
+    c.execute(
+        "CREATE TEMP TRIGGER t BEFORE INSERT ON sweep_progress BEGIN SELECT boom(1); END"
+    )
+    with pytest.raises(sqlite3.OperationalError):
+        replace_progress(c, [{"_step": 5, "spent_usd": 2.0}])
+    c.execute("DROP TRIGGER t")
+    assert not c.in_transaction
+    assert read_progress(c) == [(0, "spent_usd", 1.0)]
+
+
+def test_progress_identical_duplicate_rows_are_stored_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    c = _db(tmp_path)
+    nan = float("nan")
+    row = {"_step": 5, "spent_usd": 2.0, "x": nan}
+    with caplog.at_level(logging.INFO, logger="resetsweep.results.store"):
+        replace_progress(c, [row, {"_step": 6, "spent_usd": 3.0}, dict(row)])
+    assert read_progress(c) == [
+        (5, "spent_usd", 2.0),
+        (5, "x", None),
+        (6, "spent_usd", 3.0),
+    ]
+    assert "dropped 2 identical duplicate" in caplog.text
+
+
+def test_progress_conflicting_duplicate_raises_and_keeps_old_rows(
+    tmp_path: Path,
+) -> None:
+    c = _db(tmp_path)
+    replace_progress(c, [{"_step": 0, "spent_usd": 1.0}])
+    with pytest.raises(ValueError, match=r"step 5.*spent_usd"):
         replace_progress(
             c, [{"_step": 5, "spent_usd": 2.0}, {"_step": 5, "spent_usd": 3.0}]
         )

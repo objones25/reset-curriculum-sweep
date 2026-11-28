@@ -39,6 +39,7 @@ class FakeClient:
         self.payloads = [copy.deepcopy(dict(p)) for p in payloads]
         self.fail: dict[str, list[BaseException]] = {}
         self.history_calls: list[str] = []
+        self.progress = _PROGRESS
 
     def list_runs(self, project: str, group: str) -> Iterable[Mapping[str, Any]]:
         assert (project, group) == (PROJECT, GROUP)
@@ -50,7 +51,7 @@ class FakeClient:
         if errors:
             raise errors.pop(0)
         if wandb_id == "p8remenq":
-            return copy.deepcopy(_PROGRESS)
+            return copy.deepcopy(self.progress)
         return copy.deepcopy(_HISTORY)
 
 
@@ -108,6 +109,16 @@ def test_ingest_stores_every_listed_run_and_curve(tmp_path: Path) -> None:
     assert _count(conn, "runs") == 6
     assert _count(conn, "curve_points") == 5 * 21
     assert read_progress(conn) == [(0, "jobs_done", 1.0), (1, "jobs_done", 2.0)]
+
+
+def test_ingest_stores_repeated_sweep_history_rows_once(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    client = FakeClient(_all_payloads())
+    # Pagination overlap: a block of rows comes back twice, identical.
+    client.progress = [*_PROGRESS, *_PROGRESS]
+    _ingest(conn, client)
+    assert read_progress(conn) == [(0, "jobs_done", 1.0), (1, "jobs_done", 2.0)]
+    assert _count(conn, "snapshot") == 1
 
 
 def test_rounds_use_the_ladder_inferred_from_sweep_runs(tmp_path: Path) -> None:

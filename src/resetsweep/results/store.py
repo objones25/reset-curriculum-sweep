@@ -6,6 +6,8 @@ interpolated text is a table or column name that matched `_IDENT` first.
 
 import dataclasses
 import json
+import logging
+import math
 import re
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
@@ -14,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from resetsweep.results.records import CurvePoint, RunKind, RunRecord
+
+_log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 
@@ -348,22 +352,41 @@ def read_snapshot(conn: sqlite3.Connection) -> dict[str, Any] | None:
     }
 
 
+def _same_progress_value(a: float, b: float) -> bool:
+    return a == b or (math.isnan(a) and math.isnan(b))  # NaN is stored as NULL
+
+
 def _progress_rows(rows: Sequence[Mapping[str, Any]]) -> list[tuple[int, str, float]]:
-    out: list[tuple[int, str, float]] = []
+    """Flatten history rows to (step, key, value). A repeated (step, key) with the same value
+    (W&B pagination overlap) is dropped; one with a different value raises ValueError."""
+    seen: dict[tuple[int, str], float] = {}
+    dropped = 0
     for row in rows:
         step = row.get("_step")
         if not isinstance(step, int) or isinstance(step, bool):
             raise ValueError(  # noqa: TRY004 # a missing `_step` is the common case
                 f"progress row has no integer `_step`: {dict(row)}"
             )
-        out.extend(
-            (step, key, float(value))
-            for key, value in row.items()
-            if key != "_step"
-            and isinstance(value, (int, float))
-            and not isinstance(value, bool)
-        )
-    return out
+        for key, raw in row.items():
+            if (
+                key == "_step"
+                or not isinstance(raw, (int, float))
+                or isinstance(raw, bool)
+            ):
+                continue
+            value = float(raw)
+            if (step, key) not in seen:
+                seen[(step, key)] = value
+            elif _same_progress_value(seen[(step, key)], value):
+                dropped += 1
+            else:
+                raise ValueError(
+                    f"progress step {step} key {key!r} repeats with a different "
+                    f"value: {seen[(step, key)]} then {value}"
+                )
+    if dropped:
+        _log.info("dropped %d identical duplicate progress values", dropped)
+    return [(step, key, value) for (step, key), value in seen.items()]
 
 
 def replace_progress(
@@ -371,7 +394,8 @@ def replace_progress(
 ) -> None:
     """Replace `sweep_progress` with W&B history rows, one (step, key, value) row per numeric
     value. The step is the row's `_step`; None, bool and non-numeric values are skipped. NaN is
-    stored as NULL, inf is kept, and a duplicate (step, key) aborts the whole replace."""
+    stored as NULL and inf is kept. A repeated (step, key) with an identical value is stored
+    once; one with a different value raises ValueError, and either way the old table is kept."""
     values = _progress_rows(rows)  # before any write: a bad row leaves the old table
     with _transaction(conn):
         conn.execute("DELETE FROM sweep_progress")
