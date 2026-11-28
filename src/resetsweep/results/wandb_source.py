@@ -1,7 +1,8 @@
 """Source A: the W&B project's runs and histories, read-only, into the results store.
 
 `ingest` talks to a `RunsClient`; only `WandbClient` imports wandb, so everything else runs
-against a fake. Network calls run on a bounded thread pool and every SQLite write stays on the
+against a fake. Every history it fetches is stored whole (`store.replace_history`), beside
+the eval curve parsed from it. Network calls run on a bounded thread pool and every SQLite write stays on the
 calling thread (a connection is not shared across threads).
 """
 
@@ -28,6 +29,7 @@ from resetsweep.results.records import (
 )
 from resetsweep.results.store import (
     finished_ids_with_curves,
+    replace_history,
     replace_progress,
     upsert_runs_as_inferred,
     write_run_with_curve,
@@ -287,13 +289,16 @@ def ingest(
                 wandb_id, rows = futures[future], future.result()
                 if sweep_run is not None and wandb_id == sweep_run["id"]:
                     replace_progress(conn, rows)
+                    # `sweep_progress` keeps the numbers only; the history keeps every value.
+                    replace_history(conn, wandb_id, rows)
                     continue
                 full = {**curve_payloads[wandb_id], "history": rows}
                 record = parse_run(
                     full, ladder=ladder
                 )  # with history: `auc_verified` set
                 points = parse_curve(full)  # parse before any write
-                write_run_with_curve(conn, record, points)
+                # The whole history goes in with the run: the curve keeps the eval rows only.
+                write_run_with_curve(conn, record, points, history=rows)
         except BaseException:
             for future in futures:
                 future.cancel()

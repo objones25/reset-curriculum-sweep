@@ -1,4 +1,5 @@
-"""SQLite store for sweep results: runs, curves, a snapshot row and analysis result tables.
+"""SQLite store for sweep results: runs, curves, every run's whole W&B history, a snapshot row
+and analysis result tables.
 
 Plain functions over a `sqlite3.Connection`. Every value goes in as a bound parameter; the only
 interpolated text is a table or column name that matched `_IDENT` first.
@@ -10,6 +11,7 @@ import logging
 import math
 import re
 import sqlite3
+import zlib
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,7 +21,7 @@ from resetsweep.results.records import CurvePoint, RunKind, RunRecord
 
 _log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _IDENT = re.compile(r"^[a-z0-9_]+$")
 _BOOL_FIELDS = frozenset({"arm_id_verified", "auc_verified"})
@@ -77,6 +79,12 @@ CREATE TABLE curve_points (
     ret REAL,
     reached REAL,
     PRIMARY KEY (wandb_id, env_steps)
+);
+CREATE TABLE run_history (
+    wandb_id TEXT PRIMARY KEY REFERENCES runs (wandb_id),
+    n_rows INTEGER NOT NULL,
+    keys TEXT NOT NULL,
+    blob BLOB NOT NULL
 );
 CREATE TABLE snapshot (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -147,8 +155,16 @@ def connect(path: Path) -> sqlite3.Connection:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")  # int constant
     elif version != SCHEMA_VERSION:
         conn.close()
+        # Nothing migrates an older file: what a newer schema adds (the run histories of
+        # version 3) can only come from W&B again.
+        remedy = (
+            f"delete {path} and run `sweep-results ingest` again"
+            if version < SCHEMA_VERSION
+            else "it was written by newer code; update this checkout"
+        )
         raise StoreError(
-            f"{path} has schema version {version}, this code writes {SCHEMA_VERSION}"
+            f"{path} has schema version {version}, this code reads and writes "
+            f"{SCHEMA_VERSION}: {remedy}"
         )
     return conn
 
@@ -231,13 +247,22 @@ def replace_curve(
 
 
 def write_run_with_curve(
-    conn: sqlite3.Connection, record: RunRecord, points: Sequence[CurvePoint]
+    conn: sqlite3.Connection,
+    record: RunRecord,
+    points: Sequence[CurvePoint],
+    *,
+    history: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
-    """Upsert a run and replace its curve in one transaction: if either write fails, the old
-    record and the old curve both stay, so a finished record never sits beside a stale curve."""
+    """Upsert a run, replace its curve and, when `history` is given, replace its stored
+    history (`replace_history`), in one transaction: if any write fails, the old record,
+    curve and history all stay, so a finished record never sits beside a stale curve.
+    `history=None` leaves the stored history as it is."""
+    encoded = None if history is None else _encode_history(record.wandb_id, history)
     with _transaction(conn):
         _upsert_runs(conn, [record])
         _replace_curve(conn, record.wandb_id, points)
+        if encoded is not None:
+            _replace_history(conn, record.wandb_id, encoded)
 
 
 def read_curves(conn: sqlite3.Connection) -> dict[str, list[tuple[int, float]]]:
@@ -249,6 +274,135 @@ def read_curves(conn: sqlite3.Connection) -> dict[str, list[tuple[int, float]]]:
     for wandb_id, env_steps, success in rows:
         curves.setdefault(wandb_id, []).append((env_steps, success))
     return curves
+
+
+# --- run history ------------------------------------------------------------------------------
+#
+# One row per run: the whole W&B history, every key of every row as received. `blob` is
+# zlib-compressed JSON, ``{"n_rows": N, "columns": {key: {"at": [...] | null, "values": [...]}}}``:
+# a column holds the key's values in row order, and `at` the indices of the rows that carry
+# the key (null when every row does). A key that is not on a row is therefore told apart
+# from a key logged as null, and a key logged on a few rows (the 21 evaluations among ~370
+# updates) costs only those rows. The JSON is Python's: NaN and infinity are the tokens
+# ``NaN`` and ``Infinity``, and an int stays an int. `n_rows` and `keys` (a sorted JSON list)
+# repeat what the blob holds, for queries that should not unpack it.
+
+_Encoded = tuple[int, str, bytes]
+
+
+def _encode_history(wandb_id: str, rows: Sequence[Mapping[str, Any]]) -> _Encoded:
+    """(n_rows, keys, blob) for `rows`. Raises ValueError, before any write, for a key that
+    is not text and for a value JSON cannot hold: nothing is dropped or converted quietly."""
+    columns: dict[str, dict[str, list[Any]]] = {}
+    for i, row in enumerate(rows):
+        for key, value in row.items():
+            if not isinstance(key, str):
+                raise ValueError(  # noqa: TRY004 # bad data, as the other history errors
+                    f"run {wandb_id}: history row {i} has the key {key!r}, which is not text"
+                )
+            column = columns.setdefault(key, {"at": [], "values": []})
+            column["at"].append(i)
+            column["values"].append(value)
+    document: dict[str, Any] = {"n_rows": len(rows), "columns": {}}
+    for key, column in columns.items():
+        try:
+            json.dumps(column["values"])
+        except (TypeError, ValueError) as e:
+            raise ValueError(
+                f"run {wandb_id}: a history value of {key!r} cannot be stored as JSON ({e})"
+            ) from e
+        document["columns"][key] = {
+            "at": None if len(column["at"]) == len(rows) else column["at"],
+            "values": column["values"],
+        }
+    text = json.dumps(document, separators=(",", ":"))
+    return len(rows), json.dumps(sorted(columns)), zlib.compress(text.encode("utf-8"))
+
+
+def _decode_history(blob: bytes) -> tuple[int, dict[str, tuple[list[int], list[Any]]]]:
+    """(n_rows, {key: (row indices, values)}) of a stored blob."""
+    document = json.loads(zlib.decompress(blob))
+    n_rows: int = document["n_rows"]
+    columns: dict[str, tuple[list[int], list[Any]]] = {}
+    for key, column in document["columns"].items():
+        at = list(range(n_rows)) if column["at"] is None else column["at"]
+        if len(at) != len(column["values"]):
+            raise StoreError(f"stored history column {key!r} is not aligned")
+        columns[key] = (at, column["values"])
+    return n_rows, columns
+
+
+def _dense(blob: bytes) -> dict[str, list[Any]]:
+    n_rows, columns = _decode_history(blob)
+    dense: dict[str, list[Any]] = {}
+    for key, (at, values) in columns.items():
+        column: list[Any] = [None] * n_rows
+        for i, value in zip(at, values, strict=True):
+            column[i] = value
+        dense[key] = column
+    return dense
+
+
+def _replace_history(
+    conn: sqlite3.Connection, wandb_id: str, encoded: _Encoded
+) -> None:
+    """The statement, without a transaction of its own."""
+    conn.execute(
+        "INSERT OR REPLACE INTO run_history (wandb_id, n_rows, keys, blob) "
+        "VALUES (?, ?, ?, ?)",
+        (wandb_id, *encoded),
+    )
+
+
+def replace_history(
+    conn: sqlite3.Connection, wandb_id: str, rows: Sequence[Mapping[str, Any]]
+) -> None:
+    """Store the run's whole W&B history, replacing an earlier one: every key of every row
+    as received, non-numeric values included. Raises ValueError, writing nothing, for a key
+    that is not text or a value JSON cannot hold."""
+    encoded = _encode_history(wandb_id, rows)
+    with conn:
+        _replace_history(conn, wandb_id, encoded)
+
+
+def _history_blob(conn: sqlite3.Connection, wandb_id: str) -> bytes:
+    row = conn.execute(
+        "SELECT blob FROM run_history WHERE wandb_id = ?", (wandb_id,)
+    ).fetchone()
+    if row is None:
+        raise LookupError(f"no stored history for run {wandb_id}")
+    return row[0]
+
+
+def read_history(conn: sqlite3.Connection, wandb_id: str) -> dict[str, list[Any]]:
+    """The run's history as one column per key, each as long as the history has rows, with
+    None where the row does not carry the key (or carries it as null; `read_history_rows`
+    tells the two apart). Raises LookupError for a run with no stored history."""
+    return _dense(_history_blob(conn, wandb_id))
+
+
+def read_history_rows(conn: sqlite3.Connection, wandb_id: str) -> list[dict[str, Any]]:
+    """The run's history rows exactly as they were stored, in order. Raises LookupError for
+    a run with no stored history."""
+    n_rows, columns = _decode_history(_history_blob(conn, wandb_id))
+    rows: list[dict[str, Any]] = [{} for _ in range(n_rows)]
+    for key, (at, values) in columns.items():
+        for i, value in zip(at, values, strict=True):
+            rows[i][key] = value
+    return rows
+
+
+def iter_histories(
+    conn: sqlite3.Connection,
+) -> Iterator[tuple[str, dict[str, list[Any]]]]:
+    """(wandb_id, columns as `read_history` gives them) for every run with a stored history,
+    in id order, one run unpacked at a time."""
+    ids = [
+        row[0]
+        for row in conn.execute("SELECT wandb_id FROM run_history ORDER BY wandb_id")
+    ]
+    for wandb_id in ids:
+        yield wandb_id, read_history(conn, wandb_id)
 
 
 def finished_ids_with_curves(conn: sqlite3.Connection) -> set[str]:

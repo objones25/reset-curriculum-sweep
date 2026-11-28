@@ -1,5 +1,6 @@
 import dataclasses
 import logging
+import math
 import sqlite3
 from pathlib import Path
 
@@ -21,11 +22,15 @@ from resetsweep.results.store import (
     apply_state_statuses,
     connect,
     finished_ids_with_curves,
+    iter_histories,
+    read_history,
+    read_history_rows,
     read_progress,
     read_result_tables,
     read_runs,
     read_snapshot,
     replace_curve,
+    replace_history,
     replace_progress,
     upsert_runs,
     upsert_runs_as_inferred,
@@ -447,9 +452,33 @@ def test_a_version_1_database_is_refused(tmp_path: Path) -> None:
     old.execute("pragma user_version = 1")
     old.commit()
     old.close()
-    assert SCHEMA_VERSION == 2
+    assert SCHEMA_VERSION == 3
     with pytest.raises(StoreError, match="schema version 1"):
         connect(path)
+
+
+def test_a_version_2_database_is_refused_with_the_remedy(tmp_path: Path) -> None:
+    """Version 2 has no `run_history` table; the histories can only come from W&B again."""
+    path = tmp_path / "v2.sqlite"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE runs (wandb_id TEXT PRIMARY KEY)")
+    old.execute("pragma user_version = 2")
+    old.commit()
+    old.close()
+    with pytest.raises(StoreError) as caught:
+        connect(path)
+    message = str(caught.value)
+    assert "schema version 2" in message
+    assert f"delete {path} and run `sweep-results ingest` again" in message
+
+
+def test_a_database_of_newer_code_is_not_told_to_be_deleted(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    c.execute("pragma user_version = 99")
+    c.close()
+    with pytest.raises(StoreError) as caught:
+        _db(tmp_path)
+    assert "delete" not in str(caught.value)
 
 
 def test_snapshot_round_trips_the_sweep_run_states(tmp_path: Path) -> None:
@@ -490,3 +519,188 @@ def test_upsert_as_inferred_takes_the_authoritative_flag_down_with_it(
     assert snap is not None
     assert snap["statuses_authoritative"] is False
     assert snap["sweep_finished"] is True  # only the statuses flag is touched
+
+
+# --- run history --------------------------------------------------------------------------------
+
+_SPARSE_HISTORY = [
+    {"_step": 0, "step": 0, "env_steps/total": 0.0, "eval/success": 0.25},
+    {"_step": 1, "step": 98304, "env_steps/total": 98304.0, "ppo/approx_kl": 0.01},
+    # A key logged as null is not the same as a key that is not on the row.
+    {"_step": 2, "step": 196608, "ppo/approx_kl": None, "ic/success": "NaN"},
+    {
+        "_step": 3,
+        "ppo/approx_kl": float("inf"),
+        "note": "text",
+        "nested": {"a": [1, 2]},
+    },
+    {},
+    {"_step": 5, "flag": True, "count": 3},
+]
+
+
+def test_history_round_trips_every_row_exactly(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    upsert_runs(c, [REC])
+    replace_history(c, REC.wandb_id, _SPARSE_HISTORY)
+    rows = read_history_rows(c, REC.wandb_id)
+    assert rows == _SPARSE_HISTORY
+    # Equality does not tell 3 from 3.0 or True from 1: the types are kept too.
+    assert type(rows[5]["count"]) is int and type(rows[5]["flag"]) is bool
+    assert type(rows[0]["env_steps/total"]) is float and type(rows[0]["step"]) is int
+
+
+def test_history_keeps_a_float_nan(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    upsert_runs(c, [REC])
+    replace_history(c, REC.wandb_id, [{"_step": 0, "x": float("nan")}, {"_step": 1}])
+    (first, second) = read_history_rows(c, REC.wandb_id)
+    assert math.isnan(first["x"]) and second == {"_step": 1}
+
+
+def test_read_history_gives_one_aligned_column_per_key(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    upsert_runs(c, [REC])
+    replace_history(c, REC.wandb_id, _SPARSE_HISTORY)
+    columns = read_history(c, REC.wandb_id)
+    assert set(columns) == {
+        "_step",
+        "step",
+        "env_steps/total",
+        "eval/success",
+        "ppo/approx_kl",
+        "ic/success",
+        "note",
+        "nested",
+        "flag",
+        "count",
+    }
+    assert all(len(values) == 6 for values in columns.values())
+    assert columns["_step"] == [0, 1, 2, 3, None, 5]
+    assert columns["ppo/approx_kl"] == [None, 0.01, None, float("inf"), None, None]
+    assert columns["ic/success"] == [None, None, "NaN", None, None, None]
+    assert columns["note"][3] == "text" and columns["nested"][3] == {"a": [1, 2]}
+
+
+def test_history_table_records_the_row_count_and_keys(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    upsert_runs(c, [REC])
+    replace_history(c, REC.wandb_id, _SPARSE_HISTORY[:2])
+    row = c.execute("select wandb_id, n_rows, keys from run_history").fetchone()
+    assert row == (
+        REC.wandb_id,
+        2,
+        '["_step", "env_steps/total", "eval/success", "ppo/approx_kl", "step"]',
+    )
+
+
+def test_an_empty_history_is_stored_as_empty(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    upsert_runs(c, [REC])
+    replace_history(c, REC.wandb_id, [])
+    assert read_history(c, REC.wandb_id) == {}
+    assert read_history_rows(c, REC.wandb_id) == []
+    assert c.execute("select n_rows, keys from run_history").fetchone() == (0, "[]")
+
+
+def test_replace_history_replaces(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    upsert_runs(c, [REC])
+    replace_history(c, REC.wandb_id, _SPARSE_HISTORY)
+    replace_history(c, REC.wandb_id, [{"_step": 0, "a": 1.5}])
+    assert read_history_rows(c, REC.wandb_id) == [{"_step": 0, "a": 1.5}]
+    assert _count(c, "run_history") == 1
+
+
+def test_history_value_that_json_cannot_hold_is_rejected_and_nothing_written(
+    tmp_path: Path,
+) -> None:
+    c = _db(tmp_path)
+    upsert_runs(c, [REC])
+    replace_history(c, REC.wandb_id, [{"_step": 0, "a": 1.0}])
+    with pytest.raises(ValueError, match="'bad'"):
+        replace_history(c, REC.wandb_id, [{"_step": 0, "bad": object()}])
+    with pytest.raises(ValueError, match="key 7"):
+        replace_history(c, REC.wandb_id, [{7: 1.0}])  # pyright: ignore[reportArgumentType] # the bad input under test
+    assert read_history_rows(c, REC.wandb_id) == [{"_step": 0, "a": 1.0}]
+
+
+def test_history_requires_the_run_to_exist(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    with pytest.raises(sqlite3.IntegrityError):
+        replace_history(c, "nobody", [{"_step": 0}])
+
+
+def test_reading_a_history_that_was_never_stored_raises(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    upsert_runs(c, [REC])
+    with pytest.raises(LookupError, match=REC.wandb_id):
+        read_history(c, REC.wandb_id)
+    with pytest.raises(LookupError, match=REC.wandb_id):
+        read_history_rows(c, REC.wandb_id)
+
+
+def test_iter_histories_yields_every_stored_run_in_id_order(tmp_path: Path) -> None:
+    c = _db(tmp_path)
+    other = dataclasses.replace(REC, wandb_id="aaa")
+    bare = dataclasses.replace(REC, wandb_id="zzz")  # a run with no stored history
+    upsert_runs(c, [REC, other, bare])
+    replace_history(c, REC.wandb_id, [{"_step": 0, "a": 1.0}])
+    replace_history(c, "aaa", [{"_step": 0, "b": 2.0}, {"_step": 1}])
+    assert list(iter_histories(c)) == [
+        ("aaa", {"_step": [0, 1], "b": [2.0, None]}),
+        (REC.wandb_id, {"_step": [0], "a": [1.0]}),
+    ]
+
+
+def test_write_run_with_curve_stores_the_history_in_the_same_transaction(
+    tmp_path: Path,
+) -> None:
+    payload = rung0_payload_with_history()
+    record = parse_run(payload, ladder=LADDER)
+    points = parse_curve(payload)
+    c = _db(tmp_path)
+    write_run_with_curve(c, record, points, history=payload["history"])
+    assert read_history_rows(c, record.wandb_id) == payload["history"]
+    # A curve that cannot be written takes the new history down with it.
+    with pytest.raises(sqlite3.IntegrityError):
+        write_run_with_curve(
+            c, record, [*points, points[-1]], history=[{"_step": 0, "new": 1.0}]
+        )
+    assert read_history_rows(c, record.wandb_id) == payload["history"]
+    assert _count(c, "curve_points") == 21
+
+
+def test_write_run_with_curve_without_a_history_leaves_the_stored_one(
+    tmp_path: Path,
+) -> None:
+    payload = rung0_payload_with_history()
+    record = parse_run(payload, ladder=LADDER)
+    c = _db(tmp_path)
+    write_run_with_curve(c, record, [], history=[{"_step": 0, "a": 1.0}])
+    write_run_with_curve(c, record, [])
+    assert read_history_rows(c, record.wandb_id) == [{"_step": 0, "a": 1.0}]
+
+
+def test_history_keeps_runtime_and_timestamp_on_every_row(tmp_path: Path) -> None:
+    """W&B's own row fields are history too: `_runtime` on the eval rows is what an
+    equal-wall-clock score of a learning curve is computed from."""
+    rows = [
+        {"_step": 0, "_runtime": 1.25, "_timestamp": 1795000000.5, "eval/success": 0.0},
+        {"_step": 1, "_runtime": 3.5, "_timestamp": 1795000002.75, "ppo/entropy": 1.0},
+        {"_step": 2, "_runtime": 9, "_timestamp": 1795000008, "eval/success": 0.5},
+    ]
+    c = _db(tmp_path)
+    upsert_runs(c, [REC])
+    replace_history(c, REC.wandb_id, rows)
+    assert read_history_rows(c, REC.wandb_id) == rows
+    columns = read_history(c, REC.wandb_id)
+    assert columns["_runtime"] == [1.25, 3.5, 9]
+    assert columns["_timestamp"] == [1795000000.5, 1795000002.75, 1795000008]
+    assert type(columns["_runtime"][2]) is int  # as received, not turned into 9.0
+    eval_runtimes = [
+        t
+        for t, y in zip(columns["_runtime"], columns["eval/success"], strict=True)
+        if y is not None
+    ]
+    assert eval_runtimes == [1.25, 9]

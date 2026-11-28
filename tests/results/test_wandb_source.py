@@ -20,6 +20,8 @@ from fixtures.payloads import (
 from resetsweep.results.store import (
     connect,
     finished_ids_with_curves,
+    iter_histories,
+    read_history_rows,
     read_progress,
     read_runs,
     read_snapshot,
@@ -527,3 +529,72 @@ def test_a_reingest_that_fails_leaves_no_authoritative_flag_over_inferred_status
     snap = read_snapshot(conn)
     assert snap is not None
     assert snap["statuses_authoritative"] is False
+
+
+# --- the whole history is kept --------------------------------------------------------------------
+
+
+def test_ingest_stores_the_whole_history_of_every_run_it_fetches(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    _ingest(conn, FakeClient(_all_payloads()))
+    stored = dict(iter_histories(conn))
+    # Sweep runs (the running one too), the tuning run, and the sweep-level run.
+    assert set(stored) == {p["id"] for p in _all_payloads()}
+    assert _count(conn, "run_history") == 6
+    for payload in _all_payloads():
+        expected = _PROGRESS if payload["id"] == "p8remenq" else _HISTORY
+        assert read_history_rows(conn, payload["id"]) == expected
+    # Rows that `curve_points` leaves out are in the history: the 21 training rows.
+    training = [
+        r
+        for r in read_history_rows(conn, rung0_payload()["id"])
+        if "train/curriculum_return" in r
+    ]
+    assert len(training) == 21
+
+
+def test_rerun_keeps_the_history_of_runs_it_does_not_fetch_again(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    _ingest(conn, FakeClient(_all_payloads(running=False)))
+    client = FakeClient(_all_payloads(running=False))
+    _ingest(conn, client)
+    assert client.history_calls == ["p8remenq"]
+    assert read_history_rows(conn, rung0_payload()["id"]) == _HISTORY
+
+
+def test_a_run_that_grew_has_its_history_replaced(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    rid = running_payload()["id"]
+
+    class Partial(FakeClient):
+        def history(self, project: str, wandb_id: str) -> list[dict[str, Any]]:
+            rows = super().history(project, wandb_id)
+            return rows[:10] if wandb_id == rid else rows
+
+    _ingest(conn, Partial([*_ladder(), running_payload()]))
+    assert read_history_rows(conn, rid) == _HISTORY[:10]
+    _ingest(conn, FakeClient([*_ladder(), running_payload()]))
+    assert read_history_rows(conn, rid) == _HISTORY
+
+
+def test_a_history_that_cannot_be_stored_fails_the_ingest_and_writes_no_run(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    rid = running_payload()["id"]
+
+    class Unstorable(FakeClient):
+        def history(self, project: str, wandb_id: str) -> list[dict[str, Any]]:
+            rows = super().history(project, wandb_id)
+            return (
+                [*rows, {"_step": 99, "thing": object()}] if wandb_id == rid else rows
+            )
+
+    with pytest.raises(ValueError, match="'thing'"):
+        _ingest(conn, Unstorable([*_ladder(), running_payload()]), workers=1)
+    assert rid not in {r.wandb_id for r in read_runs(conn, kind="sweep")}
+    assert rid not in dict(iter_histories(conn))
