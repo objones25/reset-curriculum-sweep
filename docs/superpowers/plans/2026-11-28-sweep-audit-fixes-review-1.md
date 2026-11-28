@@ -111,3 +111,29 @@ Spec = `docs/superpowers/specs/2026-11-28-sweep-audit-fixes-design.md`; plan = `
 - Task 28 (slow-test audit): plan Task 28, before the documentation task, now Task 29. New Task 27 holds the whole-sweep invariant tests.
 - Global invariants: spec §4.11 (G1–G5, with the test that pins each); plan Review Focus, "Global invariants".
 - A consequence of G1: the failure-storm check moves from every failure to seed-level checkpoints (spec §4.5, marked in §12; plan Task 5), since a check on every failure halts or not depending on arrival order.
+
+## Resolution 2 (re-review of 697e7d0, 2026-11-28)
+
+**Controller rulings**
+- R-A, coverage within the quota: spec §4.3 (no extension, no cap; methods, then families, then the draw; `uncovered_methods` / `uncovered_families`), §4.8, §4.11 G4, §12 (marked, with the 847 to 1,544 final arms reason the re-review gave). Plan: Task 1 (`Selection.extended_by` and `coverage_cap` removed; `test_coverage_fits_within_the_quota_and_records_what_it_left_out` with the 12-arm, 4-method group at quota 4; `test_a_large_group_covers_every_method_and_family`), Task 4 (ladder changes and its test removed: `ladder.py` keeps `ceil(n/eta)`), Task 7 (`test_an_all_zero_sweep_uses_exactly_the_planned_totals`), Task 8 (duplicate test redone at quota 3), Task 27 (recompute test).
+- R-B, seeds on reissue: spec §4.5 (an infrastructure reissue keeps the seed; only a training retry moves it; the cost on an anchor), §4.4 and §8.3 (retried slots left out of pruning and pairing), §12. Plan: Task 5 (`Job.attempt`, attempts in `results.jsonl`; `test_infrastructure_failure_is_reissued_twice_on_the_same_seed_and_is_not_evidence`, `test_an_infrastructure_reissue_keeps_the_seed_and_records_both_results`, `test_a_training_failure_retry_moves_the_seed`), Task 7 (`FailFn` takes the attempt).
+- R-C, the storm per checkpoint slot: spec §4.5 (rule, and the Binomial table at 1%, 5% and 39% for 8, 10, 26 and 64 arms, computed for this revision), §12. Plan: Task 5 (step 3; `test_failures_on_different_slots_do_not_add_up`).
+
+**Other items**
+1. An arm fails at the rung's last checkpoint, after the storm check: spec §4.5, §12; plan Task 5 step 3. Storm and doomed scenarios added to `test_no_decision_depends_on_result_arrival_order` (Task 27).
+2. Anchor hold-back: plan Task 5 `test_an_anchor_slot_held_back_holds_back_the_prune`.
+3. The scheduler rename test uses gains (0.0, 0.6, 1.0) and asserts tied cuts occurred: plan Task 7.
+4. Resubmit with a timed-out anchor slot: plan Task 6 `test_resubmitted_jobs_come_before_every_other_job`.
+5. 7 against 8 arms: plan Task 5 `test_storm_needs_eight_arms_with_a_result` (parametrized; anchors count toward the total).
+6. Storm test independent of report order (parametrized over 5 orders) and never failing a protected arm: plan Task 5.
+7. The arrival-test guard requires a prune (a halt in the storm scenario), on a world well separated enough that a prune is certain: plan Task 27.
+8. `torch.manual_seed(0)` in the `step_distance` test; the randperm at `side_models.py:394` draws from that global RNG: plan Task 18.
+9. `tests/test_types.py` renamed `tests/test_non_finite_error.py`: plan Task 3.
+10. Fixture regeneration: plan Task 7 step 3 and a line in Tasks 8, 13, 21 and 23, with the command.
+11. Spec §4.4 now prunes only at rung ≥ 1, and §4.5's storm checkpoint is §4.4's, which waits for the anchors.
+12. `LEAD` and `OTHER` defined (the first two non-protected maze arms at rung 1 of `_RUNG1_MANY`); `WALK_P`, a pendulum_sparse arm, replaces `WALK_A` in the pendulum test: plan Task 5.
+13. Citations: the import precedent is now `tests/tasks/test_pendulum.py:6` (`from controllers import ...`); the `test_main.py:1250` claim is removed, since that line is inside a child script that puts its directory on `sys.path` itself. The dashboard columns are cited as `datasets.py:1153-1178` plus `iqm_k` at `app.js:392-394` and `:458` (spec §8.3, plan Task 26).
+
+**Open**
+- Exact totals (R-A): the ladder counts a dense task's anchors, which several winners can add, as present with probability 1 − Π(1 − p) (`ladder.py:12-15`, `:39-41`), 0.9998 each for the simulated arm set (checked with `project_ladder`). The plan's total is therefore not an integer, and the test compares the sweep with the plan rounded to the nearest job (and to 100 steps), with a guard that the gap is under 0.01 jobs. Exact equality would need a change to the ladder that no ruling asks for.
+- The 12-arm test: with the 3 score families shared by the 4 methods, which families are left out depends on the draw, so the test asserts that the recorded families are exactly those no promoted arm has, and that each of the 3 is recorded at some seed, rather than that all 3 are always recorded.
