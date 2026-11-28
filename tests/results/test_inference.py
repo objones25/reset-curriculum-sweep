@@ -18,6 +18,7 @@ from resetsweep.results.inference import (
     hierarchical_bootstrap_ci,
     permutation_p,
     prob_improvement,
+    rejects,
     spearman,
 )
 from resetsweep.sweep.stats import iqm, normalise
@@ -202,6 +203,23 @@ def test_bh_matches_hand_computation():
     assert bh_adjust([0.01, 0.04, 0.03, 0.2]) == pytest.approx(
         [0.04, 0.0533333, 0.0533333, 0.2], rel=1e-5
     )
+
+
+@pytest.mark.parametrize("m", range(1, 13))
+def test_family_of_equal_p_at_q_rejects_whatever_its_size(m: int):
+    # 3 against 3 fully separated seeds give exactly p = 2/20 = 0.1 = q. The adjusted value
+    # is 0.1 * m / m: float rounding must not make it depend on m (it did for m = 3, 6, 12).
+    adjusted = bh_adjust([0.1] * m)
+    assert all(rejects(p, 0.1) for p in adjusted)
+    assert adjusted == pytest.approx([0.1] * m, abs=1e-15)
+
+
+def test_rejects_is_inclusive_at_q_with_a_rounding_tolerance_only():
+    assert rejects(0.1, 0.1)
+    assert rejects(0.10000000000000002, 0.1)  # one ulp above: rounding, not evidence
+    assert rejects(0.0, 0.1)
+    assert not rejects(0.1000001, 0.1)
+    assert not rejects(0.2, 0.1)
 
 
 def test_bh_caps_at_one_and_keeps_input_order():

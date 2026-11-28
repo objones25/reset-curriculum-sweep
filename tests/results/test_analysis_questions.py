@@ -87,6 +87,7 @@ def test_dense_check_compares_finalists_with_uniform_on_the_common_seeds():
     assert (ok["k"], ok["evidence"], ok["statuses"]) == (3, "claim", "authoritative")
     assert ok["margin"] == -0.05
     assert ok["claim"] is True
+    assert ok["prob_improvement"] == pytest.approx(6 / 9)  # 6 of the 9 seed pairs
     hurt = one_row(rows, arm="claw/walk[p_task=0.5]/random")
     assert hurt["ci_high"] < -0.05 and hurt["verdict"] == "hurts"
     # arm_dense: the group's common k is 2 (the ball arm), so nothing is tested there.
@@ -255,13 +256,22 @@ def test_overall_counts_verdicts_and_where_each_arm_ended():
     assert uniform["not_compared"] == 3
 
 
+def test_overall_does_not_depend_on_the_order_of_the_leaderboard_rows():
+    runs = _overall_runs()
+    board, rows = final_board(runs, state_of(runs))
+    expected = overall(board, rows)
+    assert overall(board[::-1], rows) == expected
+    assert overall(sorted(board, key=lambda r: r["arm"]), rows[::-1]) == expected
+
+
 def test_overall_under_inferred_statuses_counts_no_claims():
     runs = _overall_runs()
     board, rows = final_board(runs)
     table = overall(board, rows)
     rnd = one_row(table, config="walk[p_task=0.5]/rnd")
     assert rnd["statuses"] == "inferred"
-    assert rnd["better"] == 0 and rnd["worse"] == 0
+    # None, not 0: under inferred statuses no claim can be counted at all.
+    assert rnd["better"] is None and rnd["worse"] is None
     assert rnd["provisional_better"] == 1 and rnd["provisional_worse"] == 1
     slope = one_row(table, config="walk[p_task=0.5]/slope[form=abs]")
     assert slope["furthest_round_0"] == 1
@@ -408,7 +418,12 @@ def test_score_effect_is_per_method_and_score_with_the_round_reached():
     assert rnd["best_arm"] == "maze/walk[p_task=0.5]/rnd"
     assert rnd["best_normalised"] == pytest.approx(1.0)
     assert rnd["best_n_iqm"] == 3
-    assert rnd["best_verdict"] is not None
+    # The best arm's comparison with uniform, as on the leaderboard: 3 v 3, fully separated.
+    assert rnd["best_verdict"] == "better"
+    assert rnd["best_k"] == 3
+    assert rnd["best_p_perm"] == pytest.approx(0.1)
+    assert rnd["best_p_bh"] == pytest.approx(0.1)
+    assert rnd["best_prob_improvement"] == 1.0
     assert (rnd["evidence"], rnd["statuses"]) == ("claim", "authoritative")
     slope = one_row(table, group="maze", method="walk", score_label="slope[form=abs]")
     assert slope["score"] == "slope"
@@ -447,6 +462,11 @@ def test_task_variants_puts_one_config_side_by_side_per_round():
     assert row["iqm_k"] == pytest.approx(0.2) and row["n_iqm"] == 3
     assert row["raw_diff_vs_uniform"] == pytest.approx(0.1)
     assert row["n_groups_with_config"] == 2
+    assert (row["verdict"], row["k"]) == ("better", 3)
+    assert row["p_perm"] == pytest.approx(0.1) and row["p_bh"] == pytest.approx(0.1)
+    assert row["prob_improvement"] == 1.0
+    control = one_row(rows, group="maze[lanes=5]", config="uniform/-")
+    assert control["verdict"] is None and control["p_perm"] is None
 
 
 # --- diagnostics --------------------------------------------------------------------------------
@@ -681,7 +701,7 @@ def test_analyse_writes_every_table_and_index(tmp_path: Path):
     assert {r["round"] for r in tables["leaderboard_r1"]} == {1}
     best = one_row(tables["leaderboard_r2"], arm="maze/walk[p_task=0.5]/rnd")
     assert best["verdict"] == "better" and best["statuses"] == "inferred"
-    assert one_row(tables["overall"], config="walk[p_task=0.5]/rnd")["better"] == 0
+    assert one_row(tables["overall"], config="walk[p_task=0.5]/rnd")["better"] is None
     assert {r["family"] for r in tables["contrasts"]} == {"score_vs_random"}
     assert {r["group"] for r in tables["dense_check"]} == {"claw"}
     walk = one_row(tables["cost_by_method"], key="walk")

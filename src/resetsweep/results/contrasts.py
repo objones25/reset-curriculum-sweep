@@ -37,8 +37,14 @@ from resetsweep.results.common import (
     is_claim,
     score_label,
 )
-from resetsweep.results.inference import bh_adjust, permutation_p, prob_improvement
+from resetsweep.results.inference import (
+    bh_adjust,
+    permutation_p,
+    prob_improvement,
+    rejects,
+)
 from resetsweep.sweep.arms import arm_space
+from resetsweep.sweep.scheduler import LIVE_STATUSES
 from resetsweep.sweep.stats import iqm
 
 ContrastFamily = Literal[
@@ -318,12 +324,15 @@ def _adjust(family_rows: Sequence[Row]) -> None:
     adjusted = bh_adjust([r["p_perm"] for r in family_rows])
     for row, p_bh in zip(family_rows, adjusted, strict=True):
         row["p_bh"] = p_bh
-        if p_bh <= BH_Q:
+        if rejects(p_bh, BH_Q):
             # The sign of the tested statistic; it cannot be 0 here (p would be 1).
             row["verdict"] = VERDICT_BETTER if row["mean_diff"] > 0 else VERDICT_WORSE
         else:
             row["verdict"] = VERDICT_NO_DIFFERENCE
-        row["claim"] = is_claim(
+        # The final leaderboard holds live arms only; a verdict that leans on an arm the
+        # sweep dropped is shown but is not a claim.
+        live = row["a_status"] in LIVE_STATUSES and row["b_status"] in LIVE_STATUSES
+        row["claim"] = live and is_claim(
             row["verdict"], evidence=row["evidence"], statuses=row["statuses"]
         )
 
@@ -351,8 +360,10 @@ def contrasts(arm_rounds_rows: Rows, *, family: ContrastFamily) -> list[Row]:
     (`a_n_iqm`, `b_n_iqm`), `prob_improvement` over the first k. A pair whose partner arm
     does not exist is listed as ``not tested`` with the `reason`.
 
-    `claim` is True only for a ``better``/``worse`` verdict at the final round under
-    authoritative statuses. Arms are not filtered by status: a pruned arm's ok seeds count.
+    Arms are not filtered by status: a pruned arm's ok seeds are measured and its status is
+    in the row (`a_status`, `b_status`). `claim` is True only for a ``better``/``worse``
+    verdict at the final round under authoritative statuses with both arms live
+    (`scheduler.LIVE_STATUSES`), as on the final leaderboard.
     """
     if family not in _PAIRINGS:
         raise ValueError(f"family must be one of {sorted(_PAIRINGS)}, got {family!r}")

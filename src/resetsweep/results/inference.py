@@ -19,6 +19,7 @@ from resetsweep.sweep.stats import _as_scores, iqm, normalise
 
 _MAX_SPLITS = 20_000
 _TIE_TOL = 1e-12
+_REJECT_RTOL = 1e-9
 _FIELDS = ("arm", "uniform", "best")
 
 
@@ -81,10 +82,19 @@ def bh_adjust(p: Sequence[float]) -> list[float]:
     m = arr.size
     order = np.argsort(arr)[::-1]  # largest first
     ranks = np.arange(m, 0, -1)
-    scaled = np.minimum.accumulate(arr[order] * m / ranks)
+    # `p * (m / rank)`, not `p * m / rank`: the latter rounds 0.1 * 3 / 3 above 0.1.
+    scaled = np.minimum.accumulate(arr[order] * (m / ranks))
     out = np.empty(m)
     out[order] = np.minimum(scaled, 1.0)
     return out.tolist()
+
+
+def rejects(p_bh: float, q: float) -> bool:
+    """Whether a BH-adjusted p-value rejects at level `q`: ``p_bh <= q``, with a relative
+    tolerance of 1e-9 so that a p-value equal to q (3 against 3 separated seeds: 2/20 = 0.10)
+    rejects whatever float rounding the adjustment added. Every BH decision goes through here.
+    """
+    return p_bh <= q * (1 + _REJECT_RTOL)
 
 
 def _average_ranks(x: np.ndarray) -> np.ndarray:

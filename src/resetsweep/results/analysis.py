@@ -27,7 +27,12 @@ from typing import Any, Final
 
 import numpy as np
 
-from resetsweep.results.inference import bh_adjust, permutation_p, prob_improvement
+from resetsweep.results.inference import (
+    bh_adjust,
+    permutation_p,
+    prob_improvement,
+    rejects,
+)
 from resetsweep.results.records import RunRecord
 from resetsweep.sweep.report import MIN_COMMON_SEEDS, group_label
 from resetsweep.sweep.scheduler import ANCHOR_METHOD, LIVE_STATUSES
@@ -313,7 +318,7 @@ def _compare_with_uniform(
     adjusted = bh_adjust([e["p_perm"] for e in tested])
     for e, p_bh in zip(tested, adjusted, strict=True):
         e["p_bh"] = p_bh
-        if p_bh <= BH_Q:
+        if rejects(p_bh, BH_Q):
             # The sign of the tested statistic; it cannot be 0 here (p would be 1).
             better = e["mean_diff_vs_uniform"] > 0
             e["verdict"] = VERDICT_BETTER if better else VERDICT_WORSE
@@ -461,7 +466,7 @@ def leaderboards(
     - ``"no signal"`` when k >= 3 and every value on both sides is 0: no test is performed,
       `p_perm` is shown as 1.0 and `p_bh` stays None;
     - otherwise `p_perm` (exact two-sided permutation test) and `p_bh` are set, and the
-      verdict is ``"better"``/``"worse"`` when ``p_bh <= 0.10`` by the sign of the
+      verdict is ``"better"``/``"worse"`` when ``p_bh <= 0.10`` (`inference.rejects`) by the sign of the
       difference of means, else ``"no clear difference"``.
 
     The BH family is the group's tested arms at the round: every arm compared with `uniform`

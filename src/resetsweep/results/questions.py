@@ -204,7 +204,9 @@ def _overall_row(
         group = board[row["group"]]
         (uniform,) = [r for r in group if r["method"] == ANCHOR_METHOD]
         samples[row["group"]] = GroupSample(
-            arm=row["aucs_iqm"], uniform=uniform["aucs_iqm"], best=group[0]["aucs_iqm"]
+            arm=row["aucs_iqm"],
+            uniform=uniform["aucs_iqm"],
+            best=min(group, key=lambda r: r["rank"])["aucs_iqm"],
         )
     method = arms[0]["method"]
     ci_low, ci_high, ci_note = _normalised_ci(
@@ -230,8 +232,9 @@ def _overall_row(
         **_furthest_counts(arms),
         **pruned,
         "n_groups_final": len(finals),
-        VERDICT_BETTER: counts[VERDICT_BETTER],
-        VERDICT_WORSE: counts[VERDICT_WORSE],
+        # None, not 0, under inferred statuses: no verdict can be a claim there.
+        VERDICT_BETTER: counts[VERDICT_BETTER] if authoritative else None,
+        VERDICT_WORSE: counts[VERDICT_WORSE] if authoritative else None,
         "provisional_better": counts[f"provisional_{VERDICT_BETTER}"],
         "provisional_worse": counts[f"provisional_{VERDICT_WORSE}"],
         **{column: counts[column] for column in _VERDICT_COLUMNS.values()},
@@ -258,7 +261,8 @@ def overall(leaderboard_final: Rows, arm_rounds_rows: Rows) -> list[Row]:
 
     Final-round verdicts against `uniform` are counted over the `n_groups_final` groups where
     the config is on the final leaderboard: `better` / `worse` only when they are claims
-    (`is_claim`), else `provisional_better` / `provisional_worse`; `no_clear_difference`,
+    (`is_claim`; both are None under inferred statuses), else `provisional_better` /
+    `provisional_worse`; `no_clear_difference`,
     `no_signal`, `one_seed`, `too_few_seeds` (k = 2) and `not_compared` (`uniform` itself, or
     an anchorless group). `k_by_group` is the seed count behind each.
 
@@ -348,7 +352,9 @@ def score_effect(leaderboard_final: Rows, arm_rounds_rows: Rows) -> list[Row]:
     (`SCORED_METHODS`), so a score is read inside one method. `score_label` includes the
     score's settings; the `n_arms` arms behind a row differ in method settings only.
     `furthest_round` is the furthest round any of them ran at; the `best_*` fields describe
-    the best of the `n_final` arms on the final leaderboard (None when there is none)."""
+    the best of the `n_final` arms on the final leaderboard (None when there is none),
+    with its comparison against `uniform` as on the leaderboard: `best_k`,
+    `best_prob_improvement`, `best_p_perm`, `best_p_bh` and `best_verdict`."""
     board = _final_board(leaderboard_final)
     statuses = _board_statuses(leaderboard_final)
     arms: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
@@ -382,6 +388,10 @@ def score_effect(leaderboard_final: Rows, arm_rounds_rows: Rows) -> list[Row]:
                 "best_n_iqm": best and best["n_iqm"],
                 "best_normalised": best and best["normalised"],
                 "best_raw_diff_vs_uniform": best and best["raw_diff_vs_uniform"],
+                "best_k": best and best["k"],
+                "best_prob_improvement": best and best["prob_improvement"],
+                "best_p_perm": best and best["p_perm"],
+                "best_p_bh": best and best["p_bh"],
                 "best_verdict": best and best["verdict"],
             }
         )
@@ -396,7 +406,9 @@ def task_variants(leaderboard_rows: Rows) -> list[Row]:
     the leaderboard of at least two groups of one task at that round (`maze` and
     `maze[lanes=5]`, the `maze_trap` scales). Each group has its own `uniform` and its own
     0-1 scale, so `normalised` values are side by side, not on one scale; `iqm_k` (on
-    `n_iqm` seeds) and `raw_diff_vs_uniform` are next to it."""
+    `n_iqm` seeds) and `raw_diff_vs_uniform` are next to it, with the leaderboard's
+    comparison against that group's `uniform` (`k`, `prob_improvement`, `p_perm`, `p_bh`,
+    `verdict`)."""
     found: dict[tuple[str, int, str], list[Mapping[str, Any]]] = {}
     for row in leaderboard_rows:
         key = (_task_of(row["group"]), row["round"], row["config"])
@@ -419,6 +431,9 @@ def task_variants(leaderboard_rows: Rows) -> list[Row]:
                 "normalised": row["normalised"],
                 "raw_diff_vs_uniform": row["raw_diff_vs_uniform"],
                 "k": row["k"],
+                "prob_improvement": row["prob_improvement"],
+                "p_perm": row["p_perm"],
+                "p_bh": row["p_bh"],
                 "verdict": row["verdict"],
                 "group_flags": list(row["group_flags"]),
             }
@@ -562,6 +577,7 @@ def dense_check(leaderboard_final: Rows) -> list[Row]:
                     "iqm_k": row["iqm_k"],
                     "n_iqm": row["n_iqm"],
                     "mean_diff_vs_uniform": row["mean_diff_vs_uniform"],
+                    "prob_improvement": row["prob_improvement"],
                     "ci_low": ci_low,
                     "ci_high": ci_high,
                     "margin": DENSE_MARGIN,

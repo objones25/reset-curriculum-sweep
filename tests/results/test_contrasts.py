@@ -169,6 +169,42 @@ def test_contrast_bh_family_is_per_group_and_round_without_no_signal_pairs():
     assert one_row(rows, a_arm="maze_narrow/ball[p_task=0.5]/rnd")["round"] == 1
 
 
+def test_three_fully_separated_pairs_on_three_seeds_are_all_better():
+    # Each p is exactly 2/20 = 0.1 = q; a family of three must reject like one of two or four.
+    runs = [
+        *walk_runs("random", SEP_LOW),
+        *walk_runs("slope", SEP_HIGH, score_kw=ABS),
+        *walk_runs("rnd", [0.6, 0.7, 0.8]),
+        *walk_runs("success_classifier", [0.5, 0.6, 0.7]),
+    ]
+    rows = contrasts(arm_rounds(runs, None), family="score_vs_random")
+    assert len(rows) == 3
+    for row in rows:
+        assert row["p_perm"] == pytest.approx(0.1)
+        assert row["p_bh"] == pytest.approx(0.1)
+        assert row["verdict"] == "better", row["a_arm"]
+
+
+def test_contrast_with_an_arm_that_is_not_live_is_not_a_claim():
+    # The final leaderboard leaves out arms that are not live; a contrast still measures a
+    # pruned arm's ok seeds, but the verdict is then not a claim.
+    runs = [
+        *walk_runs("slope", SEP_HIGH, score_kw=ABS),
+        *walk_runs("random", SEP_LOW),
+        *walk_runs("slope", SEP_HIGH, score_kw=ABS, task="maze_trap"),
+        *walk_runs("random", SEP_LOW, task="maze_trap"),
+    ]
+    state = state_of(runs, {"maze/walk[p_task=0.5]/random": "pruned"})
+    rows = contrasts(arm_rounds(runs, state), family="score_vs_random")
+    pruned = one_row(rows, group="maze")
+    assert (pruned["verdict"], pruned["evidence"]) == ("better", "claim")
+    assert pruned["statuses"] == "authoritative"
+    assert pruned["b_status"] == "pruned"
+    assert pruned["claim"] is False
+    live = one_row(rows, group="maze_trap")
+    assert (live["verdict"], live["claim"]) == ("better", True)
+
+
 def test_inverted_pairs_by_inner_score_and_kw():
     inv_abs = {"inner": "slope", "inner_kw": {"form": "abs"}}
     inv_signed = {"inner": "slope", "inner_kw": {"form": "signed"}}

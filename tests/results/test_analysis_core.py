@@ -540,6 +540,21 @@ def test_bh_threshold_is_inclusive_at_q():
     assert row["verdict"] == "better"
 
 
+def test_three_fully_separated_arms_on_three_seeds_are_all_better():
+    # Each p is exactly 2/20 = 0.1 = q; a family of three must reject like one of two or four.
+    runs = [
+        *_seeds(UNIFORM, [0.1, 0.2, 0.3]),
+        *_seeds("visited/-", [0.7, 0.8, 0.9]),
+        *_seeds("walk/rnd", [0.6, 0.7, 0.8]),
+        *_seeds("ball/rnd", [0.5, 0.6, 0.7]),
+    ]
+    board = _board(runs)
+    for arm in ("maze/visited/-", "maze/walk/rnd", "maze/ball/rnd"):
+        assert board[arm]["p_perm"] == pytest.approx(0.1)
+        assert board[arm]["p_bh"] == pytest.approx(0.1)
+        assert board[arm]["verdict"] == "better", arm
+
+
 def test_bh_family_is_per_group():
     separated = [0.5, 0.6, 0.7, 0.8, 0.9]
     low = [0.0, 0.1, 0.1, 0.2, 0.1]
