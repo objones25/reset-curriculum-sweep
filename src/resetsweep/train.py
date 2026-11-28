@@ -51,7 +51,13 @@ from resetsweep.sim.batch import BatchSim
 from resetsweep.sim.env import VecEnv
 from resetsweep.sim.rollouts import Rollouts
 from resetsweep.tasks.base import TASKS, Task, reward_max
-from resetsweep.types import Outcomes, RolloutStats, StartStates, StepCounter
+from resetsweep.types import (
+    FailureKind,
+    Outcomes,
+    RolloutStats,
+    StartStates,
+    StepCounter,
+)
 
 TASKS.load("resetsweep.tasks")
 
@@ -140,24 +146,42 @@ def _plain(value: object, path: str) -> object:
 
 @dataclass(frozen=True)
 class RunResult:
-    """Outcome of one run. `ever_succeeded_share` is `1 - never_succeeded_share` from the
-    method's last diagnostics, and NaN for methods without per-IC outcomes (uniform, point,
-    visited): ranking code must treat NaN as "not applicable", not as 0. `reached_reward` and
-    `steps_to_first_reward` come from eval (task-start states): the env-step count at the first
-    eval in which any eval episode had a reward > 0 (final-review I4)."""
+    """Outcome of one run (run result v3; spec sections 4.5 and 6).
+
+    - `failure_kind` is None exactly when `status == "ok"`; a failed result names its kind.
+    - `reached_success` / `steps_to_first_success`: the first eval after step 0 (task-start
+      states) whose success is above 0, and `counter.total` at it. The step-0 eval runs before
+      any training, so a method whose starts already succeed cannot count it.
+    - `success_at_start` is the step-0 eval's success; `best_success` the highest later one.
+      These are reported (the learnability gate reads them), never ranked on.
+    """
 
     arm_id: str
     seed: int
     status: Literal["ok", "failed"]
+    failure_kind: FailureKind | None
     error: str | None
     auc: float
     final_success: float
-    reached_reward: bool
-    steps_to_first_reward: int | None
-    ever_succeeded_share: float
+    reached_success: bool
+    steps_to_first_success: int | None
+    success_at_start: float
+    best_success: float
     env_steps_train: int
     env_steps_extra: dict[str, int]
     wall_s: float
+
+    def __post_init__(self) -> None:
+        if (self.status == "ok") != (self.failure_kind is None):
+            raise ValueError(
+                f"status {self.status!r} with failure_kind {self.failure_kind!r}: an ok "
+                "result has no failure kind and a failed one must name it"
+            )
+        if self.reached_success != (self.steps_to_first_success is not None):
+            raise ValueError(
+                f"reached_success {self.reached_success} with steps_to_first_success "
+                f"{self.steps_to_first_success}: a step is given exactly when success was reached"
+            )
 
 
 # --- score capacity --------------------------------------------------------------------------
@@ -229,7 +253,7 @@ class Rollout:
     outcomes: list[Outcomes]
     next_obs: Tensor
     # () long: counter total at the first reward > 0 in any training (curriculum) episode, or
-    # -1. Logged per iteration only; RunResult uses the eval-based step instead (I4).
+    # -1. Logged per iteration only; RunResult uses the eval-based first success instead (spec section 6).
     first_reward_step: Tensor
 
 
@@ -728,17 +752,17 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
 
     curve_steps: list[int] = []
     curve_success: list[float] = []
-    # RunResult's reached_reward / steps_to_first_reward (final-review I4): the first eval at
-    # which any eval episode (task-start states) reached reward, so curriculum starts near the
-    # goal cannot win the rung-0 tie-break without learning.
-    first_eval_reward: list[int] = []
+    # RunResult's reached_success / steps_to_first_success (spec section 6): the first eval
+    # after step 0 with success > 0. Eval uses task-start states, so curriculum starts near
+    # the goal cannot count, and the step-0 eval, before any training, never counts.
+    first_success: list[int] = []
 
     def evaluate() -> dict[str, float]:
         success, ret, reached = parts.evaluator.run(policy)
         curve_steps.append(counter.total)
         curve_success.append(success)
-        if reached > 0 and not first_eval_reward:
-            first_eval_reward.append(counter.total)
+        if counter.total > 0 and success > 0 and not first_success:
+            first_success.append(counter.total)
         return {
             "eval/success": success,
             "eval/return": ret,
@@ -753,7 +777,6 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
     # Every iteration adds batch_steps train steps, so the budget ends the loop in time.
     max_iters = math.ceil(spec.step_budget / batch_steps) + 1
     it = 0
-    diag: dict[str, float] = {}
     while counter.total < spec.step_budget:
         if it >= max_iters:
             raise RuntimeError(
@@ -798,7 +821,6 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
         )
         ppo_stats = ppo_update(model, parts.opt, batch, spec.ppo)
         data = _iteration_metrics(parts, roll, ppo_stats, update_stats, capacity)
-        diag = {"never_succeeded_share": data["ic/never_succeeded_share"]}
         iter_s = time.perf_counter() - iter_start_s
         data["perf/steps_per_s"] = (counter.total - iter_start_steps) / max(
             iter_s, 1e-9
@@ -811,18 +833,23 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
         sink.log(counter.total, data)
         it += 1
 
-    first = first_eval_reward[0] if first_eval_reward else -1
-    never = diag.get("never_succeeded_share", float("nan"))
+    if curve_steps[0] != 0 or len(curve_steps) < 2:
+        raise RuntimeError(
+            f"evals at {curve_steps}: expected the step-0 eval and at least one after it"
+        )
+    first = first_success[0] if first_success else None
     result = RunResult(
         arm_id=spec.arm_id(),
         seed=spec.seed,
         status="ok",
+        failure_kind=None,
         error=None,
         auc=auc(curve_steps, curve_success, step_budget=spec.step_budget),
         final_success=curve_success[-1],
-        reached_reward=first >= 0,
-        steps_to_first_reward=first if first >= 0 else None,
-        ever_succeeded_share=1.0 - never,
+        reached_success=first is not None,
+        steps_to_first_success=first,
+        success_at_start=curve_success[0],
+        best_success=max(curve_success[1:]),
         env_steps_train=counter.train,
         env_steps_extra=counter.extra,
         wall_s=time.perf_counter() - start_s,
@@ -834,9 +861,10 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
             "status": result.status,
             "auc": result.auc,
             "final_success": result.final_success,
-            "reached_reward": float(result.reached_reward),
-            "steps_to_first_reward": float(first) if first >= 0 else float("nan"),
-            "ever_succeeded_share": result.ever_succeeded_share,
+            "reached_success": float(result.reached_success),
+            "steps_to_first_success": float(first) if first is not None else math.nan,
+            "success_at_start": result.success_at_start,
+            "best_success": result.best_success,
             "env_steps_train": float(result.env_steps_train),
             **{f"env_steps_{k}": float(v) for k, v in result.env_steps_extra.items()},
             "wall_s": result.wall_s,

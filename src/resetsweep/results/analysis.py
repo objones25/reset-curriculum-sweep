@@ -37,8 +37,7 @@ from resetsweep.results.inference import (
 from resetsweep.results.records import RunRecord
 from resetsweep.sweep.report import MIN_COMMON_SEEDS, group_label
 from resetsweep.sweep.scheduler import ANCHOR_METHOD, LIVE_STATUSES
-from resetsweep.sweep.stats import bootstrap_ci, iqm, normalise, rung0_group_keys
-from resetsweep.train import RunResult
+from resetsweep.sweep.stats import bootstrap_ci, iqm, normalise
 
 _log = logging.getLogger(__name__)
 
@@ -286,38 +285,9 @@ def _members(
     return groups
 
 
-def _rung0_result(row: Mapping[str, Any], i: int) -> RunResult:
-    """The i-th ok run as the `RunResult` `stats.rung0_group_keys` ranks (the fields it reads)."""
-    ever = row["ever_succeeded_share_ok"][i]
-    steps = row["steps_to_first_reward_ok"][i]
-    return RunResult(
-        arm_id=row["arm"],
-        seed=row["ok_seeds"][i],
-        status="ok",
-        error=None,
-        auc=row["aucs_ok"][i],
-        final_success=row["finals_ok"][i],
-        reached_reward=row["reached_ok"][i],
-        steps_to_first_reward=steps,
-        ever_succeeded_share=math.nan if ever is None else ever,
-        env_steps_train=0,
-        env_steps_extra={},
-        wall_s=0.0,
-    )
-
-
-def _sort_group(pairs: list[tuple[Row, Mapping[str, Any]]], round: int) -> None:
-    """The report's order: by IQM then label; at round 0 by the scheduler's rung-0 key over
-    the runs behind each arm's IQM."""
-    if round != 0:
-        pairs.sort(key=lambda pair: (-pair[0]["iqm_k"], pair[0]["arm"]))
-        return
-    keys = rung0_group_keys(
-        {e["arm"]: [_rung0_result(m, i) for i in range(e["n_iqm"])] for e, m in pairs}
-    )
-    pairs.sort(key=lambda pair: pair[0]["arm"])
-    # Stable, so the label breaks ties.
-    pairs.sort(key=lambda pair: keys[pair[0]["arm"]], reverse=True)
+def _sort_group(pairs: list[tuple[Row, Mapping[str, Any]]]) -> None:
+    """The report's order at every round: by IQM descending, then label."""
+    pairs.sort(key=lambda pair: (-pair[0]["iqm_k"], pair[0]["arm"]))
 
 
 def _compare_with_uniform(
@@ -462,7 +432,7 @@ def _group_board(
     compared = [e["k"] for e, _ in pairs if not (anchors and e is anchors[0][0])]
     if max(compared or [e["k"] for e, _ in pairs]) < MIN_COMMON_SEEDS:
         flags.append(FLAG_INSUFFICIENT_SEEDS)
-    _sort_group(pairs, round)
+    _sort_group(pairs)
     entries = [e for e, _ in pairs]
     for rank, e in enumerate(entries, start=1):
         e["rank"] = rank

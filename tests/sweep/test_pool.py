@@ -19,6 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from result_factory import make_result
 
 from resetsweep.metrics import NullSink
 from resetsweep.ppo.update import START_CONFIG
@@ -31,6 +32,7 @@ from resetsweep.sweep.pool import (
 )
 from resetsweep.sweep.scheduler import Job
 from resetsweep.train import RunResult, RunSpec, run
+from resetsweep.types import NonFiniteError
 
 ARM = arm_space("rung0")[0]
 POLL_LIMIT_S = 120.0  # a spawn child imports torch and warp: a few seconds each
@@ -56,16 +58,13 @@ def _job(seed: int = 0) -> Job:
 
 
 def _ok_result(spec: RunSpec) -> RunResult:
-    return RunResult(
+    return make_result(
         arm_id=spec.arm_id(),
         seed=spec.seed,
-        status="ok",
-        error=None,
         auc=0.25,
         final_success=0.5,
-        reached_reward=True,
-        steps_to_first_reward=40,
-        ever_succeeded_share=0.75,
+        reached_success=True,
+        steps_to_first_success=40,
         env_steps_train=spec.step_budget,
         env_steps_extra={"walk": 0},
         wall_s=0.01,
@@ -78,6 +77,16 @@ def ok_runner(spec: RunSpec) -> RunResult:
 
 def raising_runner(spec: RunSpec) -> RunResult:
     raise FloatingPointError(f"NaN loss in seed {spec.seed}")
+
+
+def value_error_runner(spec: RunSpec) -> RunResult:
+    del spec
+    raise ValueError("boom")
+
+
+def non_finite_runner(spec: RunSpec) -> RunResult:
+    del spec
+    raise NonFiniteError({"what": "obs", "iteration": 7, "env_steps": 100})
 
 
 def sigkill_runner(spec: RunSpec) -> RunResult:
@@ -146,7 +155,27 @@ def test_worker_crash_returns_failed_result() -> None:
 
     assert (result.status, result.arm_id, result.seed) == ("failed", spec.arm_id(), 3)
     assert result.error == "FloatingPointError('NaN loss in seed 3')"
+    assert result.failure_kind == "training"
     assert math.isnan(result.auc)
+
+
+def test_a_runner_raising_value_error_is_a_training_failure() -> None:
+    with WorkerPool(n_workers=1, device="cpu", runner=value_error_runner) as pool:
+        pool.submit(_job(), _spec(), timeout_s=POLL_LIMIT_S)
+        (result,) = _poll_until(pool, 1)
+
+    assert (result.status, result.failure_kind) == ("failed", "training")
+    assert result.error == "ValueError('boom')"
+
+
+def test_a_runner_raising_non_finite_error_is_a_non_finite_failure() -> None:
+    with WorkerPool(n_workers=1, device="cpu", runner=non_finite_runner) as pool:
+        pool.submit(_job(), _spec(), timeout_s=POLL_LIMIT_S)
+        (result,) = _poll_until(pool, 1)
+
+    assert (result.status, result.failure_kind) == ("failed", "non_finite")
+    assert result.error is not None
+    assert "non-finite obs at iteration 7 (env step 100)" in result.error
 
 
 def test_worker_killed_by_signal_returns_failed_result() -> None:
@@ -157,6 +186,7 @@ def test_worker_killed_by_signal_returns_failed_result() -> None:
 
     assert result.status == "failed"
     assert result.error == "worker died without a result: exit code -9 (SIGKILL)"
+    assert result.failure_kind == "worker_died"
 
 
 def test_worker_over_timeout_is_killed_and_failed() -> None:
@@ -167,6 +197,7 @@ def test_worker_over_timeout_is_killed_and_failed() -> None:
 
     assert result.status == "failed"
     assert result.error == "timed out after 0.5 s; worker killed"
+    assert result.failure_kind == "timeout"
 
 
 def test_kill_stops_worker_without_a_result() -> None:
@@ -187,6 +218,7 @@ def test_result_for_another_spec_is_failed() -> None:
     assert result.error is not None and result.error.startswith(
         "runner returned a result for arm_id 0000000000000000 seed 0"
     )
+    assert result.failure_kind == "training"
 
 
 def test_submit_rejects_when_full() -> None:
@@ -223,7 +255,7 @@ def test_constructor_rejects_zero_workers() -> None:
 def test_failed_result_has_nan_scores_and_given_error() -> None:
     spec = _spec(seed=2)
 
-    result = failed_result(spec, "boom", wall_s=1.5)
+    result = failed_result(spec, "boom", kind="training", wall_s=1.5)
 
     assert (result.arm_id, result.seed, result.status, result.error, result.wall_s) == (
         spec.arm_id(),
@@ -232,7 +264,9 @@ def test_failed_result_has_nan_scores_and_given_error() -> None:
         "boom",
         1.5,
     )
+    assert result.failure_kind == "training"
     assert math.isnan(result.final_success)
+    assert (result.reached_success, result.steps_to_first_success) == (False, None)
 
 
 def test_run_log_path_names_arm_id_and_seed(tmp_path: Path) -> None:
@@ -350,6 +384,7 @@ def test_job_without_progress_for_hang_s_is_killed_and_failed(tmp_path: Path) ->
 
     assert result.status == "failed"
     assert result.error is not None and "no progress for 100" in result.error
+    assert result.failure_kind == "hang"
 
 
 def test_progress_does_not_lift_the_absolute_ceiling(tmp_path: Path) -> None:

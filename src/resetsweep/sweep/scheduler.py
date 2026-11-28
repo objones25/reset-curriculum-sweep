@@ -41,11 +41,11 @@ Decisions (all binding rulings unless marked "ours"):
   the group's non-failed arms at that rung; 1.0, the AUC range, if fewer than 2 have results).
   An arm with no result yet (n = 0, e.g. a rung-1 expansion) has UCB +inf and LCB -inf: it is
   explored first and can be neither pruned nor the leader until it has a result.
-- Rung 0: the "mean" is the `rung0_group_keys` order (NaN ever-succeeded share neutral)
-  rank-transformed to [0, 1] within the group (ties
-  share the average rank). Every arm has one seed there, so the spread term is the same for
-  all arms and UCB order equals rank order; rung 0 only uses it to rank promotions, and
-  pruning starts at rung 1.
+- Rung 0: the "mean" is each arm's mean ok AUC (`selection.mean_score`, spec section 4.3),
+  rank-transformed to [0, 1] within the group (ties share the average rank). Nothing else
+  (reaching success, how early) enters it. Every arm has one seed there, so the spread term
+  is the same for all arms and UCB order equals rank order; rung 0 only uses it to rank
+  promotions, and pruning starts at rung 1.
 - Promotion out of rung r for a group happens once the rung is finished for that group (no job
   running at that rung, no live arm with a pending seed). Out of rung >= 1 it also waits until
   every group with rung-0 arms has promoted out of rung 0, because rung-1 expansions keep
@@ -85,7 +85,9 @@ Decisions (all binding rulings unless marked "ours"):
   saved; `load` applies any logged result the snapshot missed (a crash between the two
   writes), then hands the in-flight jobs back first from `next_jobs`. A last line that does
   not parse and is beyond what the state applied is a torn append: it is truncated with a
-  warning and its job is resubmitted; any other bad line raises. After each `os.replace`
+  warning and its job is resubmitted; any other bad line raises. A row whose fields are not
+  those of the current `RunResult` (one written before run result v3) raises
+  `StaleResultError`, wherever it is, and is never truncated. After each `os.replace`
   the directory is fsynced so the rename itself survives a power loss.
 - Bounds. `promotions` runs at most `_MAX_PROMOTION_PASSES` (1000) passes and raises
   `RuntimeError` beyond that; each pass closes at least one (group, rung) and a sweep has a
@@ -111,7 +113,8 @@ import numpy as np
 
 from resetsweep.ppo.update import PPOConfig
 from resetsweep.sweep.arms import SPARSE_TASKS, Arm, Kw, arm_space
-from resetsweep.sweep.stats import iqm, rung0_group_keys
+from resetsweep.sweep.selection import mean_score
+from resetsweep.sweep.stats import iqm
 from resetsweep.train import RunResult, RunSpec
 
 _log = logging.getLogger(__name__)
@@ -132,7 +135,19 @@ _STATE_VERSION: Final = 2
 _NO_RESULTS_SD: Final = 1.0  # the AUC range
 # Each pass closes at least one (group, rung); there are a few dozen groups and 3 rungs.
 _MAX_PROMOTION_PASSES: Final = 1000
-_FLOAT_RESULT_FIELDS: Final = ("auc", "final_success", "ever_succeeded_share", "wall_s")
+# Floats a failed result holds as NaN; JSON has none, so they are written as null.
+_FLOAT_RESULT_FIELDS: Final = (
+    "auc",
+    "final_success",
+    "success_at_start",
+    "best_success",
+    "wall_s",
+)
+_RESULT_FIELDS: Final = frozenset(f.name for f in dataclasses.fields(RunResult))
+
+
+class StaleResultError(ValueError):
+    """A results.jsonl row whose fields are not those of the current `RunResult`."""
 
 
 class ConflictingResultError(ValueError):
@@ -468,7 +483,7 @@ class Scheduler:
 
     def bounds(self, arm: Arm) -> tuple[float, float] | None:
         """(LCB, UCB) the scheduler uses for `arm` on its current rung (+-inf without results);
-        None at rung 0, where arms are ranked by `rung0_key`, and for a stopped arm."""
+        None at rung 0, where arms are ranked by mean AUC alone, and for a stopped arm."""
         i = self._index[arm]
         if self._states[i].rung == 0 or not self._is_live(i):
             return None
@@ -613,7 +628,12 @@ class Scheduler:
         return jobs
 
     def _rung0_ranks(self, members: Sequence[int]) -> dict[int, float]:
-        keys = rung0_group_keys({i: self._rung_results(i, 0) for i in members})
+        keys = {
+            i: mean_score(
+                {r.seed: r.auc for r in self._rung_results(i, 0) if r.status == "ok"}
+            )
+            for i in members
+        }
         m = len(keys)
         ranks: dict[int, float] = {}
         for i, key in keys.items():
@@ -825,6 +845,9 @@ class Scheduler:
         for n, line in enumerate(lines, start=1):
             try:
                 result = _result_from_json(json.loads(line))
+            except StaleResultError as e:
+                # A whole row of another format, not a torn append: never truncate it.
+                raise StaleResultError(f"{path} line {n}: {e}") from e
             except (json.JSONDecodeError, KeyError, TypeError) as e:
                 if n == len(lines) and n > n_applied:
                     self._truncate_torn_tail(path, keep=lines[:-1], error=e)
@@ -902,8 +925,7 @@ def _arm_from_json(row: dict[str, Any]) -> Arm:
 
 
 def _result_to_json(result: RunResult) -> dict[str, Any]:
-    # JSON has no NaN: write null, read back as math.nan (ever_succeeded_share is NaN for
-    # methods without per-IC outcomes).
+    # JSON has no NaN: write null, read back as math.nan (a failed result's scores are NaN).
     out = dataclasses.asdict(result)
     for name in _FLOAT_RESULT_FIELDS:
         if not math.isfinite(out[name]):
@@ -911,7 +933,18 @@ def _result_to_json(result: RunResult) -> dict[str, Any]:
     return out
 
 
-def _result_from_json(row: dict[str, Any]) -> RunResult:
+def _result_from_json(row: object) -> RunResult:
+    """A results.jsonl row as a RunResult. A row with other fields, such as one written
+    before run result v3 (`reached_reward`, `ever_succeeded_share`, no `failure_kind`), is
+    refused with `StaleResultError`, never read as something else."""
+    if not isinstance(row, dict):
+        raise TypeError(f"result row is a {type(row).__name__}, not an object")
+    if row.keys() != _RESULT_FIELDS:
+        raise StaleResultError(
+            f"result row does not match run result v3: missing "
+            f"{sorted(_RESULT_FIELDS - row.keys())}, unknown {sorted(row.keys() - _RESULT_FIELDS)}; "
+            "results written before run result v3 cannot be resumed"
+        )
     fields = dict(row)
     for name in _FLOAT_RESULT_FIELDS:
         if fields[name] is None:

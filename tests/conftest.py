@@ -1,13 +1,24 @@
 import random
+from collections.abc import Callable
 
 import numpy as np
 import pytest
+from result_factory import make_result as _make_result
+
+from resetsweep.train import RunResult
 
 
 @pytest.fixture(autouse=True)
 def _seed_everything() -> None:
     random.seed(0)
     np.random.seed(0)
+
+
+@pytest.fixture
+def make_result() -> Callable[..., RunResult]:
+    """`make_result(arm_id="a", seed=0, auc=0.0, status="ok", **overrides)`: see
+    `tests/result_factory.py`."""
+    return _make_result
 
 
 def pytest_collection_modifyitems(

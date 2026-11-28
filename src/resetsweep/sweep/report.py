@@ -8,8 +8,8 @@ Rules:
   the final rung has an equal-seed ranking (>= 2 common ok seeds) when the sweep stops, the
   report ranks at the highest rung where some group has one, else at rung 0. It then says
   "provisional: ranked at rung k, final rung not reached" in report.md, report.json
-  (`provisional`) and the W&B summary. At rung 0 (one seed per arm) arms are ordered by
-  `stats.rung0_group_keys`, the scheduler's own rung-0 order; elsewhere by IQM AUC.
+  (`provisional`) and the W&B summary. At every rung, rows are ordered by IQM AUC descending,
+  then label (spec section 4.3: reaching success is reported, never ranked on).
 - Equal seeds (spec section 6; controller ruling, fix round 1): a sweep stopped by the budget
   mid-rung leaves arms with different seed counts. Each group is ranked on its common seed
   count k = the fewest ok seeds among its ranked arms, using each arm's first k ok seeds in
@@ -56,7 +56,7 @@ from resetsweep.sweep.scheduler import (
     GroupKey,
     group_of,
 )
-from resetsweep.sweep.stats import bootstrap_ci, iqm, normalise, rung0_group_keys
+from resetsweep.sweep.stats import bootstrap_ci, iqm, normalise
 from resetsweep.train import RunResult
 
 _log = logging.getLogger(__name__)
@@ -405,14 +405,7 @@ def build_report(
         tick()
         k = min(len(_ok_aucs(results)) for _, results in members)
         common[group] = k
-        rows = [_arm_row(st, results, rung, k) for st, results in members]
-        if rung == 0:
-            keys = rung0_group_keys(
-                {st.arm.label(): _first_ok(results, k) for st, results in members}
-            )
-            for r in rows:
-                r["rung0_order"] = keys[r["label"]]
-        by_group[group] = rows
+        by_group[group] = [_arm_row(st, results, rung, k) for st, results in members]
 
     flagged = set(source.anchorless_groups())
     groups: list[dict[str, Any]] = []
@@ -425,13 +418,7 @@ def build_report(
         if not anchored:
             anchorless.append(group)
         scaled = _normalise_group(rows, anchored)
-        if rung == 0:
-            rows.sort(key=lambda r: r["label"])
-            rows.sort(
-                key=lambda r: r.pop("rung0_order"), reverse=True
-            )  # stable: label breaks ties
-        else:
-            rows.sort(key=lambda r: (-r["iqm_auc"], r["label"]))
+        rows.sort(key=lambda r: (-r["iqm_auc"], r["label"]))
         if scaled:
             for r in rows:
                 scores.setdefault(r["config"], []).append(r["normalised"])

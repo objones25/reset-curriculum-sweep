@@ -1,5 +1,6 @@
 import dataclasses
 import math
+from collections.abc import Callable
 from types import MappingProxyType
 from typing import Any
 
@@ -106,6 +107,11 @@ class _Recorder:
 
     def logged_keys(self) -> set[str]:
         return {k for _, d in self.logs for k in d}
+
+    @property
+    def summary_data(self) -> dict[str, float | str]:
+        (only,) = self.summaries
+        return only
 
 
 # --- RunSpec --------------------------------------------------------------------------------
@@ -476,51 +482,7 @@ def test_run_logs_side_model_cost() -> None:
     assert "side/wall_ms_per_update" in sink.logged_keys()
 
 
-def test_run_reports_ever_succeeded_share_for_ic_methods() -> None:
-    torch.manual_seed(0)
-
-    result = run(_spec(method="walk", method_kw={"R": 2}, score="random"), _Recorder())
-
-    assert result.ever_succeeded_share == pytest.approx(0.0, abs=0)
-
-
-def test_run_reports_nan_ever_succeeded_share_without_ics() -> None:
-    torch.manual_seed(0)
-
-    sink = _Recorder()
-    result = run(_spec(), sink)
-
-    assert math.isnan(result.ever_succeeded_share)
-    # Final-review I4: reached_reward now comes from eval. Here the trained policy swings an
-    # eval episode through upright (eval/return 0.30 at step 128), so it is True; that it
-    # matches the eval log is checked in the first-reward tests below.
-    evals = [
-        d["eval/reached_reward"] for _, d in sink.logs if "eval/reached_reward" in d
-    ]
-    assert result.reached_reward is any(share > 0 for share in evals)
-
-
-def test_first_reward_step_is_the_first_eval_where_an_eval_episode_reached_reward() -> (
-    None
-):
-    # Final-review I4: from eval (task-start states), not from curriculum episodes.
-    torch.manual_seed(0)
-    sink = _Recorder()
-
-    result = run(_spec(task="pendulum_dense"), sink)
-
-    evals = [
-        (step, d["eval/reached_reward"])
-        for step, d in sink.logs
-        if "eval/reached_reward" in d
-    ]
-    first_hit = next(step for step, share in evals if share > 0)
-    assert result.reached_reward is True
-    assert result.steps_to_first_reward == first_hit
-    assert all(share == 0 for step, share in evals if step < first_hit)
-
-
-def test_reached_reward_ignores_rewards_from_curriculum_starts(
+def test_reached_success_ignores_rewards_from_curriculum_starts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Every training episode starts upright (point at a patched canonical start), so the
@@ -541,8 +503,118 @@ def test_reached_reward_ignores_rewards_from_curriculum_starts(
     result = run(_spec(method="point"), sink)
 
     assert max(d.get("train/curriculum_return", 0.0) for _, d in sink.logs) > 0
-    assert result.reached_reward is False
-    assert result.steps_to_first_reward is None
+    assert result.reached_success is False
+    assert result.steps_to_first_success is None
+
+
+# --- first success (spec section 6) -------------------------------------------------------------
+
+Triple = tuple[
+    float, float, float
+]  # (success, return, reached), what Evaluator.run returns
+
+
+def _run_scripted(
+    monkeypatch: pytest.MonkeyPatch, script: list[Triple]
+) -> tuple[train.RunResult, list[int]]:
+    """Run `_spec()` with each eval returning the next triple of `script` (the last one
+    repeated). Returns the result and `counter.total` at each eval, from the eval/success rows."""
+    calls = iter(range(10_000))
+
+    def scripted(self: Evaluator, policy: object) -> Triple:
+        del self, policy
+        return script[min(next(calls), len(script) - 1)]
+
+    monkeypatch.setattr(train.Evaluator, "run", scripted)
+    sink = _Recorder()
+    result = run(_spec(), sink)
+    steps = [step for step, d in sink.logs if "eval/success" in d]
+    assert len(steps) >= len(script), steps  # the scenario reached every scripted eval
+    return result, steps
+
+
+def test_first_success_ignores_the_step0_eval(monkeypatch: pytest.MonkeyPatch) -> None:
+    result, steps = _run_scripted(
+        monkeypatch, [(0.5, 0, 1.0), (0.0, 0, 0.0), (0.3, 0, 1.0)]
+    )
+
+    assert steps[0] == 0
+    assert result.reached_success is True and result.steps_to_first_success == steps[2]
+    assert (result.success_at_start, result.best_success) == (0.5, 0.3)
+
+
+def test_success_only_at_step0_is_not_reaching_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, _ = _run_scripted(monkeypatch, [(0.5, 0, 1.0), (0.0, 0, 0.0)])
+
+    assert (result.reached_success, result.steps_to_first_success) == (False, None)
+    assert (result.success_at_start, result.best_success) == (0.5, 0.0)
+
+
+def test_reward_without_success_is_not_reaching_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, _ = _run_scripted(monkeypatch, [(0.0, 5.0, 1.0)])
+
+    assert result.reached_success is False
+    assert result.steps_to_first_success is None
+
+
+def test_eval_still_logs_reached_reward(monkeypatch: pytest.MonkeyPatch) -> None:
+    script: list[Triple] = [(0.0, 5.0, 1.0)]
+    calls = iter(range(10_000))
+    monkeypatch.setattr(
+        train.Evaluator, "run", lambda self, policy: script[min(next(calls), 0)]
+    )
+    sink = _Recorder()
+
+    run(_spec(), sink)
+
+    reached = [d["eval/reached_reward"] for _, d in sink.logs if "eval/success" in d]
+    assert reached and all(v == 1.0 for v in reached)
+
+
+def test_summary_uses_the_new_keys() -> None:
+    torch.manual_seed(0)
+    sink = _Recorder()
+
+    result = run(_spec(), sink)
+
+    new = {
+        "reached_success",
+        "steps_to_first_success",
+        "success_at_start",
+        "best_success",
+    }
+    assert new <= sink.summary_data.keys()
+    assert (
+        not {
+            "reached_reward",
+            "steps_to_first_reward",
+            "ever_succeeded_share",
+        }
+        & sink.summary_data.keys()
+    )
+    assert sink.summary_data["best_success"] == pytest.approx(result.best_success)
+    assert sink.summary_data["success_at_start"] == pytest.approx(
+        result.success_at_start
+    )
+
+
+def test_ok_result_must_have_no_failure_kind(make_result: Callable[..., Any]) -> None:
+    with pytest.raises(ValueError):
+        make_result(status="ok", failure_kind="training")
+    with pytest.raises(ValueError):
+        make_result(status="failed", failure_kind=None, error="x")
+
+
+def test_a_failed_result_with_a_kind_is_accepted(
+    make_result: Callable[..., Any],
+) -> None:
+    result = make_result(status="failed", failure_kind="timeout", error="timed out")
+
+    assert (result.status, result.failure_kind) == ("failed", "timeout")
 
 
 def test_run_logs_update_stats_and_diagnostics_that_share_a_key(

@@ -20,17 +20,19 @@ and checks that no W&B sink is still open; a leaked one ends the worker, which i
 
 Outcomes, all of which end as exactly one `RunResult` from `poll` (except `kill`):
 - the runner returns: its result, checked to belong to the submitted spec;
-- the runner raises: ``RunResult(status="failed", error=repr(exc))``. On CPU the worker
-  stays up for the next job. On CUDA (`recycle_on_error`, default: the device is CUDA) the
-  worker is replaced, since the exception may have left a sticky error in its CUDA context;
-- the worker dies without a result (signal, OOM kill, segfault, `os._exit`): failed, with the
-  exit code and signal name; the slot gets a new worker;
+- the runner raises: ``RunResult(status="failed", error=repr(exc))`` of kind `training`, or
+  of kind `non_finite` for a `NonFiniteError`, whose error is ``str(exc)`` (the guard's
+  diagnosis). On CPU the worker stays up for the next job. On CUDA (`recycle_on_error`,
+  default: the device is CUDA) the worker is replaced, since the exception may have left a
+  sticky error in its CUDA context;
+- the worker dies without a result (signal, OOM kill, segfault, `os._exit`): failed
+  (`worker_died`), with the exit code and signal name; the slot gets a new worker;
 - the job passes its `timeout_s` (the absolute ceiling, from submit): the worker is killed,
-  failed "timed out ...", and the slot gets a new worker;
+  failed "timed out ..." (`timeout`), and the slot gets a new worker;
 - hang guard (final-review I5): with `heartbeat` and `hang_s`, the job is also killed, failed
-  "no progress for ...", once the heartbeat file's mtime has not changed for `hang_s` of the
-  pool's clock (the pool notes the time it sees each new mtime, so file and pool clocks are
-  never compared; a missing file counts as no progress since submit). `train_job` touches
+  "no progress for ..." (`hang`), once the heartbeat file's mtime has not changed for
+  `hang_s` of the pool's clock (the pool notes the time it sees each new mtime, so file and
+  pool clocks are never compared; a missing file counts as no progress since submit). `train_job` touches
   the file on every metrics log (`HeartbeatSink`), once per PPO iteration and at each eval;
 - `kill(job)`: the worker is killed, the slot gets a new worker, and no result is produced;
   the caller decides what to report (the sweep loop reports a failed result for a job whose
@@ -87,6 +89,7 @@ from resetsweep.metrics import (
 )
 from resetsweep.sweep.scheduler import Job
 from resetsweep.train import RunResult, RunSpec, run
+from resetsweep.types import FailureKind, NonFiniteError
 
 _log = logging.getLogger(__name__)
 
@@ -164,20 +167,24 @@ class HeartbeatSink:
         self._inner.close()
 
 
-def failed_result(spec: RunSpec, error: str, *, wall_s: float) -> RunResult:
-    """A failed RunResult for `spec`: NaN scores, no reward reached, no steps recorded."""
+def failed_result(
+    spec: RunSpec, error: str, *, kind: FailureKind, wall_s: float
+) -> RunResult:
+    """A failed RunResult of `kind` for `spec`: NaN scores, no success reached, no steps."""
     if not error:
         raise ValueError("error text must not be empty")
     return RunResult(
         arm_id=spec.arm_id(),
         seed=spec.seed,
         status="failed",
+        failure_kind=kind,
         error=error[:_ERROR_MAX_CHARS],
         auc=math.nan,
         final_success=math.nan,
-        reached_reward=False,
-        steps_to_first_reward=None,
-        ever_succeeded_share=math.nan,
+        reached_success=False,
+        steps_to_first_success=None,
+        success_at_start=math.nan,
+        best_success=math.nan,
         env_steps_train=0,
         env_steps_extra={},
         wall_s=wall_s,
@@ -230,7 +237,8 @@ def _between_jobs() -> None:
 
 def _worker_main(conn: Connection, warm_up: Callable[[], None]) -> None:
     """Worker process body: warm up, send ("ready",), then for each ("job", runner, spec)
-    send ("ok", result) or ("err", repr(exc)), until ("exit",) or the pool's end closes."""
+    send ("ok", result) or ("err", text, kind) (`_raised`), until ("exit",) or the pool's end
+    closes."""
     os.setsid()  # lead a new process group, so the pool can kill everything the worker starts
     warm_up()
     conn.send(("ready",))
@@ -245,14 +253,27 @@ def _worker_main(conn: Connection, warm_up: Callable[[], None]) -> None:
             return
         _, runner, spec = message
         try:
-            reply: tuple[str, object] = ("ok", runner(spec))
+            reply: tuple[object, ...] = ("ok", runner(spec))
         except Exception as e:
             logging.getLogger(__name__).exception(
                 "job %s seed %d failed", spec.arm_id(), spec.seed
             )
-            reply = ("err", repr(e))
+            reply = ("err", *_raised(e))
         conn.send(reply)
         _between_jobs()
+
+
+_RAISED_KINDS: Final[dict[object, FailureKind]] = {
+    "training": "training",
+    "non_finite": "non_finite",
+}
+
+
+def _raised(exc: Exception) -> tuple[str, FailureKind]:
+    """The error text and failure kind of an exception the runner raised."""
+    if isinstance(exc, NonFiniteError):
+        return str(exc), "non_finite"
+    return repr(exc), "training"
 
 
 def _exit_text(exitcode: int | None) -> str:
@@ -612,7 +633,10 @@ class WorkerPool:
         )
         self._on_death(r.slot, "busy")
         return failed_result(
-            r.spec, f"worker died without a result: {reason}", wall_s=elapsed
+            r.spec,
+            f"worker died without a result: {reason}",
+            kind="worker_died",
+            wall_s=elapsed,
         )
 
     def _collect(self, r: _Running) -> RunResult | None:
@@ -638,7 +662,7 @@ class WorkerPool:
                     r.spec.seed,
                 )
                 self._replace(r.slot)
-            return self._checked(r, kind, payload[0] if payload else None, elapsed)
+            return self._checked(r, kind, tuple(payload), elapsed)
         if exited:
             return self._died(r, elapsed, None)
         if elapsed >= r.timeout_s:
@@ -652,6 +676,7 @@ class WorkerPool:
             return failed_result(
                 r.spec,
                 f"timed out after {r.timeout_s} s; worker killed",
+                kind="timeout",
                 wall_s=elapsed,
             )
         if r.hang_s is not None:
@@ -669,27 +694,40 @@ class WorkerPool:
                 return failed_result(
                     r.spec,
                     f"no progress for {r.hang_s:g} s (heartbeat {r.heartbeat}); worker killed",
+                    kind="hang",
                     wall_s=elapsed,
                 )
         return None
 
     def _checked(
-        self, r: _Running, kind: object, payload: object, elapsed: float
+        self, r: _Running, kind: object, payload: tuple[object, ...], elapsed: float
     ) -> RunResult:
         if kind == "err":
-            return failed_result(r.spec, str(payload), wall_s=elapsed)
-        if kind != "ok" or not isinstance(payload, RunResult):
-            return failed_result(
-                r.spec, f"worker sent an unknown message {kind!r}", wall_s=elapsed
-            )
-        if (payload.arm_id, payload.seed) != (r.arm_id, r.spec.seed):
+            text, sent = payload
+            failure = _RAISED_KINDS.get(sent)
+            if failure is None:
+                raise AssertionError(f"worker sent failure kind {sent!r}")
+            return failed_result(r.spec, str(text), kind=failure, wall_s=elapsed)
+        result = payload[0] if len(payload) == 1 else None
+        if kind != "ok" or not isinstance(result, RunResult):
+            # The worker broke the pipe protocol: a worker fault, not the run's.
             return failed_result(
                 r.spec,
-                f"runner returned a result for arm_id {payload.arm_id} seed {payload.seed}, "
-                f"expected {r.arm_id} seed {r.spec.seed}",
+                f"worker sent an unknown message {kind!r}",
+                kind="worker_died",
                 wall_s=elapsed,
             )
-        return payload
+        if (result.arm_id, result.seed) != (r.arm_id, r.spec.seed):
+            # The run's own code returned a result for another spec: deterministic, so the
+            # same seed would fail again; it counts as the run's failure.
+            return failed_result(
+                r.spec,
+                f"runner returned a result for arm_id {result.arm_id} seed {result.seed}, "
+                f"expected {r.arm_id} seed {r.spec.seed}",
+                kind="training",
+                wall_s=elapsed,
+            )
+        return result
 
     def _stop(self, slot: _Slot, *, expect_exit: bool) -> None:
         """Make sure `slot`'s worker and its process group are gone and its pipe is closed

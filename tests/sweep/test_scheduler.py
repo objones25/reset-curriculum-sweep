@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from result_factory import make_result
 
 from resetsweep.ppo.update import START_CONFIG
 from resetsweep.sweep.arms import Arm, arm_space
@@ -32,6 +33,7 @@ from resetsweep.sweep.scheduler import (
     Job,
     RunDefaults,
     Scheduler,
+    StaleResultError,
     group_of,
     spec_for,
     ucb_bounds,
@@ -80,18 +82,14 @@ def _new(tmp_path: Path, arms: list[Arm], **kw: object) -> Scheduler:
 
 
 def _result(job: Job, auc: float, *, status: str = "ok") -> RunResult:
-    return RunResult(
+    return make_result(
         arm_id=_arm_id(job.arm, job.step_budget),
         seed=job.seed,
-        status=status,  # type: ignore[arg-type]
-        error=None if status == "ok" else "CUDA OOM",
         auc=auc,
+        status=status,
+        error=None if status == "ok" else "CUDA OOM",
         final_success=auc,
-        reached_reward=False,
-        steps_to_first_reward=None,
-        ever_succeeded_share=math.nan,  # one object, so results compare equal (nan is nan)
         env_steps_train=job.step_budget,
-        env_steps_extra={},
         wall_s=1.0,
     )
 
@@ -746,6 +744,46 @@ def test_load_rejects_torn_line_the_state_already_applied(tmp_path: Path) -> Non
         Scheduler.load(tmp_path, arm_id_of=_arm_id)
 
 
+def _as_v2_row(line: str) -> str:
+    """A results.jsonl line as the run result before v3 wrote it."""
+    row = json.loads(line)
+    for name in ("failure_kind", "success_at_start", "best_success"):
+        del row[name]
+    row["reached_reward"] = row.pop("reached_success")
+    row["steps_to_first_reward"] = row.pop("steps_to_first_success")
+    row["ever_succeeded_share"] = None
+    return json.dumps(row) + "\n"
+
+
+def test_load_refuses_a_result_row_written_before_v3(tmp_path: Path) -> None:
+    s = _new(tmp_path, SMALL_A)
+    s.report(_result(s.next_jobs(1)[0], 0.4))
+    log = tmp_path / "results.jsonl"
+    log.write_text(_as_v2_row(log.read_text()))
+
+    with pytest.raises(StaleResultError, match=r"results\.jsonl line 1: .*v3"):
+        Scheduler.load(tmp_path, arm_id_of=_arm_id)
+
+
+def test_a_last_row_written_before_v3_is_refused_not_truncated_as_torn(
+    tmp_path: Path,
+) -> None:
+    # The last line is beyond what the state applied, where a torn append is truncated: a
+    # whole row of the old format must not be mistaken for one and deleted.
+    s = _new(tmp_path, SMALL_A)
+    jobs = s.next_jobs(2)
+    before = (tmp_path / "scheduler.json").read_bytes()
+    s.report(_result(jobs[0], 0.7))
+    (tmp_path / "scheduler.json").write_bytes(before)
+    log = tmp_path / "results.jsonl"
+    old = _as_v2_row(log.read_text())
+    log.write_text(old)
+
+    with pytest.raises(StaleResultError, match=r"line 1: .*reached_reward"):
+        Scheduler.load(tmp_path, arm_id_of=_arm_id)
+    assert log.read_text() == old
+
+
 def test_save_fsyncs_the_state_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1236,21 +1274,64 @@ def test_final_expansion_survives_save_and_load(tmp_path: Path) -> None:
     assert {(st.arm, st.rung, st.status) for st in loaded.states()} == before
 
 
-def test_rung0_nan_ever_succeeded_is_neutral_not_worst(tmp_path: Path) -> None:
-    # Final-review I4. All AUCs 0, no reward. walk has ever_succeeded_share 0.9; visited has
-    # none (NaN). The component is dropped for the group, so visited and walk tie, and the
-    # tie goes to arm order: visited (listed first) takes the single quota place
-    # (ceil(2 non-protected / 3) = 1). Under "NaN ranks worst" walk would win.
-    s = _new(tmp_path, [UNIFORM_A, POINT_A, V00_A, WALK_A])
-    for job in s.next_jobs(100):
-        result = _result(job, 0.0)
-        if job.arm == WALK_A:
-            result = replace(result, ever_succeeded_share=0.9)
-        s.report(result)
-    s.promotions()
+BALL_A = _arm(TASK_A, "ball[p_task=0.5]/rnd")
+GEN_A = _arm(TASK_A, "genetic[p_task=0.5]/rnd")
 
-    assert s.state(V00_A).status == "promoted"
-    assert s.state(WALK_A).status == "pruned"
+
+def test_rung0_ranks_on_mean_auc_and_nothing_else(
+    tmp_path: Path, make_result: Callable[..., RunResult]
+) -> None:
+    # 3 non-protected arms, quota 1. BALL_A reached success, and early; WALK_A has the higher AUC.
+    s = _new(tmp_path, [UNIFORM_A, POINT_A, WALK_A, BALL_A, GEN_A])
+    for job in s.next_jobs(100):
+        early = job.arm == BALL_A
+        s.report(
+            make_result(
+                arm_id=_arm_id(job.arm, job.step_budget),
+                seed=job.seed,
+                auc={WALK_A: 0.2, BALL_A: 0.1}.get(job.arm, 0.0),
+                reached_success=early,
+                steps_to_first_success=1 if early else None,
+            )
+        )
+    s.promotions()
+    assert s.state(WALK_A).rung == 1 and s.state(BALL_A).status == "pruned"
+
+
+def _rung0_winner_at_equal_auc(
+    state_dir: Path, make_result: Callable[..., RunResult], *, reached: Arm
+) -> Arm:
+    """WALK_A, BALL_A and GEN_A all at AUC 0.1 (quota 1); only `reached` reached success,
+    early, at the step-0-free first success. Returns the one promoted arm."""
+    s = _new(state_dir, [UNIFORM_A, POINT_A, WALK_A, BALL_A, GEN_A])
+    for job in s.next_jobs(100):
+        hit = job.arm == reached
+        s.report(
+            make_result(
+                arm_id=_arm_id(job.arm, job.step_budget),
+                seed=job.seed,
+                auc=0.1,
+                reached_success=hit,
+                steps_to_first_success=1 if hit else None,
+                best_success=0.5 if hit else 0.0,
+            )
+        )
+    s.promotions()
+    (winner,) = [a for a in (WALK_A, BALL_A, GEN_A) if s.state(a).rung == 1]
+    return winner
+
+
+def test_reaching_success_does_not_break_an_auc_tie(
+    tmp_path: Path, make_result: Callable[..., RunResult]
+) -> None:
+    # The old key put reached_reward and the first-reward step after the AUC, so the arm
+    # that reached would win each time. On mean AUC alone the winner cannot depend on it.
+    winners = {
+        _rung0_winner_at_equal_auc(tmp_path / arm.method, make_result, reached=arm)
+        for arm in (WALK_A, BALL_A, GEN_A)
+    }
+
+    assert len(winners) == 1
 
 
 def test_next_jobs_with_max_rung_0_never_issues_a_later_rung(tmp_path: Path) -> None:

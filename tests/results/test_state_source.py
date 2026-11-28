@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from result_factory import make_result
 from fixtures.payloads import LADDER, rung0_payload
 
 from resetsweep.results.records import parse_run
@@ -33,18 +34,14 @@ def _arm_id(arm: Arm, step_budget: int) -> str:
 
 
 def _result(job: Job, auc: float, *, ok: bool = True) -> RunResult:
-    return RunResult(
+    return make_result(
         arm_id=_arm_id(job.arm, job.step_budget),
         seed=job.seed,
+        auc=auc,
         status="ok" if ok else "failed",
         error=None if ok else "CUDA OOM",
-        auc=auc,
         final_success=auc,
-        reached_reward=False,
-        steps_to_first_reward=None,
-        ever_succeeded_share=math.nan,
         env_steps_train=job.step_budget,
-        env_steps_extra={},
         wall_s=1.0,
     )
 

@@ -1,5 +1,6 @@
-"""Statistics for the sweep ranking (spec section 6): IQM, bootstrap intervals, normalisation
-and the rung-0 tie-break key.
+"""Statistics for the sweep ranking (spec section 6): IQM, bootstrap intervals and
+normalisation. The rung-0 tie-break key is gone: every rung ranks on the mean AUC
+(`selection.mean_score`, audit-fixes spec section 4.3).
 
 Conventions, with sources:
 
@@ -15,19 +16,17 @@ Conventions, with sources:
 - IQM can hide a catastrophic seed and is most useful across collections of tasks
   (2304.01315 lines 753-758); the sweep reports seeds that end at zero next to it.
 
-Failed runs: `rung0_key` filters on ``status == "ok"`` itself. `iqm` and the bootstrap helpers
-take plain score arrays, so callers pass scores from ok runs only. Every function raises
+Failed runs: `iqm` and the bootstrap helpers take plain score arrays, so callers pass scores
+from ok runs only. Every function raises
 `ValueError` on empty input rather than returning a default.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 
 import numpy as np
-
-from resetsweep.train import RunResult
 
 _TRIM = 0.25
 
@@ -107,51 +106,3 @@ def normalise(score: float, *, low: float, high: float) -> float:
             return 0.0
         raise ValueError(f"cannot normalise score {score} when high == low == {low}")
     return (score - low) / (high - low)
-
-
-def rung0_key(results: Sequence[RunResult]) -> tuple[float, float, float, float]:
-    """Rung-0 ranking key (spec section 6, ties at zero), compared lexicographically.
-
-    ``(iqm auc, share reached_reward, -median steps_to_first_reward, share ever_succeeded)``
-
-    - Only ``status == "ok"`` results count; raises `ValueError` if none remain.
-    - A run with ``steps_to_first_reward is None`` counts as infinite steps, so a median of
-      infinity gives ``-inf`` in the key (worse than any finite step count).
-    - ``ever_succeeded_share`` is NaN for methods without per-IC outcomes. NaN entries are
-      dropped from the mean; if none are finite the component is ``-inf``, so the key never
-      contains NaN and stays a total order. Rankings compare arms with `rung0_group_keys`,
-      which treats "no information" as neutral by dropping the component for the group.
-    """
-    ok = [r for r in results if r.status == "ok"]
-    if not ok:
-        raise ValueError("no ok runs to rank")
-    auc_iqm = iqm(np.array([r.auc for r in ok]))
-    reached = sum(r.reached_reward for r in ok) / len(ok)
-    steps = [
-        math.inf if r.steps_to_first_reward is None else float(r.steps_to_first_reward)
-        for r in ok
-    ]
-    ever = [
-        r.ever_succeeded_share for r in ok if not math.isnan(r.ever_succeeded_share)
-    ]
-    ever_mean = sum(ever) / len(ever) if ever else -math.inf
-    return (auc_iqm, reached, -float(np.median(steps)), ever_mean)
-
-
-def _has_no_ic_info(results: Sequence[RunResult]) -> bool:
-    return all(math.isnan(r.ever_succeeded_share) for r in results if r.status == "ok")
-
-
-def rung0_group_keys[K](
-    groups: Mapping[K, Sequence[RunResult]],
-) -> dict[K, tuple[float, ...]]:
-    """`rung0_key` for every arm of one ranking group, compared within the group.
-
-    ``ever_succeeded_share`` is NaN for methods without per-IC outcomes (uniform, point,
-    visited). It is neutral, not worst (final-review ruling I4): when any arm in the group has
-    no finite share, the component is dropped for the whole group, so the keys are 3-tuples
-    that stay a total order. Otherwise the full 4-tuples are returned."""
-    keys = {k: rung0_key(v) for k, v in groups.items()}
-    if any(_has_no_ic_info(v) for v in groups.values()):
-        return {k: key[:3] for k, key in keys.items()}
-    return dict(keys)

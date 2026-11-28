@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
+from result_factory import make_result
 
 from resetsweep.sweep.arms import Arm, arm_space
 from resetsweep.sweep.report import (
@@ -59,18 +60,14 @@ def _arm_id(arm: Arm, step_budget: int) -> str:
 
 
 def _result(job: Job, auc: float, status: str = "ok") -> RunResult:
-    return RunResult(
+    return make_result(
         arm_id=_arm_id(job.arm, job.step_budget),
         seed=job.seed,
-        status=status,  # type: ignore[arg-type]
-        error=None if status == "ok" else "CUDA OOM",
         auc=auc if status == "ok" else math.nan,
+        status=status,
+        error=None if status == "ok" else "CUDA OOM",
         final_success=0.0 if auc == 0.0 else auc,
-        reached_reward=auc > 0,
-        steps_to_first_reward=None,
-        ever_succeeded_share=math.nan,
         env_steps_train=job.step_budget,
-        env_steps_extra={},
         wall_s=1.0,
     )
 
@@ -450,18 +447,22 @@ def test_report_falls_back_to_highest_rung_with_two_common_seeds(
     assert sink.summaries[-1]["provisional"] == PROVISIONAL_1
 
 
-def test_report_falls_back_to_rung0_ranked_by_rung0_key(tmp_path: Path) -> None:
-    # Every rung-0 AUC ties at 0; only visited[0.2] reached any reward, so rung0_key puts it
-    # first. The scheduler has not run rung 1 at all.
+def test_report_at_rung0_orders_rows_by_iqm_then_label(tmp_path: Path) -> None:
+    # Two arms of task A have an AUC; the rest tie at 0. visited[0.2] reached success early
+    # at AUC 0, which the old rung-0 key ranked above the other zeros: it must not move.
     s = Scheduler(
         arms=ARMS, rung_budgets=BUDGETS, state_dir=tmp_path / "state", arm_id_of=_arm_id
     )
     v02 = _arm(TASK_A, "visited[p_task=0.2]/-")
+    aucs = {
+        _arm(TASK_A, "visited[p_task=0.5]/-").label(): 0.3,
+        _arm(TASK_A, "point/-").label(): 0.1,
+    }
     for job in s.next_jobs(1000):
-        result = _result(job, 0.0)
+        result = _result(job, aucs.get(job.arm.label(), 0.0))
         if job.arm == v02:
             result = dataclasses.replace(
-                result, reached_reward=True, steps_to_first_reward=5
+                result, reached_success=True, steps_to_first_success=5
             )
         s.report(result)
 
@@ -472,7 +473,10 @@ def test_report_falls_back_to_rung0_ranked_by_rung0_key(tmp_path: Path) -> None:
         report["provisional"] == "provisional: ranked at rung 0, final rung not reached"
     )
     group_a = next(g for g in report["groups"] if g["task"] == TASK_A)
-    assert group_a["arms"][0]["label"] == v02.label()
+    rows = [(r["iqm_auc"], r["label"]) for r in group_a["arms"]]
+    assert len(rows) > 3 and rows == sorted(rows, key=lambda r: (-r[0], r[1]))
+    assert [label for _, label in rows[:2]] == list(aucs)
+    assert rows[2][1] != v02.label()  # the zeros are in label order; v02 is not first
 
 
 def test_report_on_finished_sweep_is_not_provisional(tmp_path: Path) -> None:

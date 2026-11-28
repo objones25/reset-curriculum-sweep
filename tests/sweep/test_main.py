@@ -783,6 +783,17 @@ def test_loop_kills_job_whose_arm_is_no_longer_live_and_reports_it_failed(
     assert math.isnan(result.auc)
 
 
+def test_a_job_killed_because_its_arm_is_not_live_is_reported_as_killed(
+    tmp_path: Path, clock: Any, pool_factory: Any
+) -> None:
+    sched = StubScheduler(_jobs(1), live=lambda job: False)
+
+    _loop(tmp_path, sched, pool_factory, clock).run()
+
+    (result,) = sched.reports
+    assert (result.status, result.failure_kind) == ("failed", "killed")
+
+
 def test_loop_keeps_going_after_conflicting_duplicate(
     tmp_path: Path, clock: Any, pool_factory: Any
 ) -> None:
@@ -823,6 +834,21 @@ def test_loop_turns_ok_result_with_nan_auc_into_failed(
         "failed",
         "ok result with non-finite auc nan",
     )
+
+
+def test_an_ok_result_with_a_non_finite_auc_is_a_training_failure(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:
+    sched = StubScheduler(_jobs(1))
+    real_finish = world.finish
+    world.finish = lambda spec, n, cfg: dataclasses.replace(
+        real_finish(spec, n, cfg), auc=math.inf
+    )
+
+    _loop(tmp_path, sched, pool_factory, clock).run()
+
+    (result,) = sched.reports
+    assert (result.status, result.failure_kind) == ("failed", "training")
 
 
 def test_loop_counts_killed_jobs_in_spend(
@@ -1247,6 +1273,7 @@ CHILD = '''
 import sys, time
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
+sys.path.insert(1, str(Path(sys.argv[1]).parent))  # tests/: conftest imports result_factory
 from conftest import FakeClock, FakePool, FakeWorld
 from resetsweep.sweep import main as m
 

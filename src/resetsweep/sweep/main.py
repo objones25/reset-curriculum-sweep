@@ -814,9 +814,11 @@ class SweepLoop:
                 key,
                 result.auc,
             )
+            # The run itself produced it, so it counts against the arm (spec section 4.5).
             result = dataclasses.replace(
                 result,
                 status="failed",
+                failure_kind="training",
                 error=f"ok result with non-finite auc {result.auc}",
             )
         if entry is not None and result.status == "ok" and entry.est_wall_s > 0:
@@ -860,6 +862,7 @@ class SweepLoop:
                 failed_result(
                     entry.spec,
                     "killed: job no longer live (arm pruned, failed or moved rung)",
+                    kind="killed",
                     wall_s=wall,
                 )
             )

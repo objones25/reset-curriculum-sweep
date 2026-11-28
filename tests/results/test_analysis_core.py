@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from result_factory import make_result
 
 from resetsweep.results.analysis import arm_rounds, cross_check, leaderboards
 from resetsweep.results.records import RunKind, RunRecord, Status
@@ -894,21 +895,22 @@ def test_round_zero_is_descriptive_with_no_verdict():
     assert row["p_perm"] is None
 
 
-def test_round_zero_ties_at_zero_follow_the_sweeps_rung0_key():
-    # All AUCs are 0: reached_reward, then earlier first reward, then the label decide.
+def test_round_zero_orders_by_iqm_then_label():
+    # Reaching reward, and how early, no longer decide: the old rung-0 key put uniform and
+    # visited (reached at step 300) above ball and genetic.
     runs = [
         _run("ball/rnd", round=0, auc=0.0, reached=0.0),
-        _run("walk/rnd", round=0, auc=0.0, reached=1.0, steps=900.0),
+        _run("walk/rnd", round=0, auc=0.2, reached=0.0),
         _run("visited/-", round=0, auc=0.0, reached=1.0, steps=300.0),
         _run("genetic/rnd", round=0, auc=0.0, reached=0.0),
         _run(UNIFORM, round=0, auc=0.0, reached=1.0, steps=300.0),
     ]
     assert list(_board(runs, round=0)) == [
-        "maze/uniform/-",
-        "maze/visited/-",
         "maze/walk/rnd",
         "maze/ball/rnd",
         "maze/genetic/rnd",
+        "maze/uniform/-",
+        "maze/visited/-",
     ]
 
 
@@ -1047,22 +1049,20 @@ def _result(
     seed: int,
     auc: float | None,
     *,
-    reached: bool | None = None,
+    reached: bool = False,
     steps: int | None = None,
 ) -> RunResult:
     ok = auc is not None
-    return RunResult(
+    return make_result(
         arm_id=_arm_id(arm, rung),
         seed=seed,
+        auc=auc if auc is not None else math.nan,
         status="ok" if ok else "failed",
         error=None if ok else "CUDA OOM",
-        auc=auc if auc is not None else math.nan,
         final_success=auc if auc is not None else math.nan,
-        reached_reward=(auc is not None and auc > 0) if reached is None else reached,
-        steps_to_first_reward=steps,
-        ever_succeeded_share=math.nan,
+        reached_success=reached,
+        steps_to_first_success=steps,
         env_steps_train=1,
-        env_steps_extra={},
         wall_s=1.0,
     )
 
@@ -1100,10 +1100,6 @@ def _records(states: Sequence[ArmState]) -> list[RunRecord]:
                     seed=r.seed,
                     auc=r.auc if ok else 0.0,
                     status="ok" if ok else "not_ok",
-                    reached=float(r.reached_reward),
-                    steps=None
-                    if r.steps_to_first_reward is None
-                    else float(r.steps_to_first_reward),
                 )
             )
     return records
@@ -1219,12 +1215,13 @@ def test_cross_check_matches_build_report_at_round_zero():
         statuses_authoritative=True,
     )
     assert cross_check(rows, report) == []
+    # By IQM, then label: reaching success, and how early, does not order the zeros.
     assert [r["arm"] for r in rows] == [
         "maze/genetic/rnd",
+        "maze/ball/rnd",
         "maze/uniform/-",
         "maze/visited/-",
         "maze/walk/rnd",
-        "maze/ball/rnd",
     ]
 
 

@@ -1,6 +1,7 @@
-"""Shared value types: start states, state boxes and the step-budget counter."""
+"""Shared value types: start states, state boxes, the step-budget counter, and the failure
+kinds of a run (spec section 4.5)."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from typing import Literal
 
@@ -9,6 +10,51 @@ from torch import Tensor
 
 ExtraKind = Literal["walk", "screen", "scout"]
 _EXTRA_KINDS: tuple[ExtraKind, ...] = ("walk", "screen", "scout")
+
+
+FailureKind = Literal[
+    "training", "non_finite", "timeout", "hang", "worker_died", "killed"
+]
+"""Why a run failed (spec section 4.5). `training` and `non_finite` are the run's own failures
+and count against its arm; `timeout`, `hang` and `worker_died` are infrastructure losses,
+reissued on the same seed; `killed` is a job stopped because its arm is no longer live."""
+
+_NON_FINITE_REQUIRED: tuple[str, ...] = ("what", "iteration", "env_steps")
+
+
+class NonFiniteError(RuntimeError):
+    """A non-finite value in training; the pool records it as a `non_finite` failure.
+
+    `diagnosis` must name `what` was non-finite, the `iteration` and the `env_steps` count
+    (ValueError otherwise). The message is one line: "non-finite <what> at iteration
+    <iteration> (env step <env_steps>)", then every other key in sorted order as key=value.
+    """
+
+    diagnosis: Mapping[str, float | int | str]
+
+    def __init__(self, diagnosis: Mapping[str, float | int | str]) -> None:
+        missing = [k for k in _NON_FINITE_REQUIRED if k not in diagnosis]
+        if missing:
+            raise ValueError(
+                f"NonFiniteError diagnosis lacks required keys {missing}; got {sorted(diagnosis)}"
+            )
+        head = (
+            f"non-finite {diagnosis['what']} at iteration {diagnosis['iteration']} "
+            f"(env step {diagnosis['env_steps']})"
+        )
+        rest = [
+            f"{k}={diagnosis[k]}"
+            for k in sorted(diagnosis)
+            if k not in _NON_FINITE_REQUIRED
+        ]
+        super().__init__(" ".join([head, *rest]))
+        self.diagnosis = dict(diagnosis)
+
+    def __reduce__(
+        self,
+    ) -> tuple[type["NonFiniteError"], tuple[dict[str, float | int | str]]]:
+        # The default rebuilds from `args` (the message), which __init__ does not take.
+        return (type(self), (dict(self.diagnosis),))
 
 
 class BudgetExceeded(RuntimeError):
