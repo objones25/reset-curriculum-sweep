@@ -422,7 +422,12 @@ def _curve_rows(inputs: _Inputs) -> list[Row]:
 
 def _glossary_rows(inputs: _Inputs) -> list[Row]:
     """One row per glossary entry, in file order: `key` is ``<kind>:<name>``; the text is
-    the entry's own (`glossary.toml`), the same words the report uses."""
+    the entry's own (`glossary.toml`), the same words the report uses.
+
+    `family` and `points` are what the "What was tested" tables show for a method, score or
+    task, and None for every other kind. `family` is the group the row is listed under.
+    `points` is a JSON-encoded list of 2 or 3 strings, each ``"<Label>: <text>"``; it is
+    JSON text because a dataset cell cannot hold a list."""
     return [
         {
             "key": entry.key,
@@ -433,6 +438,8 @@ def _glossary_rows(inputs: _Inputs) -> list[Row]:
             "explain": entry.explain,
             "tests_for": entry.tests_for,
             "source": entry.source,
+            "family": entry.family,
+            "points": None if entry.points is None else json.dumps(list(entry.points)),
         }
         for entry in inputs.glossary.entries.values()
     ]

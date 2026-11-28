@@ -528,6 +528,25 @@ def test_glossary_dataset_has_every_entry(exported):
     assert walk["explain"] == entries["method:walk"].explain
 
 
+def test_glossary_dataset_exports_family_and_points(exported):
+    _, docs = exported
+    rows = docs["glossary"]["rows"]
+    entries = load_glossary().entries
+    for row in rows:
+        entry = entries[row["key"]]
+        assert row["family"] == entry.family
+        if row["kind"] in ("method", "score", "task"):
+            assert isinstance(row["family"], str)
+            # A dataset cell cannot hold a list, so the points travel as JSON text.
+            assert isinstance(row["points"], str)
+            assert tuple(json.loads(row["points"])) == entry.points
+        else:
+            assert row["family"] is None and row["points"] is None
+    walk = one_row(rows, key="method:walk")
+    assert walk["family"] == "Keep a population and breed it"
+    assert json.loads(walk["points"])[0].startswith("Next start: ")
+
+
 def test_walk_glossary_entry_states_the_retry_condition():
     explain = load_glossary().entries["method:walk"].explain
     assert (
