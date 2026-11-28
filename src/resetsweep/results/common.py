@@ -20,6 +20,9 @@ VERDICT_DOESNT_HURT: Final = "doesn't hurt"
 VERDICT_HURTS: Final = "hurts"
 VERDICT_INCONCLUSIVE: Final = "inconclusive"
 _INFERRED_PREFIX: Final = "inferred:"
+# What a reader calls each round (`round` 0, 1, 2 in the data): every round label shown on the
+# dashboard and in the report comes from here.
+ROUND_NAMES: Final[Mapping[int, str]] = {0: "Round 1", 1: "Round 2", 2: "Final round"}
 
 Rows = Sequence[Mapping[str, Any]]
 

@@ -709,10 +709,10 @@ The population has one start state per 4 environments, which always restart from
 (outside the `p_task` share), and begins as task-start draws. Every 20 PPO updates, among
 start states with a trusted score, the top 20% are kept and the rest replaced. Each
 replacement is the state reached after 20 control steps of random actions from a kept
-parent; better-ranked parents are chosen more often. Walk steps are charged to the budget.
-A child is tried up to 8 times in total, then replaced by a task start. The shortlist
-reports that both cited papers grow start sets by random-action walks, the second from a
-known goal state; here walks start from the population itself.
+parent; better-ranked parents are chosen more often. Walk steps count against the budget.
+An invalid child is walked again, up to 8 tries in total; if all fail it is replaced by a
+task start. The shortlist reports both cited papers grow start sets by random-action
+walks, the second from a known goal state; here walks start from the population itself.
 """
 source = "arXiv:1707.05300 — Reverse Curriculum Generation for Reinforcement Learning; arXiv:2610.03395 — Bidirectional Voronoi-biased Exploration Curriculum for Reinforcement Learning"
 

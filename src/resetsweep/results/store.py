@@ -223,6 +223,17 @@ def write_run_with_curve(
         _replace_curve(conn, record.wandb_id, points)
 
 
+def read_curves(conn: sqlite3.Connection) -> dict[str, list[tuple[int, float]]]:
+    """Every run's eval checkpoints as (env steps charged, eval success), in step order."""
+    curves: dict[str, list[tuple[int, float]]] = {}
+    rows = conn.execute(
+        "SELECT wandb_id, env_steps, success FROM curve_points ORDER BY wandb_id, env_steps"
+    )
+    for wandb_id, env_steps, success in rows:
+        curves.setdefault(wandb_id, []).append((env_steps, success))
+    return curves
+
+
 def finished_ids_with_curves(conn: sqlite3.Connection) -> set[str]:
     rows = conn.execute(
         "SELECT wandb_id FROM runs WHERE status != 'running' "

@@ -1,0 +1,681 @@
+"""Dashboard datasets and page files for the claude.ai Data type: the exported JSON files, the
+store batch, and the static rules the page type sets for `index.html` and `app.js`."""
+
+import json
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from fixtures.runs import (
+    HALF,
+    SEP_HIGH,
+    SEP_LOW,
+    arm_runs,
+    make_run,
+    one_row,
+    state_of,
+    uniform_runs,
+    walk_runs,
+)
+
+from resetsweep.results.common import ROUND_NAMES
+from resetsweep.results.dashboard import datasets as ds
+from resetsweep.results.dashboard.datasets import (
+    DATASET_BYTES_MAX,
+    DATASET_IDS,
+    FILE_BYTES_MAX,
+    PAGE_FILES,
+    DatasetFile,
+    export_datasets,
+    page_text,
+    store_batch,
+)
+from resetsweep.results.glossary import load_glossary
+from resetsweep.results.questions import analyse
+from resetsweep.results.records import CurvePoint, RunRecord
+from resetsweep.results.store import (
+    connect,
+    read_curves,
+    replace_curve,
+    replace_progress,
+    upsert_runs,
+    write_snapshot,
+)
+from resetsweep.sweep.stats import bootstrap_ci, iqm
+
+SECTION_IDS = (
+    "overview",
+    "task",
+    "matrix",
+    "questions",
+    "explorer",
+    "cost",
+    "glossary",
+)
+N_POINTS = 21
+
+
+def _curve(run: RunRecord, n_points: int = N_POINTS) -> list[CurvePoint]:
+    """A straight ramp from 0 to the run's final success over the budget."""
+    assert run.step_budget is not None
+    top = run.final_success or 0.0
+    return [
+        CurvePoint(
+            wandb_id=run.wandb_id,
+            env_steps=i * 1000 + (run.seed or 0),
+            success=top * i / (n_points - 1),
+            ret=None,
+            reached=None,
+        )
+        for i in range(n_points)
+    ]
+
+
+def _small_runs() -> list[RunRecord]:
+    return [
+        *uniform_runs([0.2], round=0),
+        *walk_runs("rnd", [0.6], round=0),
+        *walk_runs("random", [0.5], round=0),
+        *uniform_runs(SEP_LOW, round=1),
+        *walk_runs("rnd", SEP_HIGH, round=1),
+        *uniform_runs(SEP_LOW),
+        *[
+            make_run(
+                "walk",
+                "rnd",
+                method_kw=HALF,
+                seed=s,
+                auc=a,
+                wall_s=10.0,
+                summary={"ppo/approx_kl": 0.01, "ppo/explained_var": "NaN"},
+            )
+            for s, a in enumerate(SEP_HIGH)
+        ],
+        make_run("walk", "rnd", method_kw=HALF, seed=3, status="not_ok"),
+        *walk_runs("random", [0.4, 0.5, 0.6]),
+        *uniform_runs(SEP_LOW, task="claw"),
+        *walk_runs("rnd", SEP_HIGH, task="claw"),
+        *arm_runs("uniform", None, SEP_LOW, task="maze_trap"),
+        *arm_runs("uniform", None, SEP_LOW, task="maze_trap_twin"),
+    ]
+
+
+def _database(
+    path: Path, runs: list[RunRecord], *, authoritative: bool = False
+) -> sqlite3.Connection:
+    conn = connect(path)
+    upsert_runs(conn, runs)
+    for run in runs:
+        if run.status == "ok":
+            replace_curve(conn, run.wandb_id, _curve(run))
+    write_snapshot(
+        conn,
+        group="g",
+        taken_at="2026-11-27T10:00:00Z",
+        sweep_finished=False,
+        statuses_authoritative=authoritative,
+        code_commit="abc1234",
+        counts={"sweep": len(runs)},
+    )
+    replace_progress(conn, [{"_step": 3, "spent_usd": 4.0, "calibration_usd": 1.0}])
+    if authoritative:
+        conn.executemany(
+            "INSERT INTO state_arms (arm_id, arm_label, status, rung) VALUES (?, ?, ?, ?)",
+            [(i, "", s, r) for i, (s, r) in state_of(runs).items()],
+        )
+        conn.commit()
+    analyse(conn)
+    return conn
+
+
+@pytest.fixture
+def exported(tmp_path: Path) -> tuple[list[DatasetFile], dict[str, dict[str, Any]]]:
+    conn = _database(tmp_path / "s.sqlite", _small_runs())
+    files = export_datasets(
+        conn, tmp_path / "out", wandb_project="someone/reset-curriculum-sweep"
+    )
+    return files, {f.id: _load(f.path) for f in files}
+
+
+def _no_constant(name: str) -> float:
+    raise AssertionError(f"dataset file holds the non-JSON constant {name}")
+
+
+def _load(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=_no_constant)
+
+
+def _meta(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {m["label"]: m for m in doc["meta"]}
+
+
+# --- round names --------------------------------------------------------------------------------
+
+
+def test_round_names_cover_every_round_in_reader_words():
+    assert ROUND_NAMES == {0: "Round 1", 1: "Round 2", 2: "Final round"}
+
+
+# --- store: curves ------------------------------------------------------------------------------
+
+
+def test_read_curves_returns_each_runs_points_in_step_order(tmp_path: Path):
+    conn = connect(tmp_path / "c.sqlite")
+    run = make_run(seed=0, auc=0.5)
+    upsert_runs(conn, [run])
+    replace_curve(
+        conn,
+        run.wandb_id,
+        [
+            CurvePoint(run.wandb_id, 200, 0.5, None, None),
+            CurvePoint(run.wandb_id, 100, 0.25, None, None),
+        ],
+    )
+    assert read_curves(conn) == {run.wandb_id: [(100, 0.25), (200, 0.5)]}
+
+
+# --- datasets -----------------------------------------------------------------------------------
+
+
+def test_datasets_written_with_meta_and_no_nan(exported, tmp_path: Path):
+    files, docs = exported
+    assert [f.id for f in files] == list(DATASET_IDS)
+    assert len(DATASET_IDS) == 19
+    for f in files:
+        assert f.path == tmp_path / "out" / f"{f.id}.json"
+        assert f.title and f.description
+        doc = docs[f.id]
+        assert set(doc) == {"rows", "meta"}
+        assert f.n_rows == len(doc["rows"])
+        meta = _meta(doc)
+        assert meta["Made by"]["value"].startswith("uv run sweep-results ")
+        assert meta["Snapshot"]["value"] == "2026-11-27T10:00:00Z"
+        assert meta["Commit"]["value"] == "abc1234"
+        assert meta["Statuses"]["value"] == "inferred from W&B (provisional)"
+        # The type drops a meta entry whose label or value is not text.
+        for m in doc["meta"]:
+            assert isinstance(m["label"], str) and isinstance(m["value"], str)
+        ids = [row["row_id"] for row in doc["rows"]]
+        assert len(set(ids)) == len(ids)
+        assert all(re.fullmatch(r"r\d+", i) for i in ids)
+        for row in doc["rows"]:  # flat: a list or dict is JSON text
+            for value in row.values():
+                assert value is None or isinstance(value, (str, int, float))
+    assert all(docs[i]["rows"] for i in DATASET_IDS if i != "task_variants")
+
+
+def test_statuses_meta_names_the_state_files_when_authoritative(tmp_path: Path):
+    conn = _database(tmp_path / "a.sqlite", _small_runs(), authoritative=True)
+    files = export_datasets(conn, tmp_path / "out")
+    doc = _load(files[0].path)
+    assert _meta(doc)["Statuses"]["value"] == "authoritative (sweep state files)"
+    board = _load(tmp_path / "out" / "leaderboard_r2.json")["rows"]
+    best = one_row(board, arm="maze/walk[p_task=0.5]/rnd")
+    assert (best["verdict"], best["claim"]) == ("better", True)
+    suggestive = _load(tmp_path / "out" / "leaderboard_r1.json")["rows"]
+    row = one_row(suggestive, arm="maze/walk[p_task=0.5]/rnd")
+    assert (row["verdict"], row["claim"]) == ("better", False)  # round 2 never claims
+
+
+def test_dataset_meta_carries_function_source(exported):
+    _, docs = exported
+    code = _meta(docs["leaderboard_r2"])["Code"]
+    assert "def leaderboards" in code["value"]
+    assert (code["type"], code["lang"]) == ("code", "python")
+    made = _meta(docs["leaderboard_r2"])["Made by"]["value"]
+    assert made == (
+        "uv run sweep-results analyse (resetsweep.results.analysis.leaderboards)"
+    )
+    assert "def overall" in _meta(docs["overall"])["Code"]["value"]
+    assert "def contrasts" in _meta(docs["contrasts"])["Code"]["value"]
+    assert "def cost" in _meta(docs["cost"])["Code"]["value"]
+    assert "def _curve_rows" in _meta(docs["curves"])["Code"]["value"]
+    # A dataset the export reshapes shows that step too.
+    assert "def _board_rows" in _meta(docs["leaderboard_r2"])["Export step"]["value"]
+
+
+def test_datasets_module_does_not_import_scipy():
+    source = Path(ds.__file__).read_text(encoding="utf-8")
+    assert "scipy" not in source
+
+
+def test_export_needs_the_analysis_tables(tmp_path: Path):
+    conn = connect(tmp_path / "raw.sqlite")
+    with pytest.raises(ValueError, match="snapshot"):
+        export_datasets(conn, tmp_path / "out")
+    write_snapshot(
+        conn,
+        group="g",
+        taken_at="t",
+        sweep_finished=False,
+        statuses_authoritative=False,
+        code_commit="c",
+        counts={},
+    )
+    with pytest.raises(ValueError, match="analyse"):
+        export_datasets(conn, tmp_path / "out")
+
+
+def test_rows_carry_reader_round_names_and_tasks(exported):
+    _, docs = exported
+    for name in ("arm_rounds", "leaderboard_r0", "leaderboard_r1", "leaderboard_r2"):
+        for row in docs[name]["rows"]:
+            assert row["round_name"] == ROUND_NAMES[row["round"]]
+            assert row["task"] == row["group"].split("[")[0]
+    assert {r["round_name"] for r in docs["runs"]["rows"]} == set(ROUND_NAMES.values())
+    for row in docs["contrasts"]["rows"]:
+        assert row["round_name"] == (
+            None if row["round"] is None else ROUND_NAMES[row["round"]]
+        )
+
+
+def test_snapshot_dataset_counts_runs_and_carries_the_provisional_flags(exported):
+    _, docs = exported
+    (row,) = docs["snapshot"]["rows"]
+    runs = _small_runs()
+    assert row["taken_at"] == "2026-11-27T10:00:00Z"
+    assert (row["sweep_finished"], row["statuses_authoritative"]) == (False, False)
+    assert row["provisional"] is True
+    assert row["runs_sweep"] == len(runs)
+    assert row["runs_round_1"] == sum(r.round == 0 for r in runs)
+    assert row["runs_final_round"] == sum(r.round == 2 for r in runs)
+    assert row["runs_ok"] == sum(r.status == "ok" for r in runs)
+    assert row["runs_not_ok"] == 1
+    assert row["arms_final_round"] == 7
+    assert row["task_groups"] == 4
+    assert (row["spent_usd"], row["tuning_usd"], row["sweep_spend_usd"]) == (
+        4.0,
+        1.0,
+        3.0,
+    )
+
+
+def test_runs_dataset_has_one_row_per_run_with_link_and_health(exported):
+    _, docs = exported
+    rows = docs["runs"]["rows"]
+    assert len(rows) == len(_small_runs())
+    row = one_row(rows, wandb_id="maze/walk[p_task=0.5]/rnd@r2s0")
+    assert row["wandb_url"] == (
+        "https://forge.coreweave.com/wandb/someone/reset-curriculum-sweep/runs/"
+        "maze/walk[p_task=0.5]/rnd@r2s0"
+    )
+    assert (row["arm"], row["status"], row["auc"]) == (
+        "maze/walk[p_task=0.5]/rnd",
+        "ok",
+        0.7,
+    )
+    assert row["ppo_approx_kl"] == 0.01
+    assert row["ppo_explained_var"] is None  # W&B's "NaN" text is not a number
+    assert "config_json" not in row and "summary_json" not in row
+    failed = one_row(rows, wandb_id="maze/walk[p_task=0.5]/rnd@r2s3")
+    assert (failed["status"], failed["auc"]) == ("not_ok", None)
+
+
+def test_runs_dataset_has_no_link_without_a_project(tmp_path: Path):
+    conn = _database(tmp_path / "s.sqlite", _small_runs())
+    export_datasets(conn, tmp_path / "out")
+    rows = _load(tmp_path / "out" / "runs.json")["rows"]
+    assert {r["wandb_url"] for r in rows} == {None}
+
+
+def test_arm_rounds_dataset_joins_the_leaderboard_of_its_round(exported):
+    _, docs = exported
+    rows = docs["arm_rounds"]["rows"]
+    best = one_row(rows, arm="maze/walk[p_task=0.5]/rnd", round=2)
+    board = one_row(docs["leaderboard_r2"]["rows"], arm="maze/walk[p_task=0.5]/rnd")
+    assert best["normalised"] == board["normalised"] == 1.0
+    assert best["verdict"] == board["verdict"] == "better"
+    assert best["claim"] is False  # inferred statuses: provisional, never a finding
+    assert best["rank"] == 1
+    assert json.loads(best["aucs_ok"]) == SEP_HIGH
+    assert (best["seeds_ok"], best["seeds_not_ok"]) == (3, 1)
+    # The leaderboard rows carry what the task view prints beside the forest plot.
+    assert board["iqm_final_success"] == best["iqm_final_success"]
+    assert board["reached_share"] == best["reached_share"] == 1.0
+    assert board["seeds_not_ok"] == 1
+
+
+def test_curves_are_the_iqm_per_checkpoint_with_a_seed_0_bootstrap_band(exported):
+    _, docs = exported
+    rows = docs["curves"]["rows"]
+    row = one_row(rows, arm="maze/walk[p_task=0.5]/rnd", round=2)
+    assert row["n_seeds"] == 3 and row["round_name"] == "Final round"
+    steps = json.loads(row["env_steps"])
+    success = json.loads(row["iqm_success"])
+    low, high = json.loads(row["ci_low"]), json.loads(row["ci_high"])
+    assert len(steps) == len(success) == len(low) == len(high) == N_POINTS
+    assert steps[1] == pytest.approx(1001.0)  # mean of 1000, 1001, 1002 (seeds 0-2)
+    last = np.asarray(SEP_HIGH)  # every seed's final success is its AUC here
+    assert success[-1] == pytest.approx(iqm(last), abs=1e-6)
+    expected = bootstrap_ci(last, seed=0)
+    assert (low[-1], high[-1]) == pytest.approx(expected, abs=1e-6)
+    one_seed = one_row(rows, arm="maze/walk[p_task=0.5]/rnd", round=0)
+    assert one_seed["n_seeds"] == 1
+    assert one_seed["ci_low"] is None and one_seed["ci_high"] is None
+
+
+def test_curves_use_only_the_checkpoints_every_ok_seed_has(tmp_path: Path):
+    runs = uniform_runs([0.2, 0.4])
+    conn = connect(tmp_path / "s.sqlite")
+    upsert_runs(conn, runs)
+    replace_curve(conn, runs[0].wandb_id, _curve(runs[0], 5))
+    replace_curve(conn, runs[1].wandb_id, _curve(runs[1], 3))
+    write_snapshot(
+        conn,
+        group="g",
+        taken_at="t",
+        sweep_finished=True,
+        statuses_authoritative=False,
+        code_commit="c",
+        counts={},
+    )
+    analyse(conn)
+    export_datasets(conn, tmp_path / "out")
+    (row,) = _load(tmp_path / "out" / "curves.json")["rows"]
+    assert len(json.loads(row["env_steps"])) == 3
+    assert row["n_points_dropped"] == 2
+
+
+def test_glossary_dataset_has_every_entry(exported):
+    _, docs = exported
+    rows = docs["glossary"]["rows"]
+    entries = load_glossary().entries
+    assert [r["key"] for r in rows] == list(entries)
+    walk = one_row(rows, key="method:walk")
+    assert walk["title"] == "walk" and walk["kind"] == "method"
+    assert walk["explain"] == entries["method:walk"].explain
+
+
+def test_walk_glossary_entry_states_the_retry_condition():
+    explain = load_glossary().entries["method:walk"].explain
+    assert (
+        "An invalid child is walked again, up to 8 tries in total; if all fail it is "
+        "replaced by a task start." in explain
+    )
+
+
+def test_merged_datasets_keep_their_kinds(exported):
+    _, docs = exported
+    assert {r["kind"] for r in docs["cost"]["rows"]} == {"method", "score", "not_ok"}
+    assert {r["kind"] for r in docs["diagnostics"]["rows"]} == {"trap_vs_twin", "ic"}
+    # Rows that share a table get one key column the page can mark a row by.
+    for name in ("cost", "diagnostics"):
+        keys = [r["row_key"] for r in docs[name]["rows"]]
+        assert len(set(keys)) == len(keys)
+
+
+def _scaled_runs() -> list[RunRecord]:
+    """3,500 runs: 4 groups of 740 arms at round 0, 30 at round 1 and 9 at the final round."""
+    runs: list[RunRecord] = []
+    for g, task in enumerate(("maze", "claw", "arm_sparse", "pendulum_sparse")):
+        for a in range(740):
+            method, score, kw = (
+                ("uniform", None, {})
+                if a == 0
+                else ("walk", "rnd", {"p_task": a / 1000})
+            )
+            for round, seeds, limit in ((0, 1, 740), (1, 3, 30), (2, 5, 9)):
+                if a >= limit:
+                    continue
+                runs.extend(
+                    make_run(
+                        method,
+                        score,
+                        task=task,
+                        method_kw=kw,
+                        round=round,
+                        seed=s,
+                        auc=((a * 7 + s * 3 + g) % 97) / 97,
+                        wall_s=12.5,
+                        steps_per_s=4.0e5,
+                    )
+                    for s in range(seeds)
+                )
+    return runs
+
+
+def test_each_dataset_under_15mb_on_scaled_fixture(tmp_path: Path):
+    runs = _scaled_runs()
+    assert len(runs) == 3500
+    conn = _database(tmp_path / "big.sqlite", runs)
+    assert conn.execute("SELECT count(*) FROM curve_points").fetchone()[0] == (
+        3500 * N_POINTS
+    )
+    files = export_datasets(conn, tmp_path / "out")
+    sizes = {f.id: f.path.stat().st_size for f in files}
+    assert max(sizes.values()) <= DATASET_BYTES_MAX == 15_000_000
+    assert {f.id: f.n_rows for f in files}["runs"] == 3500
+
+
+# --- store batch --------------------------------------------------------------------------------
+
+
+def _urls(files: list[DatasetFile]) -> dict[str, str]:
+    return {f.id: f"/_blob/{i:032x}" for i, f in enumerate(files)}
+
+
+def test_store_batch_writes_meta_datasets_and_page_files(exported):
+    files, _ = exported
+    batch = store_batch(files, _urls(files), updated_at="2026-11-27T12:00:00Z")
+    assert all(w["op"] == "set" for w in batch)
+    paths = [f"{w['collection']}/{w['doc_id']}" for w in batch]
+    assert paths == [
+        "dash/meta",
+        *[f"datasets/{i}" for i in DATASET_IDS],
+        "files/index.html",
+        "files/app.js",
+    ]
+    assert batch[0]["data"] == {"title": "Reset-curriculum sweep results"}
+    doc = one_row(batch, collection="datasets", doc_id="curves")["data"]
+    curves = one_row([vars(f) for f in files], id="curves")
+    assert doc == {
+        "title": curves["title"],
+        "description": curves["description"],
+        "source": {
+            "kind": "file",
+            "url": _urls(files)["curves"],
+            "name": "curves.json",
+            "format": "json",
+        },
+        "updated": {"at": "2026-11-27T12:00:00Z", "by": "sweep-results"},
+        "fixed": True,
+    }
+    page = one_row(batch, collection="files", doc_id="index.html")["data"]
+    assert page == {"text": page_text("index.html")}
+    assert len(json.dumps(batch)) < 1024 * 1024  # one batch body is at most 1 MiB
+
+
+def test_store_batch_rejects_file_over_256kb(exported, monkeypatch: pytest.MonkeyPatch):
+    files, _ = exported
+    assert FILE_BYTES_MAX == 256_000
+    big = "x" * (FILE_BYTES_MAX + 1)
+    monkeypatch.setattr(ds, "page_text", lambda name: big)
+    with pytest.raises(ValueError, match=r"index\.html.*256"):
+        store_batch(files, _urls(files), updated_at="2026-11-27T12:00:00Z")
+
+
+def test_store_batch_needs_every_asset_url(exported):
+    files, _ = exported
+    urls = _urls(files)
+    del urls["funnel"]
+    with pytest.raises(ValueError, match="funnel"):
+        store_batch(files, urls, updated_at="2026-11-27T12:00:00Z")
+    urls = {**_urls(files), "funnel": "https://example.com/funnel.json"}
+    with pytest.raises(ValueError, match="_blob"):
+        store_batch(files, urls, updated_at="2026-11-27T12:00:00Z")
+
+
+# --- the page -----------------------------------------------------------------------------------
+
+INDEX = page_text("index.html")
+APP = page_text("app.js")
+_CALCS = set(re.findall(r"dash\.calc\(\s*'([A-Za-z0-9_-]+)'", APP))
+
+
+def test_page_files_fit_a_store_document():
+    assert PAGE_FILES == ("index.html", "app.js")
+    for name in PAGE_FILES:
+        assert len(page_text(name).encode("utf-8")) <= FILE_BYTES_MAX, name
+
+
+def test_page_meta_lines_first():
+    lines = INDEX.splitlines()
+    assert lines[0] == '<meta name="dash-one-writer">'
+    assert lines[1] == '<meta name="dash-form" content="freeform">'
+    assert '<script src="app.js"></script>' in INDEX
+
+
+def test_page_marks_name_only_known_datasets():
+    assert "explorer_groups" in _CALCS
+    marked = {
+        token
+        for value in re.findall(r'data-source="([^"]*)"', INDEX)
+        for token in value.split()
+    }
+    assert marked, "the page marks no source"
+    assert marked <= set(DATASET_IDS) | _CALCS
+    # Every source the scripts read is marked somewhere on the page.
+    read = set(re.findall(r"dash\.data\(\s*'([A-Za-z0-9_-]+)'\s*\)", APP))
+    assert read <= set(DATASET_IDS) | _CALCS
+    assert read <= marked
+    # A calc's inputs are datasets or other calcs.
+    for inputs in re.findall(r"inputs:\s*\[([^\]]*)\]", APP):
+        names = set(re.findall(r"'([A-Za-z0-9_-]+)'", inputs))
+        assert names and names <= set(DATASET_IDS) | _CALCS
+
+
+def test_every_data_draw_has_a_dash_draw():
+    drawn = re.findall(r'data-draw="([^"]+)"', INDEX)
+    declared = re.findall(r"dash\.draw\(\s*'([A-Za-z0-9_-]+)'\s*,", APP)
+    assert len(set(declared)) == len(declared)
+    assert set(drawn) == set(declared)
+
+
+def test_drawings_are_stored_empty_and_never_nested():
+    # A drawing holds at most a dash; a table part, a list and a select hold nothing.
+    for tag, body in re.findall(
+        r"<(\w+)\b[^>]*\bdata-draw=\"[^\"]+\"[^>]*>(.*?)</\1>", INDEX, flags=re.DOTALL
+    ):
+        assert body in ("", "—"), (tag, body[:40])
+        if tag in ("tbody", "select", "ul", "ol", "table"):
+            assert body == ""
+
+
+def test_page_has_no_forbidden_constructs():
+    for name, text in (("index.html", INDEX), ("app.js", APP)):
+        assert 'type="module"' not in text, name
+        assert "innerHTML" not in text, name
+        assert "outerHTML" not in text, name
+        assert "insertAdjacentHTML" not in text, name
+        assert ".html(" not in text, name
+        assert "document.write" not in text, name
+        assert "position: fixed" not in text and "position:fixed" not in text, name
+        assert "window.print" not in text, name
+    assert not re.search(r"\son[a-z]+\s*=\s*[\"']", INDEX)
+    for tag in ("<iframe", "<object", "<base"):
+        assert tag not in INDEX
+    # Scripts and stylesheets may only name the page's own files.
+    assert re.findall(r'<script[^>]*\bsrc="([^"]+)"', INDEX) == ["app.js"]
+    assert not re.search(r"<link\b", INDEX)
+    # The page is mounted inside the dashboard's document: no styles on bare tags.
+    style = "\n".join(re.findall(r"<style>(.*?)</style>", INDEX, flags=re.DOTALL))
+    assert style
+    for selector in re.findall(r"(?:^|\})\s*([^{}@]+)\{", style):
+        for part in selector.split(","):
+            first = part.strip().split()[0]
+            assert first.startswith((".", "#dash-root")), part
+
+
+def test_page_colours_are_the_types_tokens_only():
+    allowed = re.compile(
+        r"--(?:color-(?:fg|fg-muted|bg|panel|border-line|ok|warn|bad)"
+        r"|font-anthropic-(?:sans|serif)"
+        r"|cds-font-size-(?:caption|body|heading|title)|cds-font-weight-medium"
+        r"|cds-(?:gap|pad)-(?:xs|sm|md|lg|xl)|cds-radius"
+        r"|cds-chart-(?:muted|status-critical|grid|axis|reference)"
+        r"|cds-text-secondary|cds-surface-popover|cds-border|cds-shadow-popover"
+        r"|cds-dur-slow|cds-ease-out|dash-[a-z-]+|rs-[a-z-]+)$"
+    )
+    for name, text in (("index.html", INDEX), ("app.js", APP)):
+        for token in re.findall(r"var\((--[A-Za-z0-9-]+)", text):
+            assert allowed.match(token), (name, token)
+        # No literal colours: hex, or a colour function.
+        assert not re.search(
+            r"#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b", text
+        ), name
+        assert not re.search(r"\b(?:rgb|rgba|hsl|hsla|oklch)\(", text), name
+
+
+def test_every_chart_svg_is_labelled_for_screen_readers():
+    made = len(re.findall(r"\bchartSvg\(", APP))
+    assert made >= 5  # forest, heatmap, curves, funnel, bars
+    assert APP.count(".append('svg')") == 1  # only inside chartSvg
+    body = APP.split("function chartSvg(", 1)[1].split("\n}\n", 1)[0]
+    assert ".attr('role', 'img')" in body and ".attr('aria-label'," in body
+
+
+def test_provisional_banner_text_present():
+    match = re.search(
+        r'<div[^>]*\bid="provisional-banner"[^>]*>(.*?)</div>', INDEX, flags=re.DOTALL
+    )
+    assert match, "no banner element"
+    assert re.search(r"\bhidden\b", match.group(0).split(">", 1)[0])
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", match.group(1)))
+    assert "Provisional" in text
+    assert "not finished" in text and "inferred" in text
+    # A drawing cannot unhide its own container: the toggle runs from onData.
+    assert "dash.onData(" in APP and "provisional-banner" in APP
+    assert "statuses_authoritative" in APP and "sweep_finished" in APP
+
+
+def test_every_section_id_present():
+    found = re.findall(r'<section\b[^>]*\bid="([a-z]+)"[^>]*>', INDEX)
+    assert tuple(found) == SECTION_IDS
+    hidden = re.findall(r'<section\b[^>]*\bid="([a-z]+)"[^>]*\bhidden\b', INDEX)
+    assert tuple(hidden) == SECTION_IDS[1:]  # all but the open one
+    tabs = re.findall(r'data-tab="([a-z]+)"', INDEX)
+    assert tuple(tabs) == SECTION_IDS
+    assert "dash.setLink(" in APP and "location.hash" in APP
+
+
+def test_page_has_a_print_layout_with_every_section_on_its_own_page():
+    assert "@media print" in INDEX
+    assert "break-before: page" in INDEX
+    assert "beforeprint" in APP and "afterprint" in APP
+
+
+def test_explorer_requires_a_round_and_says_why_it_has_no_intervals():
+    assert "dash.calc('explorer_groups'" in APP
+    body = APP.split("dash.calc('explorer_groups'", 1)[1].split("\n});", 1)[0]
+    assert "dash.params()" in body
+    assert re.search(r"fn:\s*\(arm_rounds\)\s*=>", body)  # named parameters
+    section = INDEX.split('id="explorer"', 1)[1].split("</section>", 1)[0]
+    assert "no confidence interval" in section
+    assert "Choose a round" in section
+
+
+def test_page_round_labels_use_the_reader_names():
+    assert "Rung" not in INDEX and "rung" not in INDEX
+    text = re.sub(r"<[^>]+>", " ", INDEX)
+    assert not re.search(r"\bround [012]\b", text)
+    for name in ROUND_NAMES.values():
+        assert name in INDEX
+
+
+def test_script_round_names_are_the_shared_ones():
+    match = re.search(r"const ROUND_NAMES = \[([^\]]*)\];", APP)
+    assert match, "app.js declares no ROUND_NAMES"
+    names = re.findall(r"'([^']+)'", match.group(1))
+    assert names == [ROUND_NAMES[r] for r in sorted(ROUND_NAMES)]
+
+
+def test_tables_are_marked_once_with_a_row_key():
+    tables = re.findall(r"<table\b([^>]*)>(.*?)</table>", INDEX, flags=re.DOTALL)
+    assert tables
+    for attrs, body in tables:
+        assert 'data-source="' in attrs and 'data-row-key="' in attrs, attrs
+        assert re.search(r"<th\b[^>]*data-field=", body), attrs
+        assert not re.search(r"<td\b", body)  # the cells come from data
