@@ -3,6 +3,7 @@ store batch, and the static rules the page type sets for `index.html` and `app.j
 
 import dataclasses
 import json
+import math
 import re
 import shutil
 import sqlite3
@@ -138,13 +139,17 @@ def _database(
     authoritative: bool = False,
     finished: bool = False,
     histories: dict[str, list[dict[str, Any]]] | None = None,
+    curves: dict[str, list[CurvePoint]] | None = None,
 ) -> sqlite3.Connection:
     """`histories` maps a run id to its stored history; without it every ok run gets
-    `_history`. A run that is not a key of a given `histories` has no stored history."""
+    `_history`. A run that is not a key of a given `histories` has no stored history.
+    `curves` maps a run id to its eval curve; every other ok run gets `_curve`."""
     conn = connect(path)
     upsert_runs(conn, runs)
     for run in runs:
-        if run.status == "ok":
+        if run.wandb_id in (curves or {}):
+            replace_curve(conn, run.wandb_id, (curves or {})[run.wandb_id])
+        elif run.status == "ok":
             replace_curve(conn, run.wandb_id, _curve(run))
         if histories is None and run.status == "ok":
             replace_history(conn, run.wandb_id, _history(run))
@@ -1279,11 +1284,23 @@ def test_arm_rounds_meta_documents_every_added_column(end_values):
     text = _meta(doc)["Columns the export adds"]["value"]
     # `ok_seeds` is the analysis table's own list of seeds, not a count the export adds.
     added = [c for c in doc["rows"][0] if c.endswith("_seeds") and c != "ok_seeds"]
-    assert len(added) == 12
+    assert len(added) == 24
     for count in added:
         assert f"`{count.removesuffix('_seeds')}`" in text
-    assert "`wall_vs_uniform`" in text and "`<column>_seeds`" in text
-    assert "shared GPU" in text and "9%" in text
+    assert "`<column>_seeds`" in text
+    # The columns without a count are documented too, each on a line of its own.
+    for column in (
+        "step_budget",
+        "first_reward_applicable",
+        "uniform_wall_s",
+        "wall_vs_uniform",
+        "side_model",
+        "side_premium",
+    ):
+        assert column in doc["rows"][0]
+        assert f"\n`{column}`" in text
+    assert "shared GPU" in text
+    assert "9%" not in text  # no number the export did not compute
     assert "def _end_columns" in _meta(doc)["Export step"]["value"]
 
 
@@ -1675,3 +1692,459 @@ def test_series_datasets_say_how_a_point_is_made(tmp_path: Path):
     assert "IQM" in files["train_curves_ic"].description
     code = _meta(_load(files["train_curves_ic"].path))["Code"]["value"]
     assert "def _train_curve_rows" in code and "def iqm_per_point" in code
+
+
+# --- arm_rounds and runs: corrected first reward, derived quantities, equal-wall AUC --------------
+
+D_BUDGET = 20_000
+_FULL_UPDATE = {
+    "num_envs": 4096,
+    "rollout_len": 24,
+    "ppo": {"epochs": 5, "minibatch_size": 24576},
+}
+
+
+def _points(run: RunRecord, reached: list[float | None]) -> list[CurvePoint]:
+    """A straight ramp of eval success from 0 to the run's final success over `D_BUDGET`,
+    one evaluation per entry of `reached` (the share of eval episodes that got a reward)."""
+    top = run.final_success or 0.0
+    last = len(reached) - 1
+    return [
+        CurvePoint(run.wandb_id, i * D_BUDGET // last, top * i / last, None, r)
+        for i, r in enumerate(reached)
+    ]
+
+
+def _d(
+    run: RunRecord, summary: dict[str, Any] | None = None, **fields: Any
+) -> RunRecord:
+    return dataclasses.replace(
+        run,
+        step_budget=D_BUDGET,
+        summary_json=json.dumps(summary or {}),
+        config_json=json.dumps(_FULL_UPDATE),
+        **fields,
+    )
+
+
+def _derived_export(
+    tmp_path: Path, runs: list[RunRecord], reached: dict[str, list[float | None]]
+) -> dict[str, dict[str, Any]]:
+    """The datasets of `runs`; a run in `reached` gets `_points` as its eval curve."""
+    curves = {
+        r.wandb_id: _points(r, reached[r.wandb_id])
+        for r in runs
+        if r.wandb_id in reached
+    }
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    conn = _database(tmp_path / "d.sqlite", runs, curves=curves)
+    files = export_datasets(conn, tmp_path / "out")
+    return {f.id: _load(f.path) for f in files}
+
+
+def _first_reward_runs() -> tuple[list[RunRecord], dict[str, list[float | None]]]:
+    """Round 1 of maze: uniform and three walk arms, one seed each, all with AUC 0 but the
+    last; a dense group beside it."""
+    uniform = _d(uniform_runs([0.0], round=0)[0])
+    a = _d(walk_runs("rnd", [0.0], round=0)[0])
+    b = _d(walk_runs("random", [0.0], round=0)[0])
+    c = _d(walk_runs("slope", [0.4], round=0)[0])
+    dense = _d(uniform_runs([0.5], round=0, task="claw")[0])
+    reached: dict[str, list[float | None]] = {
+        uniform.wandb_id: [1.0, 0.0, 0.0, 0.0, 0.0],  # reward at step 0, never again
+        a.wandb_id: [1.0, 0.0, 0.5, 1.0, 1.0],  # at step 0, and again from 10,000
+        b.wandb_id: [0.0, 0.0, 0.0, 0.25, 0.0],  # first at 15,000
+        c.wandb_id: [0.0, 1.0, 1.0, 1.0, 1.0],  # first at 5,000
+        dense.wandb_id: [1.0, 1.0, 1.0, 1.0, 1.0],
+    }
+    return [uniform, a, b, c, dense], reached
+
+
+def test_runs_dataset_has_the_first_reward_after_the_step_0_evaluation(tmp_path: Path):
+    runs, reached = _first_reward_runs()
+    docs = _derived_export(tmp_path, runs, reached)
+    rows = {r["arm"]: r for r in docs["runs"]["rows"]}
+    a = rows["maze/walk[p_task=0.5]/rnd"]
+    assert (a["first_reward_applicable"], a["reward_at_start"]) == (True, True)
+    assert a["first_reward_after_start"] == 10_000
+    b = rows["maze/walk[p_task=0.5]/random"]
+    assert (b["reward_at_start"], b["first_reward_after_start"]) == (False, 15_000)
+    uniform = rows["maze/uniform/-"]
+    assert (uniform["reward_at_start"], uniform["first_reward_after_start"]) == (
+        True,
+        None,
+    )
+    dense = rows["claw/uniform/-"]
+    assert dense["first_reward_applicable"] is False
+    assert (
+        dense["reward_at_start"] is None and dense["first_reward_after_start"] is None
+    )
+
+
+def test_arm_rounds_has_the_corrected_first_reward_medians(tmp_path: Path):
+    walk = walk_runs("rnd", SEP_HIGH)
+    runs = [*(_d(r) for r in uniform_runs(SEP_LOW)), *(_d(r) for r in walk)]
+    reached: dict[str, list[float | None]] = {
+        runs[3].wandb_id: [1.0, 0.0, 1.0, 1.0, 1.0],  # 10,000
+        runs[4].wandb_id: [0.0, 0.0, 0.0, 0.0, 1.0],  # 20,000
+        runs[5].wandb_id: [1.0, 0.0, 0.0, 0.0, 0.0],  # never after the start
+    }
+    docs = _derived_export(tmp_path, runs, reached)
+    row = one_row(docs["arm_rounds"]["rows"], arm=WALK)
+    assert row["first_reward_applicable"] is True
+    assert (row["first_reward_after_start"], row["first_reward_after_start_seeds"]) == (
+        15_000,
+        2,
+    )
+    assert row["reward_at_start_share"] == pytest.approx(2 / 3)
+    assert row["reward_at_start_share_seeds"] == 3
+    # Uniform's curves have no reached share at all: nothing is known, nothing is made up.
+    uniform = one_row(docs["arm_rounds"]["rows"], arm="maze/uniform/-")
+    assert uniform["reward_at_start_share"] is None
+    assert uniform["reward_at_start_share_seeds"] == 0
+    text = _meta(docs["arm_rounds"])["Columns the export adds"]["value"]
+    assert "`first_reward_after_start`" in text and "`reward_at_start_share`" in text
+
+
+def test_first_reward_does_not_apply_to_a_dense_group(tmp_path: Path):
+    runs = [_d(r) for r in uniform_runs(SEP_LOW, task="claw")]
+    reached: dict[str, list[float | None]] = {r.wandb_id: [1.0] * 5 for r in runs}
+    docs = _derived_export(tmp_path, runs, reached)
+    (row,) = docs["arm_rounds"]["rows"]
+    assert row["first_reward_applicable"] is False
+    assert row["first_reward_after_start"] is None
+    assert row["first_reward_after_start_seeds"] == 0
+    assert row["reward_at_start_share"] is None
+
+
+def test_first_reward_step_meta_says_seeds_without_a_reward_are_left_out(exported):
+    _, docs = exported
+    text = _meta(docs["arm_rounds"])["Columns the export adds"]["value"]
+    line = next(x for x in text.split("\n") if x.startswith("`first_reward_step`"))
+    assert (
+        "never" in line and "left out" in line and "`first_reward_step_seeds`" in line
+    )
+
+
+def test_pruning_audit_says_whether_the_round_1_tie_breakers_could_tell_arms_apart(
+    tmp_path: Path,
+):
+    runs, reached = _first_reward_runs()
+    # What train.py stored: reached and 0 steps for the two runs with reward at step 0.
+    stored = {
+        "maze/uniform/-": (1.0, 0.0),
+        "maze/walk[p_task=0.5]/rnd": (1.0, 0.0),
+        "maze/walk[p_task=0.5]/random": (1.0, 15_000.0),
+        "maze/walk[p_task=0.5]/slope": (1.0, 5_000.0),
+        "claw/uniform/-": (1.0, 0.0),
+    }
+    runs = [
+        dataclasses.replace(
+            r,
+            reached_reward=stored[r.arm_label or ""][0],
+            steps_to_first_reward=stored[r.arm_label or ""][1],
+        )
+        for r in runs
+    ]
+    docs = _derived_export(tmp_path, runs, reached)
+    maze = one_row(docs["pruning_audit"]["rows"], group="maze")
+    assert maze["r0_arms"] == 4
+    assert maze["r0_auc_tied_arms"] == 3  # the three arms at AUC 0
+    assert maze["r0_tied_reward_at_start_share"] == pytest.approx(2 / 3)
+    assert maze["r0_tied_distinct_tiebreaks"] == 2  # (1, 0 steps) twice, (1, 15,000)
+    assert maze["r0_tiebreak"] == "uninformative"
+    claw = one_row(docs["pruning_audit"]["rows"], group="claw")
+    assert (claw["r0_auc_tied_arms"], claw["r0_tiebreak"]) == (0, "not needed")
+    assert claw["r0_tied_reward_at_start_share"] is None
+    meta = _meta(docs["pruning_audit"])
+    assert "`r0_tiebreak`" in meta["Columns the export adds"]["value"]
+    assert "def _tiebreak_columns" in meta["Export step"]["value"]
+
+
+def test_pruning_tie_breakers_are_informative_when_few_runs_start_with_reward(
+    tmp_path: Path,
+):
+    runs, reached = _first_reward_runs()
+    reached[runs[0].wandb_id] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    reached[runs[1].wandb_id] = [0.0, 0.0, 0.5, 1.0, 1.0]
+    docs = _derived_export(tmp_path, runs, reached)
+    maze = one_row(docs["pruning_audit"]["rows"], group="maze")
+    assert maze["r0_tied_reward_at_start_share"] == 0.0
+    assert maze["r0_tiebreak"] == "informative"
+
+
+def _quantity_runs() -> list[RunRecord]:
+    """maze, final round. `ball/slope` and `ball/rnd` (a side model) with three seeds each,
+    uniform, `buffer_scored`, `own_success` and `phased`."""
+    uniform = [
+        _d(r, wall_s=w, env_steps_total=20_000.0)
+        for r, w in zip(uniform_runs(SEP_LOW), (10.0, 10.0, 10.0), strict=True)
+    ]
+    plain = [
+        _d(
+            r,
+            {
+                "method/replaced_total": replaced,
+                "method/fallback_total": fallback,
+                "method/buffer_size": 100,
+                "ppo/n_minibatches": minibatches,
+                "ppo/kl_stopped": stopped,
+                "ic/success": ic,
+            },
+            wall_s=w,
+            env_steps_total=20_000.0,
+        )
+        for r, replaced, fallback, minibatches, stopped, ic, w in zip(
+            arm_runs("ball", "slope", SEP_HIGH, method_kw=HALF),
+            (0, 200, 400),
+            (0, 50, 200),
+            (20, 10, 5),
+            (0, 1, 1),
+            (0.9, 0.9, 0.9),
+            (20.0, 20.0, 40.0),
+            strict=True,
+        )
+    ]
+    side = [
+        _d(r, wall_s=w, env_steps_total=20_000.0)
+        for r, w in zip(
+            arm_runs("ball", "rnd", SEP_HIGH, method_kw=HALF),
+            (22.0, 33.0, 44.0),
+            strict=True,
+        )
+    ]
+    # 64 slots at p_task 0.5, all the draws on 16 of them: H = ln 2 + 0.5 * ln 16.
+    entropy = math.log(2) + 0.5 * math.log(16)
+    scored = [
+        _d(r, {"ic/sampling_entropy": entropy, "method/buffer_size": 64})
+        for r in arm_runs("buffer_scored", "slope", [0.5, 0.6], method_kw=HALF)
+    ]
+    own = [
+        _d(r, {"method/trajectories": t})
+        for r, t in zip(
+            arm_runs("own_success", None, [0.5, 0.6, 0.7], method_kw=HALF),
+            (0, 0, 3),
+            strict=True,
+        )
+    ]
+    phased = [
+        _d(r, {"method/phase": ph})
+        for r, ph in zip(
+            arm_runs("phased", None, [0.5, 0.6], method_kw=HALF), (0, 1), strict=True
+        )
+    ]
+    return [*uniform, *plain, *side, *scored, *own, *phased]
+
+
+@pytest.fixture
+def quantities(tmp_path: Path) -> dict[str, dict[str, Any]]:
+    return _derived_export(tmp_path, _quantity_runs(), {})
+
+
+def test_arm_rounds_has_whole_run_throughput(quantities):
+    row = one_row(quantities["arm_rounds"]["rows"], arm="maze/ball[p_task=0.5]/slope")
+    # 20,000 steps in 20, 20 and 40 s: 1,000, 1,000 and 500 steps a second.
+    assert (row["env_steps_per_s"], row["env_steps_per_s_seeds"]) == (1000.0, 3)
+
+
+def test_arm_rounds_has_turnover_fallback_and_never_replaced(quantities):
+    rows = quantities["arm_rounds"]["rows"]
+    row = one_row(rows, arm="maze/ball[p_task=0.5]/slope")
+    assert (row["turnover"], row["turnover_seeds"]) == (2.0, 3)  # median of 0, 2 and 4
+    assert row["never_replaced_share"] == pytest.approx(1 / 3)
+    assert row["never_replaced_share_seeds"] == 3
+    # 50 / 200 and 200 / 400; the seed with no replacement has no fallback share.
+    assert (row["fallback_share"], row["fallback_share_seeds"]) == (0.375, 2)
+    uniform = one_row(rows, arm="maze/uniform/-")
+    assert uniform["turnover"] is None and uniform["never_replaced_share"] is None
+
+
+def test_arm_rounds_has_update_completion_and_the_kl_stopped_share(quantities):
+    row = one_row(quantities["arm_rounds"]["rows"], arm="maze/ball[p_task=0.5]/slope")
+    # 20, 10 and 5 of the 20 minibatches of a full update.
+    assert (row["update_completion"], row["update_completion_seeds"]) == (0.5, 3)
+    assert row["kl_stopped_share"] == pytest.approx(2 / 3)
+    assert row["kl_stopped_share_seeds"] == 3
+
+
+def test_arm_rounds_has_the_transfer_gap(quantities):
+    row = one_row(quantities["arm_rounds"]["rows"], arm="maze/ball[p_task=0.5]/slope")
+    # ic/success 0.9 against final eval success 0.7, 0.8 and 0.9.
+    assert row["transfer_gap"] == pytest.approx(0.1) and row["transfer_gap_seeds"] == 3
+
+
+def test_arm_rounds_has_the_effective_pool_share_for_weighted_pools_only(quantities):
+    rows = quantities["arm_rounds"]["rows"]
+    scored = one_row(rows, arm="maze/buffer_scored[p_task=0.5]/slope")
+    assert scored["effective_pool_share"] == pytest.approx(0.25)
+    assert scored["effective_pool_share_seeds"] == 2
+    ball = one_row(rows, arm="maze/ball[p_task=0.5]/slope")
+    assert (
+        ball["effective_pool_share"] is None and ball["effective_pool_share_seeds"] == 0
+    )
+    text = _meta(quantities["arm_rounds"])["Columns the export adds"]["value"]
+    line = next(x for x in text.split("\n") if x.startswith("`effective_pool_share`"))
+    for method in ("buffer_scored", "visited_count", "own_success", "phased"):
+        assert method in line
+    assert "uniformly" in line  # why it is null for the other methods
+
+
+def test_arm_rounds_has_the_share_of_inert_seeds(quantities):
+    rows = quantities["arm_rounds"]["rows"]
+    own = one_row(rows, arm="maze/own_success[p_task=0.5]/-")
+    assert own["inert_share"] == pytest.approx(2 / 3) and own["inert_share_seeds"] == 3
+    phased = one_row(rows, arm="maze/phased[p_task=0.5]/-")
+    assert (phased["inert_share"], phased["inert_share_seeds"]) == (0.5, 2)
+    assert one_row(rows, arm="maze/uniform/-")["inert_share"] is None
+
+
+def test_arm_rounds_has_the_side_model_premium_against_the_same_methods_other_scores(
+    quantities,
+):
+    rows = quantities["arm_rounds"]["rows"]
+    side = one_row(rows, arm="maze/ball[p_task=0.5]/rnd")
+    # Its median wall time, 33 s, over the 20 s of `ball` under `slope`, which has none.
+    assert (side["side_model"], side["side_premium"]) == ("rnd", pytest.approx(1.65))
+    plain = one_row(rows, arm="maze/ball[p_task=0.5]/slope")
+    assert plain["side_model"] is None and plain["side_premium"] is None
+    text = _meta(quantities["arm_rounds"])["Columns the export adds"]["value"]
+    line = next(x for x in text.split("\n") if x.startswith("`side_premium`"))
+    for name in ("rnd", "success_classifier", "step_distance"):
+        assert name in line
+
+
+def test_side_premium_is_none_without_a_score_to_compare_with(tmp_path: Path):
+    runs = [
+        _d(r, wall_s=30.0) for r in arm_runs("ball", "rnd", SEP_HIGH, method_kw=HALF)
+    ]
+    runs += [_d(r, wall_s=10.0) for r in uniform_runs(SEP_LOW)]
+    # `walk` has a plain score, but it is another method: no comparison for `ball`.
+    runs += [_d(r, wall_s=10.0) for r in walk_runs("slope", SEP_HIGH)]
+    docs = _derived_export(tmp_path, runs, {})
+    row = one_row(docs["arm_rounds"]["rows"], arm="maze/ball[p_task=0.5]/rnd")
+    assert row["side_model"] == "rnd" and row["side_premium"] is None
+
+
+def test_wall_vs_uniform_compares_within_the_same_group_and_round(tmp_path: Path):
+    """Uniform runs at two rounds and in two groups, each at its own wall time: the ratio
+    must use the uniform of the arm's own group and round, never a pooled one."""
+    cells = {
+        ("maze", 1): 10.0,
+        ("maze", 2): 40.0,
+        ("claw", 1): 100.0,
+        ("claw", 2): 400.0,
+    }
+    runs: list[RunRecord] = []
+    for (task, round), wall in cells.items():
+        runs += [
+            _d(r, wall_s=wall) for r in uniform_runs(SEP_LOW, task=task, round=round)
+        ]
+        runs += [
+            _d(r, wall_s=3 * wall)
+            for r in walk_runs("rnd", SEP_HIGH, task=task, round=round)
+        ]
+    docs = _derived_export(tmp_path, runs, {})
+    rows = docs["arm_rounds"]["rows"]
+    for (task, round), wall in cells.items():
+        row = one_row(rows, arm=f"{task}/walk[p_task=0.5]/rnd", round=round)
+        assert row["uniform_wall_s"] == wall, (task, round)
+        assert row["wall_vs_uniform"] == pytest.approx(3.0), (task, round)
+
+
+def test_arm_rounds_meta_reports_the_wall_time_spread_of_uniform_it_computed(
+    tmp_path: Path,
+):
+    # maze: uniform at 9, 10 and 11 s (cv = 1 / 10); claw: 80 and 120 s (cv = 28.28 / 100).
+    runs = [
+        _d(r, wall_s=w)
+        for r, w in zip(uniform_runs(SEP_LOW), (9.0, 10.0, 11.0), strict=True)
+    ]
+    runs += [
+        _d(r, wall_s=w)
+        for r, w in zip(
+            uniform_runs([0.1, 0.2], task="claw"), (80.0, 120.0), strict=True
+        )
+    ]
+    runs += [
+        _d(r, wall_s=5.0) for r in uniform_runs([0.3], task="arm_sparse")
+    ]  # one run
+    docs = _derived_export(tmp_path, runs, {})
+    text = _meta(docs["arm_rounds"])["Wall-time spread of uniform"]["value"]
+    median_cv = (0.1 + math.sqrt(800) / 100) / 2
+    assert f"{100 * median_cv:.1f}%" in text  # 19.1%
+    assert "2 group-round cells" in text and "1 cell" in text
+    assert "9%" not in _meta(docs["arm_rounds"])["Columns the export adds"]["value"]
+
+
+def test_wall_time_spread_says_so_when_no_cell_has_two_uniform_runs(tmp_path: Path):
+    runs = [_d(r, wall_s=10.0) for r in uniform_runs([0.3])]
+    docs = _derived_export(tmp_path, runs, {})
+    text = _meta(docs["arm_rounds"])["Wall-time spread of uniform"]["value"]
+    assert "cannot be estimated" in text
+
+
+def _wall_runs() -> list[RunRecord]:
+    """One seed each: uniform (10 s, ends at 0.4), a walk arm twice as slow (20 s, ends at
+    0.8) and one twice as fast (5 s, ends at 0.8)."""
+    return [
+        _d(uniform_runs([0.2])[0], wall_s=10.0, final_success=0.4),
+        _d(walk_runs("rnd", [0.4])[0], wall_s=20.0, final_success=0.8),
+        _d(walk_runs("slope", [0.4])[0], wall_s=5.0, final_success=0.8),
+    ]
+
+
+def test_auc_equal_wall_scores_every_run_over_uniforms_median_wall_time(tmp_path: Path):
+    runs = _wall_runs()
+    docs = _derived_export(tmp_path, runs, {r.wandb_id: [None] * 5 for r in runs})
+    rows = {r["arm"]: r for r in docs["arm_rounds"]["rows"]}
+    uniform = rows["maze/uniform/-"]
+    # As fast as itself: the plain area under its ramp to 0.4.
+    assert uniform["auc_equal_wall"] == pytest.approx(0.2)
+    assert (uniform["auc_equal_wall_seeds"], uniform["uniform_wall_s"]) == (1, 10.0)
+    # Twice as slow: only the first half of its ramp, 0 to 0.4, fits in 10 s.
+    slow = rows["maze/walk[p_task=0.5]/rnd"]
+    assert slow["auc_equal_wall"] == pytest.approx(0.2)
+    assert slow["iqm_auc"] == 0.4  # the AUC over env steps stays beside it
+    # Twice as fast: its ramp to 0.8 in 5 s (area 2), then 0.8 held for 5 s (area 4).
+    fast = rows["maze/walk[p_task=0.5]/slope"]
+    assert fast["auc_equal_wall"] == pytest.approx(0.6)
+    per_run = {r["arm"]: r["auc_equal_wall"] for r in docs["runs"]["rows"]}
+    assert per_run["maze/walk[p_task=0.5]/slope"] == pytest.approx(0.6)
+
+
+def test_auc_equal_wall_is_the_iqm_over_the_ok_seeds(tmp_path: Path):
+    uniform = [_d(r, wall_s=10.0, final_success=0.4) for r in uniform_runs(SEP_LOW)]
+    finals = (0.2, 0.4, 0.6, 0.8, 1.0)
+    walk = [
+        _d(r, wall_s=10.0, final_success=f)
+        for r, f in zip(walk_runs("rnd", [0.5] * 5), finals, strict=True)
+    ]
+    runs = [*uniform, *walk]
+    docs = _derived_export(tmp_path, runs, {r.wandb_id: [None] * 5 for r in runs})
+    row = one_row(docs["arm_rounds"]["rows"], arm=WALK)
+    # Per seed half the final success: 0.1 ... 0.5. The IQM of five keeps the middle three.
+    assert row["auc_equal_wall"] == pytest.approx(iqm(np.asarray(finals) / 2))
+    assert row["auc_equal_wall_seeds"] == 5
+
+
+def test_auc_equal_wall_is_none_without_uniform_or_a_wall_time(tmp_path: Path):
+    runs = [_d(r, wall_s=10.0) for r in walk_runs("rnd", SEP_HIGH)]
+    runs += [_d(r, wall_s=None) for r in walk_runs("slope", SEP_HIGH, task="claw")]
+    runs += [_d(r, wall_s=10.0) for r in uniform_runs(SEP_LOW, task="claw")]
+    docs = _derived_export(tmp_path, runs, {r.wandb_id: [None] * 5 for r in runs})
+    rows = docs["arm_rounds"]["rows"]
+    no_uniform = one_row(rows, arm=WALK)
+    assert (
+        no_uniform["auc_equal_wall"] is None and no_uniform["auc_equal_wall_seeds"] == 0
+    )
+    no_wall = one_row(rows, arm="claw/walk[p_task=0.5]/slope")
+    assert no_wall["auc_equal_wall"] is None
+
+
+def test_auc_equal_wall_meta_says_it_is_an_approximation(quantities):
+    text = _meta(quantities["arm_rounds"])["Columns the export adds"]["value"]
+    line = next(x for x in text.split("\n") if x.startswith("`auc_equal_wall`"))
+    assert "approximation" in line and "constant cost per step" in line
+    assert "start-up" in line and "`_runtime`" in line
+    runs_text = _meta(quantities["runs"])["Columns the export adds"]["value"]
+    assert "`auc_equal_wall`" in runs_text and "`first_reward_after_start`" in runs_text

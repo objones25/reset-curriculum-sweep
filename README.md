@@ -280,6 +280,17 @@ for size; a file over the 15 MB a dataset may hold is an export error. Their row
 join keys (`arm` and `round` into `arm_rounds`, `wandb_id` into `runs`), where the step budget
 of the grid is.
 
+The export also derives, without changing any analysis table: on `runs` and `arm_rounds` the
+first reward with the step-0 evaluation set apart (`first_reward_after_start`,
+`reward_at_start`; `train.py`'s `steps_to_first_reward` counts that evaluation), whole-run
+throughput, effective pool share, turnover, fallback share, update completion, transfer gap,
+inert and KL-stopped shares, the side-model premium, wall time against `uniform` of the same
+task group and round, and `auc_equal_wall`, an approximate AUC over equal wall-clock time
+(constant cost per step; `results/wallclock.py` also has the exact variant, which reads
+`_runtime` from the stored histories and is not exported yet). `pruning_audit` gains `r0_*`
+columns saying whether Round 1's tie-breakers could tell tied arms apart. Each dataset's meta
+entry "Columns the export adds" defines them.
+
 ## Known limits
 
 - With 3 seeds, the IQM (25% trimmed mean) drops no runs, so it equals the mean. At 5 seeds it

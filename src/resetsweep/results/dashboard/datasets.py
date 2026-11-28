@@ -42,7 +42,14 @@ from urllib.parse import quote
 
 import numpy as np
 
-from resetsweep.results import analysis, contrasts, cost, questions
+from resetsweep.results import (
+    analysis,
+    contrasts,
+    cost,
+    derived,
+    questions,
+    wallclock,
+)
 from resetsweep.results.analysis import FINAL_ROUND
 from resetsweep.results.common import ROUND_NAMES, is_claim, provenance
 from resetsweep.results.dashboard.history_curves import (
@@ -63,12 +70,14 @@ from resetsweep.results.glossary import Glossary, load_glossary
 from resetsweep.results.records import RunRecord
 from resetsweep.results.store import (
     iter_histories,
+    read_curve_points,
     read_curves,
     read_progress,
     read_result_tables,
     read_runs,
     read_snapshot,
 )
+from resetsweep.sweep.stats import iqm
 
 DATASET_IDS: Final = (
     "snapshot",
@@ -157,6 +166,18 @@ class DatasetFile:
 
 
 @dataclass(frozen=True)
+class _Derived:
+    """What `_derive` works out once for the datasets that share it."""
+
+    ok_runs: Mapping[tuple[str, int], list[RunRecord]]  # (arm, round) -> its ok runs
+    uniform_wall: Mapping[
+        tuple[str, int], list[float]
+    ]  # (group, round) -> wall seconds
+    first_reward: Mapping[str, derived.FirstReward]  # every sweep run
+    auc_equal_wall: Mapping[str, float]  # the runs that have one
+
+
+@dataclass(frozen=True)
 class _Inputs:
     """Everything the row builders read, loaded from the database once."""
 
@@ -167,6 +188,7 @@ class _Inputs:
     progress: Sequence[tuple[int, str, float | None]]
     curves: Mapping[str, list[tuple[int, float]]]
     series: Mapping[str, RunSeries]  # sweep runs with a stored history, on their grid
+    derived: _Derived
     glossary: Glossary
     wandb_project: str | None
 
@@ -335,10 +357,12 @@ def _run_rows(inputs: _Inputs) -> list[Row]:
     """One row per sweep run and per tuning run (`kind`), as stored at ingest, without the
     raw config and summary JSON. `wandb_url` is the run's W&B page when the project is known.
     `ppo_*` are the run's last logged PPO statistics (`ppo/*` in the W&B summary), None when
-    missing or not a finite number."""
+    missing or not a finite number. The columns computed here, from the eval curve and the
+    stored values, are documented in the meta entry "Columns the export adds"."""
     rows: list[Row] = []
     for r in inputs.runs:
         summary = json.loads(r.summary_json)
+        first = inputs.derived.first_reward.get(r.wandb_id)
         url = (
             None
             if inputs.wandb_project is None
@@ -377,6 +401,14 @@ def _run_rows(inputs: _Inputs) -> list[Row]:
                 "wall_s": r.wall_s,
                 "steps_per_s": r.steps_per_s,
                 **{f"ppo_{k}": _number(summary.get(f"ppo/{k}")) for k in _PPO_HEALTH},
+                "first_reward_applicable": None if first is None else first.applicable,
+                "reward_at_start": None if first is None else first.at_start,
+                "first_reward_after_start": None
+                if first is None
+                else first.after_start,
+                "env_steps_per_s": derived.env_steps_per_s(r),
+                "side_model": derived.side_model(r),
+                "auc_equal_wall": inputs.derived.auc_equal_wall.get(r.wandb_id),
                 "created_at": r.created_at,
             }
         )
@@ -754,14 +786,41 @@ _END_SUMMARY: Final[Mapping[str, str]] = MappingProxyType(
 )
 # Median columns read from the stored run record: column -> `RunRecord` field.
 _END_RECORD: Final = ("steps_to_first_reward", "wall_s", "steps_per_s")
+# Median columns computed per run by `results.derived`: column -> function of the run.
+_DERIVED_MEDIANS: Final[Mapping[str, Callable[[RunRecord], float | None]]] = (
+    MappingProxyType(
+        {
+            "env_steps_per_s": derived.env_steps_per_s,
+            "effective_pool_share": derived.effective_pool_share,
+            "turnover": derived.turnover,
+            "fallback_share": derived.fallback_share,
+            "update_completion": derived.update_completion,
+            "transfer_gap": derived.transfer_gap,
+        }
+    )
+)
+# Share columns: the share of the ok seeds for which a yes/no of the run is yes.
+_DERIVED_SHARES: Final[Mapping[str, Callable[[RunRecord], bool | None]]] = (
+    MappingProxyType(
+        {
+            "never_replaced_share": derived.never_replaced,
+            "kl_stopped_share": derived.kl_stopped,
+            "inert_share": derived.inert,
+        }
+    )
+)
 _UNIFORM: Final = "uniform"
 
 _ARM_ROUND_COLUMNS_TEXT: Final = (
-    "Each of these is the median over the arm-round's ok seeds (one run per seed, as in "
-    "every statistic) of one number per run, taken from the run's W&B summary: the last "
-    "value the run logged. A seed whose value is missing or not a finite number is left "
-    "out, and `<column>_seeds` is the number of seeds the median was taken over; the "
-    "column is null when that is 0.\n"
+    "Unless a line says otherwise, each of these is the median over the arm-round's ok "
+    "seeds (one run per seed, as in every statistic) of one number per run, taken from "
+    "the run's W&B summary: the last value the run logged. A seed whose value is missing "
+    "or not a finite number is left out, and `<column>_seeds` is the number of seeds the "
+    "median was taken over; the column is null when that is 0. A `_share` column is the "
+    "share of the seeds with a known yes or no for which it is yes, and its `_seeds` the "
+    "number of those seeds.\n"
+    "`step_budget`: the env-step budget of the round, the same for every run of the "
+    "arm-round. No `_seeds` column.\n"
     "`end_ic_success`: `ic/success`, the success share over the start states the "
     "curriculum used, at the end of training.\n"
     "`end_ic_never_succeeded_share`: `ic/never_succeeded_share` at the end.\n"
@@ -769,21 +828,109 @@ _ARM_ROUND_COLUMNS_TEXT: Final = (
     "`end_curriculum_return`: `train/curriculum_return` at the end.\n"
     "`end_ppo_explained_var`, `end_ppo_approx_kl`: `ppo/explained_var` and "
     "`ppo/approx_kl` of the last PPO update.\n"
-    "`first_reward_step`: the summary's `first_reward_step`.\n"
+    "`first_reward_step`: the summary's `first_reward_step`, the env steps charged when "
+    "a training (curriculum) episode first got a reward. A seed whose training never got "
+    "a reward logs NaN and is left out of the median, so `first_reward_step_seeds` is "
+    "the number of seeds that did get one.\n"
     "`steps_to_first_reward`: env steps charged when an evaluation first reached the "
-    "reward; a seed that never did is left out (see `reached_share`).\n"
+    "reward, as `train.py` stored it: the evaluation at step 0 counts, so it is 0 "
+    "wherever an untrained policy is paid. A seed that never reached it is left out "
+    "(see `reached_share`). Prefer `first_reward_after_start`.\n"
+    "`first_reward_applicable`: false on a dense-reward task group "
+    "(`sweep.arms.DENSE_TASKS`), where every policy is paid at once; the two columns "
+    "below are then null. No `_seeds` column.\n"
+    "`first_reward_after_start`: env steps charged at the first evaluation after step 0 "
+    "in which any eval episode reached the reward, from the stored eval curve. A seed "
+    "that never did is left out of the median: compare `first_reward_after_start_seeds` "
+    "with `seeds_ok`.\n"
+    "`reward_at_start_share`: the share of seeds whose evaluation at step 0, before any "
+    "training, already reached the reward.\n"
     "`overhead_share`: (walk + scout + screen env steps) / total env steps charged; a "
     "seed needs all four counts.\n"
     "`wall_s`: the run's wall-clock seconds.\n"
-    "`steps_per_s`: `perf/steps_per_s`, of the last update.\n"
+    "`steps_per_s`: `perf/steps_per_s`, of the last update only.\n"
+    "`env_steps_per_s`: whole-run throughput, total env steps charged / `wall_s`. It "
+    "includes the run's start-up time, so it must not be compared across rounds.\n"
     "`side_ms_per_update`: `side/wall_ms_per_update`, the side model's wall time per "
     "update; null for an arm that does not log it.\n"
-    "`wall_vs_uniform`: the arm-round's median `wall_s` divided by the median `wall_s` "
-    "of the ok runs of `uniform` in the same task group and round; null when uniform "
-    "has no ok run with a wall time there. It has no `_seeds` column.\n"
-    "Wall time on a shared GPU is noisy: identical uniform runs in one group and round "
-    "varied by about 9% (coefficient of variation) in this sweep's database, so a "
-    "`wall_vs_uniform` near 1 is not a difference."
+    "`uniform_wall_s`: the median `wall_s` of the ok runs of `uniform` in the same task "
+    "group and round; null when it has none with a wall time. No `_seeds` column.\n"
+    "`wall_vs_uniform`: the arm-round's median `wall_s` / `uniform_wall_s`. No `_seeds` "
+    'column. Wall time on a shared GPU is noisy; see "Wall-time spread of uniform" '
+    "for how far identical uniform runs differ in this export.\n"
+    "`side_model`: the side model the arm trains beside the policy, or null. The side "
+    "models are the scores built on `scores.side_models._SideModel`: rnd, "
+    "success_classifier and step_distance (which `visited_count` trains when its count "
+    "rule is `embedding`). No `_seeds` column.\n"
+    "`side_premium`: for an arm with a side model (rnd, success_classifier or "
+    "step_distance), its median `wall_s` divided by the median `wall_s` of the ok runs, "
+    "in the same task group and round, of the arms of the same method that have no side "
+    "model. Null for an arm without a side model and where no such arm ran. No `_seeds` "
+    "column.\n"
+    "`effective_pool_share`: exp((H - Hb(p_task)) / (1 - p_task)) / `method/buffer_size`, "
+    "with H the final `ic/sampling_entropy` and Hb the binary entropy: the share of the "
+    "pool the draws effectively fall on. Only for buffer_scored, visited_count, "
+    "own_success and phased; null for the other methods, which draw their pool uniformly, "
+    "so that it would be 1 by construction.\n"
+    "`turnover`: `method/replaced_total` / `method/buffer_size`, how many times over the "
+    "pool was replaced; null for a method that does not count replacements.\n"
+    "`never_replaced_share`: the share of seeds with `method/replaced_total` = 0.\n"
+    "`fallback_share`: `method/fallback_total` / `method/replaced_total`; a seed with no "
+    "replacement is left out.\n"
+    "`update_completion`: `ppo/n_minibatches` of the last update / "
+    "(epochs x (num_envs x rollout_len // minibatch_size)), from the run's config.\n"
+    "`kl_stopped_share`: the share of seeds whose last PPO update stopped early on the "
+    "KL limit (`ppo/kl_stopped`).\n"
+    "`transfer_gap`: `ic/success` at the end minus the final eval success.\n"
+    "`inert_share`: the share of seeds in which the method never did its own thing: "
+    "own_success with no stored trajectory, phased that never switched. Null for other "
+    "methods.\n"
+    "`auc_equal_wall`: the IQM (not the median) over the ok seeds of each run's AUC over "
+    "equal wall-clock time, beside `iqm_auc`, the AUC over env steps. Per run it is "
+    "(1 / T) x the integral of eval success over time from 0 to T, with T = "
+    "`uniform_wall_s`; an evaluation at env step s is placed at s x `wall_s` / "
+    "`step_budget`, success is linear between evaluations, a run that ends before T "
+    "holds its final success until T, and a slower run is cut off at T. It is an "
+    "approximation: it assumes a constant cost per step, so it ignores the fixed "
+    "start-up cost of a run (about 15 s in this sweep). The exact version needs the time "
+    "each evaluation was logged at, `_runtime` in the stored histories "
+    "(`wallclock.auc_equal_wall_exact`), and is not exported yet."
+)
+_RUN_COLUMNS_TEXT: Final = (
+    "Beside what was stored at ingest, per sweep run (null for a tuning run):\n"
+    "`first_reward_applicable`: false on a dense-reward task group "
+    "(`sweep.arms.DENSE_TASKS`); the two columns below are then null.\n"
+    "`reward_at_start`: the evaluation at step 0, before any training, already reached "
+    "the reward; null when the eval curve does not say.\n"
+    "`first_reward_after_start`: env steps charged at the first evaluation after step 0 "
+    "in which any eval episode reached the reward; null when none did. "
+    "`steps_to_first_reward` and `reached_reward` are what `train.py` stored, which "
+    "counts the evaluation at step 0.\n"
+    "`env_steps_per_s`: total env steps charged / `wall_s`.\n"
+    "`side_model`: rnd, success_classifier or step_distance when the run trains one, "
+    "else null.\n"
+    "`auc_equal_wall`: for an ok run, its AUC over equal wall-clock time against the "
+    "median wall time of `uniform`'s ok runs in the same task group and round; an "
+    "approximation that assumes a constant cost per step (see `arm_rounds`). Null "
+    "without such a uniform run, a wall time or two evaluations."
+)
+_PRUNING_COLUMNS_TEXT: Final = (
+    "Round 1 ranks arms by `sweep.stats.rung0_key`: IQM AUC, then the share of runs "
+    "that reached the reward, then the median steps to the first reward, then the share "
+    "of start states that ever succeeded. The first two tie-breakers count the "
+    "evaluation at step 0, where an untrained policy is already paid on some tasks. "
+    "Over the arms with an ok seed at Round 1 (all their ok seeds):\n"
+    "`r0_arms`: how many there are.\n"
+    "`r0_auc_tied_arms`: how many share their IQM AUC with another arm, so that the "
+    "tie-breakers ordered them.\n"
+    "`r0_tied_reward_at_start_share`: over the ok runs of those tied arms whose eval "
+    "curve says, the share with reward already at step 0. Null without tied arms.\n"
+    "`r0_tied_distinct_tiebreaks`: how many different (share reached, median steps to "
+    "first reward) pairs the tied arms have, as stored; 1 means these two tie-breakers "
+    "told none of them apart.\n"
+    "`r0_tiebreak`: `not needed` (no AUC tie), `uninformative` (ties, and more than half "
+    "of the tied arms' runs had reward at step 0, so reaching the reward says little "
+    "about the arm), or `informative`."
 )
 
 
@@ -802,11 +949,77 @@ def _median(values: Sequence[float | None]) -> tuple[float | None, int]:
     return (float(np.median(finite)) if finite else None), len(finite)
 
 
-def _end_columns(ok_runs: Sequence[RunRecord], uniform_wall_s: float | None) -> Row:
-    """The columns `_arm_round_rows` adds from an arm-round's ok runs: medians of the
-    end-of-training values and of the compute cost, each with `<column>_seeds`, and
-    `wall_vs_uniform` (`uniform_wall_s` is uniform's median wall time in the same group and
-    round, None when it has no ok run)."""
+def _share(flags: Sequence[bool | None]) -> tuple[float | None, int]:
+    """(share of the known flags that are true, how many are known); (None, 0) without any."""
+    known = [flag for flag in flags if flag is not None]
+    return (sum(known) / len(known) if known else None), len(known)
+
+
+def _derive(
+    tables: Mapping[str, list[Row]],
+    runs: Sequence[RunRecord],
+    points: Mapping[str, list[tuple[int, float, float | None]]],
+) -> _Derived:
+    """What several datasets need of the runs: each arm-round's ok runs (the ok runs among
+    its `wandb_ids`, one per seed), uniform's wall times per task group and round, and per
+    sweep run its first reward (`derived.first_reward`) and, for an ok run with a wall
+    time, two evaluations and a uniform run to compare with, its approximate
+    equal-wall-clock AUC (`wallclock.auc_equal_wall`)."""
+    by_id = {r.wandb_id: r for r in runs}
+    ok_runs = {
+        (row["arm"], row["round"]): [
+            by_id[i] for i in row["wandb_ids"] if by_id[i].status == "ok"
+        ]
+        for row in tables["arm_rounds"]
+    }
+    uniform_wall: dict[tuple[str, int], list[float]] = {}
+    for row in tables["arm_rounds"]:
+        if row["method"] == _UNIFORM:
+            uniform_wall.setdefault((row["group"], row["round"]), []).extend(
+                r.wall_s for r in ok_runs[row["arm"], row["round"]] if r.wall_s
+            )
+    first: dict[str, derived.FirstReward] = {}
+    equal_wall: dict[str, float] = {}
+    for r in runs:
+        if r.kind != "sweep" or r.group_label is None or r.round is None:
+            continue
+        curve = points.get(r.wandb_id, [])
+        first[r.wandb_id] = derived.first_reward(
+            [(steps, reached) for steps, _, reached in curve],
+            dense=derived.is_dense(r.group_label),
+        )
+        horizon_s, _ = _median(uniform_wall.get((r.group_label, r.round), []))
+        if (
+            r.status != "ok"
+            or horizon_s is None
+            or not r.wall_s
+            or not r.step_budget
+            or len(curve) < 2
+        ):
+            continue
+        equal_wall[r.wandb_id] = wallclock.auc_equal_wall(
+            [steps for steps, _, _ in curve],
+            [success for _, success, _ in curve],
+            step_budget=r.step_budget,
+            wall_s=r.wall_s,
+            horizon_s=horizon_s,
+        )
+    return _Derived(ok_runs, uniform_wall, first, equal_wall)
+
+
+def _end_columns(
+    ok_runs: Sequence[RunRecord],
+    found: _Derived,
+    *,
+    uniform_wall_s: float | None,
+    plain_wall_s: float | None,
+) -> Row:
+    """The columns `_arm_round_rows` adds from an arm-round's ok runs (documented in the
+    meta entry "Columns the export adds"): medians, each with `<column>_seeds`; shares of
+    the seeds; the first reward with the step-0 evaluation set apart; the IQM of the
+    equal-wall-clock AUC; and the wall time against uniform (`uniform_wall_s`: its median
+    in the same group and round) and against the same method without a side model
+    (`plain_wall_s`: the median over those arms' ok runs, None when there are none)."""
     summaries = [json.loads(r.summary_json) for r in ok_runs]
     per_run: dict[str, list[float | None]] = {
         column: [_number(s.get(key)) for s in summaries]
@@ -815,38 +1028,91 @@ def _end_columns(ok_runs: Sequence[RunRecord], uniform_wall_s: float | None) -> 
     per_run["overhead_share"] = [_overhead_share(r) for r in ok_runs]
     for field in _END_RECORD:
         per_run[field] = [getattr(r, field) for r in ok_runs]
+    for column, value_of in _DERIVED_MEDIANS.items():
+        per_run[column] = [value_of(r) for r in ok_runs]
+    firsts = [found.first_reward[r.wandb_id] for r in ok_runs]
+    per_run["first_reward_after_start"] = [f.after_start for f in firsts]
     out: Row = {}
     for column, values in per_run.items():
         out[column], out[f"{column}_seeds"] = _median(values)
+    flags: dict[str, list[bool | None]] = {
+        column: [flag_of(r) for r in ok_runs]
+        for column, flag_of in _DERIVED_SHARES.items()
+    }
+    flags["reward_at_start_share"] = [f.at_start for f in firsts]
+    for column, values in flags.items():
+        out[column], out[f"{column}_seeds"] = _share(values)
+    out["first_reward_applicable"] = all(f.applicable for f in firsts)
+    equal = [
+        found.auc_equal_wall[r.wandb_id]
+        for r in ok_runs
+        if r.wandb_id in found.auc_equal_wall
+    ]
+    out["auc_equal_wall"] = iqm(np.asarray(equal)) if equal else None
+    out["auc_equal_wall_seeds"] = len(equal)
     wall = out["wall_s"]
+    out["uniform_wall_s"] = uniform_wall_s
     out["wall_vs_uniform"] = (
         None if wall is None or not uniform_wall_s else wall / uniform_wall_s
+    )
+    side = derived.side_model(ok_runs[0]) if ok_runs else None
+    out["side_model"] = side
+    out["side_premium"] = (
+        None
+        if side is None or wall is None or not plain_wall_s
+        else wall / plain_wall_s
     )
     return out
 
 
-def _arm_round_rows(inputs: _Inputs) -> list[Row]:
+def _uniform_spread_text(uniform_wall: Mapping[tuple[str, int], list[float]]) -> str:
+    """How far uniform's ok runs of one task group and round differ in wall time in this
+    export: the coefficient of variation (sample standard deviation over mean), as the
+    median over the cells with at least 2 such runs."""
+    cvs = [
+        float(np.std(walls, ddof=1) / np.mean(walls))
+        for walls in uniform_wall.values()
+        if len(walls) >= 2
+    ]
+    thin = len(uniform_wall) - len(cvs)
+    thin_text = f"{thin} cell{'' if thin == 1 else 's'} have a single uniform run"
+    if not cvs:
+        return (
+            "No task group and round has 2 ok uniform runs with a wall time "
+            f"({thin_text}), so the spread of identical runs cannot be estimated from "
+            "this export; read `wall_vs_uniform` with that in mind."
+        )
+    return (
+        "Wall time on a shared GPU is noisy. Among the ok uniform runs of one task group "
+        f"and round, wall time has a coefficient of variation of {100 * float(np.median(cvs)):.1f}% "
+        f"(sample standard deviation over mean; median over the {len(cvs)} group-round "
+        f"cells with at least 2 such runs; {thin_text}, so there `uniform_wall_s` is one "
+        "run). A `wall_vs_uniform` or `side_premium` within that distance of 1 is not a "
+        "difference. Computed from this export's runs."
+    )
+
+
+def _arm_round_rows(inputs: _Inputs) -> _Built:
     """`arm_rounds` as written, plus `task`, `round_name`, and the arm's row on the
     leaderboard of the same round: `on_leaderboard`, `rank`, `k`, `normalised`,
     `raw_diff_vs_uniform`, `prob_improvement`, `p_bh`, `verdict`, `evidence`, `statuses`,
     `sweep_finished` and `claim` (None, and `claim` false, for an arm that is not on it).
 
-    It also adds the `_end_columns` of the row's ok runs (the ok runs among its
-    `wandb_ids`): medians of what each run logged last and of its compute cost. They are
-    computed here, from the stored runs, and the analysis table is left as it is."""
+    It also adds `step_budget` and the `_end_columns` of the row's ok runs (the ok runs
+    among its `wandb_ids`): what each run logged last, its compute cost and the quantities
+    derived from them. They are computed here, from the stored runs and eval curves, and
+    the analysis table is left as it is."""
     by_id = {r.wandb_id: r for r in inputs.runs}
-    ok_runs = {
-        (row["arm"], row["round"]): [
-            by_id[i] for i in row["wandb_ids"] if by_id[i].status == "ok"
-        ]
-        for row in inputs.tables["arm_rounds"]
-    }
-    uniform_wall: dict[tuple[str, int], list[float | None]] = {}
+    found = inputs.derived
+    # The wall times a side model is compared with: per (method, group, round), those of
+    # the ok runs of the arms that train none.
+    plain_wall: dict[tuple[str, str, int], list[float | None]] = {}
     for row in inputs.tables["arm_rounds"]:
-        if row["method"] == _UNIFORM:
-            uniform_wall.setdefault((row["group"], row["round"]), []).extend(
-                r.wall_s for r in ok_runs[row["arm"], row["round"]]
-            )
+        runs = found.ok_runs[row["arm"], row["round"]]
+        if runs and derived.side_model(runs[0]) is None:
+            plain_wall.setdefault(
+                (row["method"], row["group"], row["round"]), []
+            ).extend(r.wall_s for r in runs)
     boards = {
         (row["arm"], round): row
         for round in ROUND_NAMES
@@ -878,11 +1144,82 @@ def _arm_round_rows(inputs: _Inputs) -> list[Row]:
             statuses=board["statuses"],
             sweep_finished=finished,
         )
+        cell = (row["group"], row["round"])
         out["step_budget"] = by_id[row["wandb_ids"][0]].step_budget
-        uniform_wall_s, _ = _median(uniform_wall.get((row["group"], row["round"]), []))
-        out.update(_end_columns(ok_runs[row["arm"], row["round"]], uniform_wall_s))
+        uniform_wall_s, _ = _median(found.uniform_wall.get(cell, []))
+        plain_wall_s, _ = _median(plain_wall.get((row["method"], *cell), []))
+        out.update(
+            _end_columns(
+                found.ok_runs[row["arm"], row["round"]],
+                found,
+                uniform_wall_s=uniform_wall_s,
+                plain_wall_s=plain_wall_s,
+            )
+        )
         rows.append(out)
-    return rows
+    return _Built(
+        rows, {"Wall-time spread of uniform": _uniform_spread_text(found.uniform_wall)}
+    )
+
+
+_UNINFORMATIVE_SHARE: Final = 0.5
+
+
+def _tiebreak_columns(arm_rows: Sequence[Row], found: _Derived) -> Row:
+    """Whether Round 1's ranking of one task group leaned on tie-breakers that could not
+    tell arms apart (`_PRUNING_COLUMNS_TEXT`). `arm_rows` are the group's `arm_rounds` rows
+    at round 0 with an ok seed. The tie-breakers are computed as `sweep.stats.rung0_key`
+    does, from what was stored: the share of ok runs that reached the reward and the
+    median steps to the first reward, a run that never reached it counting as infinite."""
+    iqms = Counter(row["iqm_auc"] for row in arm_rows)
+    tied = [row for row in arm_rows if iqms[row["iqm_auc"]] > 1]
+    at_start = [
+        found.first_reward[r.wandb_id].at_start
+        for row in tied
+        for r in found.ok_runs[row["arm"], row["round"]]
+    ]
+    share, _ = _share(at_start)
+    keys = {
+        (
+            sum(row["reached_ok"]) / len(row["reached_ok"]),
+            float(
+                np.median(
+                    [
+                        math.inf if steps is None else float(steps)
+                        for steps in row["steps_to_first_reward_ok"]
+                    ]
+                )
+            ),
+        )
+        for row in tied
+    }
+    if not tied:
+        verdict = "not needed"
+    elif share is not None and share > _UNINFORMATIVE_SHARE:
+        verdict = "uninformative"
+    else:
+        verdict = "informative"
+    return {
+        "r0_arms": len(arm_rows),
+        "r0_auc_tied_arms": len(tied),
+        "r0_tied_reward_at_start_share": share,
+        "r0_tied_distinct_tiebreaks": len(keys) if tied else None,
+        "r0_tiebreak": verdict if arm_rows else None,
+    }
+
+
+def _pruning_rows(inputs: _Inputs) -> list[Row]:
+    """`pruning_audit` as written, plus `task` and the `_tiebreak_columns` of the group:
+    whether the Round 1 ranking needed its tie-breakers and whether they could tell the
+    tied arms apart, given how many runs had reward at the step-0 evaluation."""
+    at_r0: dict[str, list[Row]] = {}
+    for row in inputs.tables["arm_rounds"]:
+        if row["round"] == 0 and row["seeds_ok"] >= 1:
+            at_r0.setdefault(row["group"], []).append(row)
+    return [
+        {**row, **_tiebreak_columns(at_r0.get(row["group"], []), inputs.derived)}
+        for row in _table_rows(inputs, name="pruning_audit")
+    ]
 
 
 def _diagnostic_rows(inputs: _Inputs) -> list[Row]:
@@ -937,13 +1274,15 @@ _SPECS: Final[tuple[_Spec, ...]] = (
         "dashboard",
         _run_rows,
         _run_rows,
+        notes=MappingProxyType({"Columns the export adds": _RUN_COLUMNS_TEXT}),
     ),
     _Spec(
         "arm_rounds",
         "Arms by round",
         "One row per arm and round: seeds, per-seed values, IQM AUC and its interval, "
-        "and medians over the ok seeds of the end-of-training values, the overhead share "
-        "and the compute cost (wall time, also against uniform).",
+        "and over the ok seeds the end-of-training values, the first reward after the "
+        "start, quantities derived from the logs, the compute cost against uniform and "
+        "the AUC over equal wall-clock time.",
         "analyse",
         analysis.arm_rounds,
         _arm_round_rows,
@@ -1028,11 +1367,13 @@ _SPECS: Final[tuple[_Spec, ...]] = (
     _Spec(
         "pruning_audit",
         "How good was the pruning",
-        "Per task group: rank agreement between rounds, leaders, and uniform's spread.",
+        "Per task group: rank agreement between rounds, leaders, uniform's spread, and "
+        "whether Round 1's tie-breakers could tell tied arms apart.",
         "analyse",
         questions.pruning_audit,
-        partial(_table_rows, name="pruning_audit"),
-        _table_rows,
+        _pruning_rows,
+        _pruning_rows,
+        notes=MappingProxyType({"Columns the export adds": _PRUNING_COLUMNS_TEXT}),
     ),
     _Spec(
         "funnel",
@@ -1116,7 +1457,21 @@ _SERIES_HELPERS: Final = (
 )
 _HELPERS: Final[Mapping[str, tuple[Callable[..., Any], ...]]] = MappingProxyType(
     {
-        "arm_rounds": (_end_columns, _median, _overhead_share),
+        "arm_rounds": (
+            _end_columns,
+            _derive,
+            _median,
+            _share,
+            _overhead_share,
+            _uniform_spread_text,
+            derived.first_reward,
+            derived.effective_pool_share,
+            derived.update_completion,
+            derived.side_model,
+            wallclock.auc_equal_wall,
+        ),
+        "runs": (_derive, derived.first_reward, wallclock.auc_equal_wall),
+        "pruning_audit": (_tiebreak_columns, _share),
         **{
             f"train_curves_{family}": (
                 _train_family,
@@ -1216,6 +1571,7 @@ def _load(conn: sqlite3.Connection, wandb_project: str | None) -> _Inputs:
             "(`questions.analyse`) before the export"
         )
     runs = [*read_runs(conn, kind="sweep"), *read_runs(conn, kind="tuning")]
+    derived_values = _derive(tables, runs, read_curve_points(conn))
     return _Inputs(
         tables=tables,
         snapshot=snapshot,
@@ -1224,6 +1580,7 @@ def _load(conn: sqlite3.Connection, wandb_project: str | None) -> _Inputs:
         progress=read_progress(conn),
         curves=read_curves(conn),
         series=_series(conn, runs),
+        derived=derived_values,
         glossary=load_glossary(),
         wandb_project=wandb_project,
     )

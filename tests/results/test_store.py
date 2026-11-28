@@ -15,7 +15,7 @@ from fixtures.payloads import (
     tuning_payload,
 )
 
-from resetsweep.results.records import RunRecord, parse_curve, parse_run
+from resetsweep.results.records import CurvePoint, RunRecord, parse_curve, parse_run
 from resetsweep.results.store import (
     SCHEMA_VERSION,
     StoreError,
@@ -23,6 +23,7 @@ from resetsweep.results.store import (
     connect,
     finished_ids_with_curves,
     iter_histories,
+    read_curve_points,
     read_history,
     read_history_rows,
     read_progress,
@@ -760,3 +761,26 @@ def test_progress_and_the_sweep_runs_history_are_written_in_one_transaction(
         replace_progress(c, [{"_step": 5, "jobs_done": 9}], wandb_id="nobody")
     assert read_progress(c) == [(0, "jobs_done", 1.0)]
     assert read_history_rows(c, summary.wandb_id) == first
+
+
+def test_read_curve_points_gives_steps_success_and_reached_in_step_order(
+    tmp_path: Path,
+) -> None:
+    payload = rung0_payload_with_history()
+    c = _db(tmp_path)
+    write_run_with_curve(c, parse_run(payload, ladder=LADDER), parse_curve(payload))
+    bare = dataclasses.replace(REC, wandb_id="bare")
+    upsert_runs(c, [bare])
+    replace_curve(
+        c,
+        "bare",
+        [
+            CurvePoint("bare", 200, 0.5, None, None),
+            CurvePoint("bare", 0, 0.0, 1.0, 0.25),
+        ],
+    )
+    points = read_curve_points(c)
+    assert set(points) == {payload["id"], "bare"}
+    assert points["bare"] == [(0, 0.0, 0.25), (200, 0.5, None)]
+    assert len(points[payload["id"]]) == 21
+    assert points[payload["id"]][1] == (403586, 0.05, 1.0)

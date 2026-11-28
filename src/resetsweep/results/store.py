@@ -276,6 +276,22 @@ def read_curves(conn: sqlite3.Connection) -> dict[str, list[tuple[int, float]]]:
     return curves
 
 
+def read_curve_points(
+    conn: sqlite3.Connection,
+) -> dict[str, list[tuple[int, float, float | None]]]:
+    """Every run's eval checkpoints as (env steps charged, eval success, share of eval
+    episodes that reached the reward), in step order. The share is None where the run did
+    not log it."""
+    curves: dict[str, list[tuple[int, float, float | None]]] = {}
+    rows = conn.execute(
+        "SELECT wandb_id, env_steps, success, reached FROM curve_points "
+        "ORDER BY wandb_id, env_steps"
+    )
+    for wandb_id, env_steps, success, reached in rows:
+        curves.setdefault(wandb_id, []).append((env_steps, success, reached))
+    return curves
+
+
 # --- run history ------------------------------------------------------------------------------
 #
 # One row per run: the whole W&B history, every key of every row as received. `blob` is
