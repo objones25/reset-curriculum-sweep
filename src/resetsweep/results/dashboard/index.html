@@ -27,7 +27,7 @@
 .rs-tab:focus-visible { outline: 2px solid var(--color-fg-muted); outline-offset: 1px; }
 .rs-tab-on, .rs-tab-on:hover { color: var(--color-bg); background: var(--color-fg); font-weight: var(--cds-font-weight-medium); }
 
-.rs-section { display: grid; gap: 0; }
+.rs-section { display: grid; gap: 0; scroll-margin-top: 72px; }
 .rs-h2 { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: calc(var(--cds-font-size-heading) * 1.25); line-height: 1.2; letter-spacing: -0.01em; margin: var(--cds-gap-xl) 0 var(--cds-gap-xs); text-wrap: balance; }
 .rs-section > .rs-h2:first-child, .rs-intro .rs-h2 { margin-top: 0; }
 .rs-h3 { font-size: var(--cds-font-size-heading); font-weight: var(--cds-font-weight-medium); margin: var(--cds-gap-xl) 0 var(--cds-gap-xs); text-wrap: balance; }
@@ -160,322 +160,255 @@
   .rs-table th { position: static; }
   .rs-how > p { display: block; }
 }
+.rs-status-line { margin: 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+.rs-banner { display: block; padding: var(--cds-pad-xs) var(--cds-pad-md); }
+.rs-banner > span { margin-left: 4px; }
+.rs-banner-label { display: inline-flex; }
+.rs-sw-hollow { background: none; box-shadow: inset 0 0 0 1.5px var(--color-fg-muted); }
+.rs-sw-tick { width: 3px; height: 14px; border-radius: 1px; background: var(--color-fg); }
+.rs-sw-tick-open { background: none; box-shadow: inset 0 0 0 1px var(--color-fg); width: 5px; }
+.rs-chart-field { min-height: 520px; }
+.rs-svg .rs-row-hit { fill: transparent; cursor: pointer; }
+.rs-svg .rs-row-hit:hover { fill: var(--rs-tint); }
+.rs-svg .rs-family { font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; fill: var(--cds-text-secondary); }
+.rs-figure { margin: 0 0 var(--cds-gap-lg); padding: var(--cds-pad-md); border: 1px solid var(--rs-hair); border-radius: var(--cds-radius); background: var(--color-panel); overflow-x: auto; }
+.rs-diagram { width: 100%; min-width: 560px; height: auto; }
+.rs-diagram .rs-dg-track { stroke: var(--cds-chart-axis); stroke-width: 2; stroke-dasharray: 2 6; stroke-linecap: round; }
+.rs-diagram .rs-dg-start { fill: var(--color-fg); }
+.rs-diagram .rs-dg-alt { fill: var(--color-panel); stroke: var(--color-fg); stroke-width: 2; }
+.rs-diagram .rs-dg-goal { fill: none; stroke: var(--color-fg); stroke-width: 2; stroke-linejoin: round; }
+.rs-diagram .rs-dg-label { font-weight: var(--cds-font-weight-medium); }
+.rs-diagram .rs-dg-note { fill: var(--cds-text-secondary); }
+.rs-tested { display: grid; gap: var(--cds-gap-md); margin: 0 0 var(--cds-gap-md); }
+.rs-family-block { display: grid; gap: 0; }
+.rs-family-name { margin: 0 0 4px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--color-fg-muted); }
+.rs-entry { border-top: 1px solid var(--rs-hair); scroll-margin-top: 5rem; }
+.rs-family-block .rs-entry:last-child { border-bottom: 1px solid var(--rs-hair); }
+.rs-entry > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: minmax(9rem, 13rem) minmax(0, 1fr) auto; gap: var(--cds-gap-md); align-items: baseline; padding: 10px 4px; }
+.rs-entry > summary::-webkit-details-marker { display: none; }
+.rs-entry > summary::after { content: "+"; color: var(--color-fg-muted); font-size: 16px; line-height: 1; }
+.rs-entry[open] > summary::after { content: "−"; }
+.rs-entry > summary:hover { background: var(--rs-tint); }
+.rs-entry > summary:focus-visible { outline: 2px solid var(--color-fg-muted); outline-offset: -2px; }
+.rs-entry-name { font-weight: var(--cds-font-weight-medium); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+.rs-entry-short { color: var(--color-fg); min-width: 0; }
+.rs-entry-body { display: grid; gap: 6px; margin: 0 0 var(--cds-gap-md); padding: 0 4px 0 calc(min(13rem, 30%) + var(--cds-gap-md)); max-width: 92ch; }
+.rs-entry-body p { margin: 0; color: var(--color-fg); }
+.rs-entry-body b { font-weight: var(--cds-font-weight-medium); }
+.rs-entry-body .rs-entry-source { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+@media (max-width: 640px) { .rs-entry > summary { grid-template-columns: 1fr auto; } .rs-entry-short { grid-column: 1; } .rs-entry-body { padding-left: 4px; } }
+.rs-gloss-hit > summary, .rs-gloss-hit.rs-entry { background: var(--rs-tint); }
+.rs-taskcard { margin: 0 0 var(--cds-gap-md); padding: var(--cds-pad-md) var(--cds-pad-lg); border: 1px solid var(--rs-hair); border-radius: var(--cds-radius); background: var(--color-panel); display: grid; gap: 6px; min-height: 4rem; }
+.rs-taskcard-title { margin: 0; font-family: var(--font-anthropic-serif); font-size: var(--cds-font-size-heading); }
+.rs-taskcard p { margin: 0; max-width: 90ch; }
+.rs-taskcard b { font-weight: var(--cds-font-weight-medium); }
+.rs-taskcard .rs-taskcard-meta { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+.rs-q { display: grid; gap: var(--cds-gap-sm); padding: var(--cds-pad-lg) 0; border-top: 1px solid var(--rs-hair); max-width: 90ch; }
+.rs-q-title { margin: 0; font-family: var(--font-anthropic-serif); font-weight: 400; font-size: calc(var(--cds-font-size-heading) * 1.1); }
+.rs-q-answer { margin: 0; font-size: calc(var(--cds-font-size-body) * 1.06); line-height: 1.6; }
+.rs-q-answer .rs-v { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: 1.12em; }
+.rs-q-detail { margin: 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+.rs-q-evidence { margin: 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); padding-left: var(--cds-pad-sm); border-left: 2px solid color-mix(in srgb, var(--color-warn) 55%, var(--color-bg)); }
+.rs-tablewrap-small { max-width: 760px; min-height: 0; }
+.rs-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 0 3px; border-radius: 3px; background: var(--rs-tint); }
+.rs-seen, .rs-limits { margin: 0; padding-left: 1.2em; display: grid; gap: 6px; }
+.rs-seen li::marker, .rs-limits li::marker { color: var(--color-fg-muted); }
 </style>
 <div class="rs">
 <header class="rs-head" id="head">
-<p class="rs-kicker" id="kicker"><span>Start-state curricula for PPO</span><span>GPU MuJoCo</span><span>Three-round successive halving</span></p>
 <h1 class="rs-title" id="page-title">Reset-curriculum sweep results</h1>
-<p class="rs-lede" id="lede">In <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups_with_finding" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups" data-row="0" data-fmt="int">—</b> task groups with final-round results, at least one arm beats the <a class="rs-g" href="#glossary" data-g="method:uniform">uniform</a> control as a finding. In <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups_with_unconfirmed" data-row="0" data-fmt="int">—</b> more, an arm looks better in the final round but that is not yet a finding. Snapshot taken <b class="rs-v dash-skeleton" data-draw="snap" data-source="snapshot" data-field="taken_at" data-row="0" data-fmt="date">—</b>.</p>
-<div class="rs-banner" id="provisional-banner" role="status"><b class="rs-banner-label">Provisional results.</b> <span id="banner-inferred">Arm statuses here are inferred from the W&amp;B export, not read from the sweep's own state files, so which arms count as finalists, and on how many seeds they are compared, can still change. Until they are read, no "better" or "worse" on this page is a finding: each one is labelled <a class="rs-g" href="#glossary" data-g="concept:provisional">provisional</a>.</span> <span id="banner-unfinished">The sweep was not finished when this snapshot was taken: more runs will arrive, and any findings can still change as the sweep adds seeds. Until it ends, no "better" or "worse" on this page is a finding: each one is labelled provisional (sweep unfinished).</span></div>
+<p class="rs-lede" id="lede-none">No conclusions yet. <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups_with_leader" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups" data-row="0" data-fmt="int">—</b> task groups have a front-runner, <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="leaders_one_seed" data-row="0" data-fmt="int">—</b> of them on a single run. A result needs 3 seeds per arm.</p>
+<p class="rs-lede" id="lede-findings" hidden>In <b class="rs-v" data-draw="headline" data-source="headline" data-field="groups_with_finding" data-row="0" data-fmt="int">—</b> of <b class="rs-v" data-draw="headline" data-source="headline" data-field="groups" data-row="0" data-fmt="int">—</b> task groups an arm beats plain PPO as a finding. In <b class="rs-v" data-draw="headline" data-source="headline" data-field="groups_with_unconfirmed" data-row="0" data-fmt="int">—</b> more, one looks better but is not a finding yet.</p>
+<div class="rs-banner" id="provisional-banner" role="status"><b class="rs-banner-label">Provisional results.</b> <span id="banner-inferred">Arm statuses are inferred from the W&amp;B export, so no "better" or "worse" on this page is a finding: each is labelled <a class="rs-g" href="#reference" data-g="concept:provisional">provisional</a>.</span> <span id="banner-unfinished">The sweep was not finished at snapshot <b class="rs-v" data-draw="snap" data-source="snapshot" data-field="taken_at" data-row="0" data-fmt="date">—</b>, and any findings can still change as the sweep adds seeds; verdicts say provisional (sweep unfinished).</span></div>
 </header>
 <nav class="rs-tabs" id="tabs" aria-label="Sections">
-<button type="button" class="rs-tab rs-tab-on" data-tab="overview" aria-current="page">Overview</button>
-<button type="button" class="rs-tab" data-tab="task">Task view</button>
-<button type="button" class="rs-tab" data-tab="matrix">Method × score</button>
-<button type="button" class="rs-tab" data-tab="questions">Questions</button>
-<button type="button" class="rs-tab" data-tab="explorer">Explorer</button>
-<button type="button" class="rs-tab" data-tab="cost">Cost and health</button>
-<button type="button" class="rs-tab" data-tab="glossary">Glossary</button>
+<button type="button" class="rs-tab rs-tab-on" data-tab="summary" aria-current="page">Summary</button>
+<button type="button" class="rs-tab" data-tab="tested">What was tested</button>
+<button type="button" class="rs-tab" data-tab="task">Results by task</button>
+<button type="button" class="rs-tab" data-tab="analysis">Analysis</button>
+<button type="button" class="rs-tab" data-tab="data">Data and health</button>
+<button type="button" class="rs-tab" data-tab="reference">Reference</button>
 </nav>
 
-<section class="rs-section rs-section-first" id="overview">
+<section class="rs-section rs-section-first" id="summary">
 <div class="rs-intro" id="intro">
 <div>
-<h2 class="rs-h2" id="overview-title">What was run</h2>
-<p class="rs-p">A <a class="rs-g" href="#glossary" data-g="concept:reset_curriculum">reset curriculum</a> chooses where each training episode starts. This sweep trained PPO policies on simulated control tasks and compared ways of choosing those start states. Each way is a <a class="rs-g" href="#glossary" data-g="concept:method">method</a>, often paired with a <a class="rs-g" href="#glossary" data-g="concept:score">score</a> that ranks start states. One method, score and their settings on one task is an <a class="rs-g" href="#glossary" data-g="concept:arm">arm</a>. Arms were compared in three <a class="rs-g" href="#glossary" data-g="concept:round">rounds</a>: each round trains about three times longer than the one before, on more <a class="rs-g" href="#glossary" data-g="concept:seed">seeds</a>, and only the arms that looked best move on (<a class="rs-g" href="#glossary" data-g="concept:pruning">pruning</a>).</p>
-<details class="rs-how"><summary>How to read this</summary><p>Results from different rounds are never combined, because their training budgets differ. An arm dropped after one seed "looked worse once"; it was not shown to be worse.</p></details>
+<h2 class="rs-h2" id="summary-title">What this sweep asks</h2>
+<p class="rs-p">When PPO trains in simulation, every episode normally starts from the task's own start state. A <a class="rs-g" href="#reference" data-g="concept:reset_curriculum">reset curriculum</a> picks other start states during training, such as states the agent has already reached, to learn sparse-reward tasks faster. Every policy is still tested from the task's own start.</p>
+<p class="rs-p">The sweep tried <b class="rs-v dash-skeleton" data-draw="counts" data-source="counts" data-field="methods" data-row="0" data-fmt="int">—</b> methods for picking start states, most paired with one of <b class="rs-v dash-skeleton" data-draw="counts" data-source="counts" data-field="scores" data-row="0" data-fmt="int">—</b> scores that rank candidate starts, on <b class="rs-v dash-skeleton" data-draw="counts" data-source="counts" data-field="groups" data-row="0" data-fmt="int">—</b> task groups. Each is compared with plain PPO, the <a class="rs-g" href="#tested" data-g="method:uniform">uniform</a> control. <button type="button" class="rs-linkbtn" data-tab="tested">What was tested</button> explains each one.</p>
 </div>
-<div class="rs-funnel" id="overview-rounds">
-<div class="rs-step" id="tile-round-1"><p class="rs-step-name">Round 1</p><p class="rs-step-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="arms_round_1" data-row="0" data-fmt="int">—</span><small>arms</small></p><p class="rs-step-sub">1 seed per arm, shortest training. <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_round_1" data-row="0" data-fmt="int">—</span> runs.</p><p class="rs-step-tag"><span class="rs-tag"><a class="rs-g" href="#glossary" data-gt="descriptive">Descriptive</a></span></p></div>
-<div class="rs-step" id="tile-round-2"><p class="rs-step-name">Round 2</p><p class="rs-step-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="arms_round_2" data-row="0" data-fmt="int">—</span><small>arms</small></p><p class="rs-step-sub">Up to 3 seeds, 3× longer. <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_round_2" data-row="0" data-fmt="int">—</span> runs.</p><p class="rs-step-tag"><span class="rs-tag"><a class="rs-g" href="#glossary" data-gt="suggestive">Suggestive</a></span></p></div>
-<div class="rs-step" id="tile-final-round"><p class="rs-step-name">Final round</p><p class="rs-step-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="arms_final_round" data-row="0" data-fmt="int">—</span><small>arms</small></p><p class="rs-step-sub">Up to 5 seeds, 9× longer. <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_final_round" data-row="0" data-fmt="int">—</span> runs.</p><p class="rs-step-tag"><span class="rs-tag">The only basis for a <a class="rs-g" href="#glossary" data-gt="claim">finding</a></span></p></div>
+<div class="rs-funnel" id="overview-rounds" aria-label="How the sweep narrowed the field">
+<div class="rs-step" id="tile-round-1"><p class="rs-step-name">Round 1</p><p class="rs-step-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="arms_round_1" data-row="0" data-fmt="int">—</span><small>arms</small></p><p class="rs-step-sub">Every arm, 1 seed, short training.</p></div>
+<div class="rs-step" id="tile-round-2"><p class="rs-step-name">Round 2</p><p class="rs-step-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="arms_round_2" data-row="0" data-fmt="int">—</span><small>arms</small></p><p class="rs-step-sub">The best go on: up to 3 seeds, 3× longer.</p></div>
+<div class="rs-step" id="tile-final-round"><p class="rs-step-name">Final round</p><p class="rs-step-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="arms_final_round" data-row="0" data-fmt="int">—</span><small>arms</small></p><p class="rs-step-sub">Up to 5 seeds, 9× longer. Only this round can settle anything.</p></div>
 </div>
-</div>
-<div class="rs-stats" id="overview-tiles">
-<div class="rs-stat" id="tile-runs"><p class="rs-stat-label">Sweep runs in this snapshot</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="runs_sweep" data-row="0" data-fmt="int">—</span></p><p class="rs-stat-sub"><span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_ok" data-row="0" data-fmt="int">—</span> ok, <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_not_ok" data-row="0" data-fmt="int">—</span> not ok, <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_running" data-row="0" data-fmt="int">—</span> still running. <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="duplicate_runs" data-row="0" data-fmt="int">—</span> duplicate runs of a seed that was run again are set aside: the latest ok run is the one used.</p></div>
-<div class="rs-stat" id="tile-groups"><p class="rs-stat-label">Task groups</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="task_groups" data-row="0" data-fmt="int">—</span></p><p class="rs-stat-sub">A <a class="rs-g" href="#glossary" data-g="concept:task_group">task group</a> is a task with its settings.</p></div>
-<div class="rs-stat" id="tile-spend"><p class="rs-stat-label">Spent on sweep runs so far</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="sweep_spend_usd" data-row="0" data-fmt="usd">—</span></p><p class="rs-stat-sub">Total logged <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="spent_usd" data-row="0" data-fmt="usd">—</span>, minus tuning.</p></div>
-<div class="rs-stat" id="tile-tuning"><p class="rs-stat-label">Spent on tuning before the sweep</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="tuning_usd" data-row="0" data-fmt="usd">—</span></p><p class="rs-stat-sub"><span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_tuning" data-row="0" data-fmt="int">—</span> tuning runs. They are in no result here.</p></div>
 </div>
 
-<h2 class="rs-h2" id="map-title">Where each method stands, task group by task group</h2>
-<p class="rs-sub">Each cell is the best final-round score any arm of that method reached in that task group, scaled so the <a class="rs-g" href="#glossary" data-g="method:uniform">uniform</a> control is 0 and the group's leading arm is 1. The seed count on the right is what every comparison in that row rests on. Select a cell to open that task group in the Task view.</p>
-<ul class="rs-legend" id="map-legend">
-<li class="rs-legend-item rs-ramp"><span>0</span><span class="rs-ramp-bar" data-draw="map-ramp"></span><span>1 = leading arm</span></li>
-<li class="rs-legend-item"><span class="rs-sw rs-sw-box rs-sw-ring"></span>Leads the task group</li>
-<li class="rs-legend-item"><span class="rs-sw rs-sw-dot"></span>Ran, but no arm reached the final round</li>
-<li class="rs-legend-item">Blank: not run in that task group</li>
+<h2 class="rs-h2" id="field-title">Every arm's result, task by task</h2>
+<p class="rs-sub">Each dot is one arm's <a class="rs-g" href="#reference" data-g="metric:auc">AUC</a> in the final round: 0 means it never succeeded, 1 that it succeeded from the start. Hollow dots rest on a single run. The boxes on the right count seeds per arm, out of the 5 planned. Select a row to open that task.</p>
+<ul class="rs-legend" id="field-legend">
+<li class="rs-legend-item"><span class="rs-sw" data-swatch="0"></span>an arm, 3 or more seeds</li>
+<li class="rs-legend-item"><span class="rs-sw rs-sw-hollow"></span>an arm, 1 run</li>
+<li class="rs-legend-item"><span class="rs-sw rs-sw-tick"></span>plain PPO (uniform)</li>
+<li class="rs-legend-item"><span class="rs-sw rs-sw-tick rs-sw-tick-open"></span>one fixed start (point)</li>
 </ul>
-<div class="rs-chart rs-chart-map dash-skeleton" id="map-chart" data-draw="results-map" data-source="method_effect"></div>
-<details class="rs-how"><summary>How to read this</summary><p>Final round only, each arm on its task group's common seeds. A method's cell is its highest-scoring arm, picked after the fact from all of its settings and scores, so it flatters methods that were run with more settings. Rows in grey are task groups where no arm beats uniform, or where there is no uniform to compare with: the scale has no top there, so no cell is coloured. With one seed per arm, a cell is one training run: a leading arm leads, and nothing more can be said. The tables below and the Task view give each arm with its interval.</p></details>
+<div class="rs-chart rs-chart-field dash-skeleton" id="field-chart" data-draw="field-strip" data-source="leaderboard_r2 glossary"></div>
 
-<h3 class="rs-h2" id="headline-title">Leading arm per task group (seed counts shown)</h3>
-<details class="rs-how"><summary>How to read this</summary><p>Final round. This table holds only the task groups whose final round has a leading arm; the groups where no arm can be called the leader are in the next table. The leading arm is the one with the highest score on the seeds counted in the Seeds column: with fewer than 3 seeds it leads, and nothing more can be said. The score is the <a class="rs-g" href="#glossary" data-g="metric:iqm">IQM</a> of <a class="rs-g" href="#glossary" data-g="metric:auc">AUC</a> (0 to 1, higher is faster learning) over the seeds counted in the Seeds column, with a 95% <a class="rs-g" href="#glossary" data-g="metric:bootstrap_ci">bootstrap interval</a> when there are at least two. The top arm of many is picked after the fact, so its score flatters it. The verdict compares it with uniform on those seeds. Normalised is 1 for a group's leading arm by definition (uniform = 0); it is shown so the scale is not mistaken for a result.</p></details>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="headline-table" data-source="leaderboard_r2" data-row-key="row_id"><thead><tr>
+<h2 class="rs-h2" id="leaders-title">Front-runner on each task</h2>
+<p class="rs-sub">The highest-scoring arm in each task group's final round, and how far it is above plain PPO. On one run a front-runner is the arm to watch, not a winner.</p>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="leaders-table" data-source="leaderboard_r2" data-row-key="row_id"><thead><tr>
 <th data-field="group" data-fmt="group">Task group</th>
-<th data-field="config" data-fmt="config">Leading arm</th>
-<th data-field="iqm_k" data-fmt="auc" class="rs-num">IQM AUC</th>
-<th data-field="ci_low" data-fmt="auc" class="rs-num">95% low</th>
-<th data-field="ci_high" data-fmt="auc" class="rs-num">95% high</th>
-<th data-field="raw_diff_vs_uniform" data-fmt="signed" class="rs-num">AUC minus uniform's</th>
-<th data-field="k" data-fmt="int" class="rs-num">Seeds</th>
-<th data-field="normalised" data-fmt="num" class="rs-num">Normalised</th>
-<th data-field="verdict" data-fmt="verdict">Verdict vs uniform</th>
-<th data-field="group_flags" data-fmt="flags">Note on the group</th>
-</tr></thead><tbody data-draw="tbl-headline"></tbody></table></div>
-<h3 class="rs-h2" id="no-best-title">Task groups where no arm can be called best</h3>
-<details class="rs-how"><summary>How to read this</summary><p>These task groups have final-round results but no leading arm, so none is named. The note "no arm beats uniform" means no arm's IQM AUC is above uniform's: often every arm is tied with it, at zero when nothing learned the task in the budget. The note "no uniform at this round" means there is nothing to compare with. The note "fewer than 2 common seeds" means the comparison rests on a single seed, and such a group can still have a leading arm. The Task view shows every arm of such a group.</p></details>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="no-best-table" data-source="leaderboard_r2" data-row-key="row_id"><thead><tr>
-<th data-field="group" data-fmt="group">Task group</th>
-<th data-field="group_flags" data-fmt="flags">Why no arm is named</th>
-<th data-field="n_iqm" data-fmt="int" class="rs-num">Seeds per arm</th>
-</tr></thead><tbody data-draw="tbl-no-best"></tbody></table></div>
+<th data-field="config" data-fmt="leader">Front-runner</th>
+<th data-field="iqm_k" data-fmt="auc" class="rs-num">AUC</th>
+<th data-field="raw_diff_vs_uniform" data-fmt="signed" class="rs-num">Above plain PPO</th>
+<th data-field="n_iqm" data-fmt="int" class="rs-num">Seeds</th>
+</tr></thead><tbody data-draw="tbl-leaders"></tbody></table></div>
 </section>
+
+<section class="rs-section" id="tested" hidden>
+<h2 class="rs-h2" id="tested-title">What was tested</h2>
+<p class="rs-sub">Every training run is one method, usually with one score, on one task. Select a row for details.</p>
+<figure class="rs-figure" id="tested-diagram">
+<svg class="rs-svg rs-diagram" viewBox="0 0 760 132" role="img" aria-label="A task's start state on the left and its goal on the right. Plain PPO starts every training episode at the task start. A reset curriculum may start training episodes from other states along the way. Every policy is evaluated from the task start.">
+<line x1="60" y1="66" x2="700" y2="66" class="rs-dg-track"></line>
+<circle cx="60" cy="66" r="9" class="rs-dg-start"></circle>
+<path d="M700 46 v40 M700 46 l22 8 l-22 8" class="rs-dg-goal"></path>
+<circle cx="250" cy="66" r="6" class="rs-dg-alt"></circle>
+<circle cx="380" cy="66" r="6" class="rs-dg-alt"></circle>
+<circle cx="520" cy="66" r="6" class="rs-dg-alt"></circle>
+<text x="60" y="34" text-anchor="middle" class="rs-dg-label">task start</text>
+<text x="60" y="104" text-anchor="middle" class="rs-dg-note">plain PPO starts here</text>
+<text x="60" y="122" text-anchor="middle" class="rs-dg-note">every policy is tested here</text>
+<text x="385" y="34" text-anchor="middle" class="rs-dg-label">states chosen by a reset curriculum</text>
+<text x="385" y="104" text-anchor="middle" class="rs-dg-note">training episodes may start here instead</text>
+<text x="711" y="104" text-anchor="middle" class="rs-dg-label">goal</text>
+<text x="711" y="122" text-anchor="middle" class="rs-dg-note">reward, often only here</text>
+</svg>
+</figure>
+<h3 class="rs-h3" id="tested-methods-title">Methods: where the next episode starts</h3>
+<div class="rs-tested dash-skeleton" id="tested-methods" data-draw="tested-list" data-kind="method" data-source="glossary"></div>
+<h3 class="rs-h3" id="tested-scores-title">Scores: how candidate starts are ranked</h3>
+<div class="rs-tested dash-skeleton" id="tested-scores" data-draw="tested-list" data-kind="score" data-source="glossary"></div>
+<h3 class="rs-h3" id="tested-tasks-title">Tasks</h3>
+<div class="rs-tested dash-skeleton" id="tested-tasks" data-draw="tested-list" data-kind="task" data-source="glossary"></div>
+<h3 class="rs-h3" id="matrix-title">Which method was run with which score</h3>
+<p class="rs-sub">Each cell is a method and score pair, shaded by the furthest round any of its arms reached; the second line says in how many task groups it ran in the final round. Reaching a round is not evidence of being better: one seed decided the cut.</p>
+<div class="rs-controls" id="matrix-controls">
+<label class="rs-control">Task group<select class="dash-select" data-draw="group-select" data-param="mx_group" data-all="All task groups" data-source="funnel" aria-label="Task group for the coverage grid"></select></label>
+</div>
+<ul class="rs-legend" id="matrix-legend"><li class="rs-legend-item"><span class="rs-sw rs-sw-box" data-swatch="0" data-heat="0"></span>furthest: Round 1</li><li class="rs-legend-item"><span class="rs-sw rs-sw-box" data-swatch="0" data-heat="1"></span>furthest: Round 2</li><li class="rs-legend-item"><span class="rs-sw rs-sw-box" data-swatch="0" data-heat="2"></span>furthest: Final round</li></ul>
+<div class="rs-chart dash-skeleton" id="matrix-chart" data-draw="heatmap" data-source="matrix_cells"></div>
+</section>
+
 <section class="rs-section" id="task" hidden>
-<h2 class="rs-h2" id="task-title">One task group at a time</h2>
+<h2 class="rs-h2" id="task-title">Results by task</h2>
 <div class="rs-controls" id="task-controls">
 <label class="rs-control">Task group<select class="dash-select" data-draw="group-select" data-param="task_group" data-source="funnel leaderboard_r2" aria-label="Task group"></select></label>
 <label class="rs-control">Round<select class="dash-select" data-param="task_round" aria-label="Round"><option value="2">Final round</option><option value="1">Round 2</option><option value="0">Round 1</option></select></label>
 <label class="rs-control">Arms shown in the plot<select class="dash-select" data-param="task_top" aria-label="Arms shown in the plot"><option value="15">Top 15 and the controls</option><option value="40">Top 40 and the controls</option><option value="all">All arms</option></select></label>
 </div>
-<p class="rs-p" id="task-evidence-2" data-evidence="2">Final round: up to 5 seeds per arm. Only here can "better" or "worse" be a finding, and only when the arm statuses come from the sweep's own state files and the sweep has finished. Every arm of the group is scored on the same number of seeds (<a class="rs-g" href="#glossary" data-g="concept:common_seeds">common seeds</a>).</p>
-<p class="rs-p" id="task-evidence-1" data-evidence="1" hidden>Round 2: up to 3 seeds per arm. Differences here are suggestive, never findings. Each arm is scored on its own ok seeds.</p>
-<p class="rs-p" id="task-evidence-0" data-evidence="0" hidden>Round 1: 1 seed per arm. Descriptive only: it shows what was eliminated, not what is better. One seed has no interval and no verdict.</p>
-<p class="rs-p" id="task-flags-line">Notes on this task group in this round: <b data-draw="task-flags" data-source="task_board" data-field="group_flags" data-row="0">—</b>. With "no arm beats uniform" or "no uniform at this round", the order below names no leading arm: tied arms are listed by name.</p>
-<h3 class="rs-h3" id="forest-title">Leaderboard: IQM AUC with its interval and every seed</h3>
-<details class="rs-how"><summary>How to read this</summary><p>One line per arm, best first. The large dot is the IQM of AUC over the arm's seeds, the bar is its 95% bootstrap interval (none with one seed), and each small dot is one seed. The vertical line marks uniform's IQM. The controls <a class="rs-g" href="#glossary" data-g="method:uniform">uniform</a> and <a class="rs-g" href="#glossary" data-g="method:point">point</a> are always shown and labelled.</p></details>
-<ul class="rs-legend" id="forest-legend"><li class="rs-legend-item"><span class="rs-sw" data-swatch="0"></span>IQM of an arm</li><li class="rs-legend-item"><span class="rs-sw" data-swatch="1"></span>IQM of a control</li><li class="rs-legend-item"><span class="rs-sw" data-swatch="muted"></span>one seed</li><li class="rs-legend-item"><span class="rs-sw rs-sw-line"></span>95% interval</li></ul>
+<div class="rs-taskcard dash-skeleton" id="task-card" data-draw="task-card" data-source="glossary funnel leaderboard_r2"></div>
+<p class="rs-note" id="task-evidence-2" data-evidence="2">Final round: up to 5 seeds per arm, every arm compared on the same seeds (<a class="rs-g" href="#reference" data-g="concept:common_seeds">common seeds</a>).</p>
+<p class="rs-note" id="task-evidence-1" data-evidence="1" hidden>Round 2: up to 3 seeds per arm, each arm on its own seeds. Suggestive only.</p>
+<p class="rs-note" id="task-evidence-0" data-evidence="0" hidden>Round 1: 1 seed per arm. It shows what was cut, not what is better.</p>
+<p class="rs-note" id="task-flags-line">Note on this task group: <b data-draw="task-flags" data-source="task_board" data-field="group_flags" data-row="0">—</b>. When no arm beats plain PPO, the order below names no front-runner.</p>
+<h3 class="rs-h3" id="forest-title">Every arm against plain PPO</h3>
+<p class="rs-sub">Large dot: the arm's AUC (the IQM over its seeds). Bar: its 95% interval, which needs at least 2 seeds. Small dots: single seeds. The vertical line is plain PPO.</p>
+<ul class="rs-legend" id="forest-legend"><li class="rs-legend-item"><span class="rs-sw" data-swatch="0"></span>an arm</li><li class="rs-legend-item"><span class="rs-sw" data-swatch="1"></span>a control</li><li class="rs-legend-item"><span class="rs-sw" data-swatch="muted"></span>one seed</li><li class="rs-legend-item"><span class="rs-sw rs-sw-line"></span>95% interval</li></ul>
 <div class="rs-chart dash-skeleton" id="forest-chart" data-draw="forest" data-source="task_board"></div>
-<h3 class="rs-h3" id="board-title">The same arms as a table</h3>
-<details class="rs-how"><summary>How to read this</summary><p><a class="rs-g" href="#glossary" data-g="metric:normalised_score">Normalised</a> puts uniform at 0 and the group's leading arm at 1; the raw AUC difference stands beside it because that scale exaggerates small gaps. <a class="rs-g" href="#glossary" data-g="metric:prob_improvement">P(better)</a> is the share of seed pairs where the arm beats uniform. The adjusted p-value is from an exact <a class="rs-g" href="#glossary" data-g="metric:permutation_test">permutation test</a>, corrected for the number of arms tested in the group (<a class="rs-g" href="#glossary" data-g="metric:bh_fdr">Benjamini–Hochberg</a> at 0.10). <a class="rs-g" href="#glossary" data-g="metric:final_success">Final success</a> and <a class="rs-g" href="#glossary" data-g="metric:reached_reward">reached reward</a> are over all of the arm's ok seeds.</p></details>
+<h3 class="rs-h3" id="board-title">The same arms in detail</h3>
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="board-table" data-source="task_board" data-row-key="row_id"><thead><tr>
 <th data-field="rank" data-fmt="int" class="rs-num">Rank</th>
 <th data-field="config" data-fmt="config">Arm</th>
-<th data-field="iqm_k" data-fmt="auc" class="rs-num">IQM AUC</th>
-<th data-field="ci_low" data-fmt="auc" class="rs-num">95% low</th>
-<th data-field="ci_high" data-fmt="auc" class="rs-num">95% high</th>
-<th data-field="n_iqm" data-fmt="int" class="rs-num">Seeds in the IQM</th>
-<th data-field="aucs_iqm" data-fmt="list">AUC of each seed</th>
-<th data-field="normalised" data-fmt="num" class="rs-num">Normalised</th>
-<th data-field="raw_diff_vs_uniform" data-fmt="signed" class="rs-num">AUC minus uniform's</th>
-<th data-field="k" data-fmt="int" class="rs-num">Seeds compared</th>
-<th data-field="prob_improvement" data-fmt="pct" class="rs-num">P(better)</th>
-<th data-field="p_bh" data-fmt="p" class="rs-num">Adjusted p</th>
-<th data-field="verdict" data-fmt="verdict">Verdict vs uniform</th>
-<th data-field="iqm_final_success" data-fmt="auc" class="rs-num">IQM final success</th>
-<th data-field="reached_share" data-fmt="pct" class="rs-num">Seeds that reached reward</th>
-<th data-field="seeds_ok" data-fmt="int" class="rs-num">Ok seeds</th>
-<th data-field="seeds_not_ok" data-fmt="int" class="rs-num">Seeds not ok</th>
-<th data-field="status" data-fmt="text">Arm status</th>
-<th data-field="group_flags" data-fmt="flags">Note on the group</th>
-</tr></thead><tbody data-draw="tbl-board"></tbody></table></div>
-<h3 class="rs-h3" id="curves-title">Learning curves of the top three arms and the controls</h3>
-<details class="rs-how"><summary>How to read this</summary><p><a class="rs-g" href="#glossary" data-g="metric:eval_success">eval success</a> (IQM over the arm's ok seeds) against <a class="rs-g" href="#glossary" data-g="concept:env_steps">env steps charged</a> to the run. Lines join the evaluation checkpoints; nothing is smoothed. The band is the 95% bootstrap interval of the IQM, drawn only with at least two seeds. The seed count is next to each name.</p></details>
-<div class="rs-chart dash-skeleton" id="curves-chart" data-draw="curves" data-source="curves task_board"></div>
-<h3 class="rs-h3" id="funnel-title">How many arms ran in each round</h3>
-<details class="rs-how"><summary>How to read this</summary><p>Arms of this task group with at least one run in each round. Later rounds also add new arms (more settings, and control variants), so a round's count is not only the survivors of the one before.</p></details>
-<div class="rs-chart rs-chart-short dash-skeleton" id="funnel-chart" data-draw="funnel" data-source="funnel"></div>
-</section>
-
-<section class="rs-section" id="matrix" hidden>
-<h2 class="rs-h2" id="matrix-title">How far each method and score pair got</h2>
-<div class="rs-controls" id="matrix-controls">
-<label class="rs-control">Task group<select class="dash-select" data-draw="group-select" data-param="mx_group" data-all="All task groups" data-source="funnel" aria-label="Task group for the matrix"></select></label>
-</div>
-<details class="rs-how"><summary>How to read this</summary><p>One cell per method (column) and score (row). The cell names the furthest round any arm of that pair ran in, and a darker cell means a later round. For one task group, the number under it is the best final-round normalised score among the pair's settings (uniform = 0, leading arm of the group = 1): the best of several settings is an optimistic pick. For all task groups, it is in how many of the groups the pair ran on it reached the final round. An empty cell is a pair the sweep did not run. Reaching a later round means the pair was kept by the pruning, not that it was shown to be better. Select a cell to list its arms below.</p></details>
-<ul class="rs-legend" id="matrix-legend"><li class="rs-legend-item"><span class="rs-sw rs-sw-box" data-swatch="0" data-heat="0"></span>furthest: Round 1</li><li class="rs-legend-item"><span class="rs-sw rs-sw-box" data-swatch="0" data-heat="1"></span>furthest: Round 2</li><li class="rs-legend-item"><span class="rs-sw rs-sw-box" data-swatch="0" data-heat="2"></span>furthest: Final round</li></ul>
-<div class="rs-chart dash-skeleton" id="matrix-chart" data-draw="heatmap" data-source="matrix_cells"></div>
-<h3 class="rs-h3" id="matrix-arms-title">Arms of the selected pair, each at the furthest round it ran in</h3>
-<p class="rs-note" id="matrix-pick-note">Selected pair: <b data-draw="matrix-pick">—</b>. Rows from different rounds are listed side by side here, not compared: their training budgets differ.</p>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="matrix-arms-table" data-source="arm_rounds" data-row-key="row_id"><thead><tr>
-<th data-field="group" data-fmt="group">Task group</th>
-<th data-field="config" data-fmt="config">Arm</th>
-<th data-field="round_name" data-fmt="text">Furthest round</th>
-<th data-field="seeds_ok" data-fmt="int" class="rs-num">Ok seeds</th>
-<th data-field="iqm_auc" data-fmt="auc" class="rs-num">IQM AUC</th>
-<th data-field="ci_low" data-fmt="auc" class="rs-num">95% low</th>
-<th data-field="ci_high" data-fmt="auc" class="rs-num">95% high</th>
-<th data-field="normalised" data-fmt="num" class="rs-num">Normalised in that round</th>
-<th data-field="verdict" data-fmt="verdict">Verdict vs uniform</th>
-</tr></thead><tbody data-draw="tbl-matrix-arms"></tbody></table></div>
-</section>
-
-<section class="rs-section" id="questions" hidden>
-<h2 class="rs-h2" id="questions-title">The questions the analysis answers</h2>
-<details class="rs-how"><summary>About this section</summary><p>The questions, the headline metric and the tests were fixed before the results were looked at. Each panel says which round its numbers come from and how many seeds stand behind them. Question 1, which arms beat uniform on each task, is the Task view; question 9, cost, is the Cost and health tab.</p></details>
-<div class="rs-controls" id="questions-controls">
-<label class="rs-control">Task group, for the panels that list one<select class="dash-select" data-draw="group-select" data-param="q_group" data-all="All task groups" data-source="funnel" aria-label="Task group for the question panels"></select></label>
-<label class="rs-control">Round, for the diagnostic panels<select class="dash-select" data-param="q_round" aria-label="Round for the diagnostic panels"><option value="2">Final round</option><option value="1">Round 2</option><option value="0">Round 1</option></select></label>
-</div>
-
-<h3 class="rs-h3" id="q2-title">2. In general: which configurations do well across task groups?</h3>
-<details class="rs-how"><summary>How to read this</summary><p>One row per <a class="rs-g" href="#glossary" data-g="concept:configuration">configuration</a> (an arm without its task) that reached the final round somewhere, best first. The score is the IQM, over the task groups counted beside it, of the final-round normalised score. Its 95% interval resamples seeds inside every arm and then task groups; it is shown exactly as computed, and can be very wide when a group's leading arm barely beats uniform. Verdict columns count task groups. "Finding" columns stay empty until the arm statuses are authoritative and the sweep has finished.</p></details>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="overall-table" data-source="overall" data-row-key="row_id"><thead><tr>
-<th data-field="config" data-fmt="config">Configuration</th>
-<th data-field="n_groups_run" data-fmt="int" class="rs-num">Task groups run</th>
-<th data-field="n_groups_final" data-fmt="int" class="rs-num">Groups in the final round</th>
-<th data-field="n_groups_scaled" data-fmt="int" class="rs-num">Groups in the score</th>
-<th data-field="iqm_normalised" data-fmt="num" class="rs-num">IQM normalised score</th>
-<th data-field="ci_low" data-fmt="num" class="rs-num">95% low</th>
-<th data-field="ci_high" data-fmt="num" class="rs-num">95% high</th>
-<th data-field="better" data-fmt="int" class="rs-num">Better (finding)</th>
-<th data-field="worse" data-fmt="int" class="rs-num">Worse (finding)</th>
-<th data-field="provisional_better" data-fmt="int" class="rs-num">Better (provisional)</th>
-<th data-field="provisional_worse" data-fmt="int" class="rs-num">Worse (provisional)</th>
-<th data-field="no_clear_difference" data-fmt="int" class="rs-num">No clear difference</th>
-<th data-field="no_signal" data-fmt="int" class="rs-num">No signal</th>
-<th data-field="one_seed" data-fmt="int" class="rs-num">1 seed, no verdict</th>
-<th data-field="too_few_seeds" data-fmt="int" class="rs-num">Fewer than 3 seeds, no verdict</th>
-<th data-field="ci_note" data-fmt="text" class="rs-wide">Note on the interval</th>
-</tr></thead><tbody data-draw="tbl-overall"></tbody></table></div>
-
-<h3 class="rs-h3" id="q3-method-title">3a. Method effect: the best and the median configuration of each method</h3>
-<details class="rs-how"><summary>How to read this</summary><p>Final round. For each task group and method, how many of its configurations ran and how far they got, then the best and the median over those in the final round, each on the group's common seed count. The best of several settings is an optimistic pick. Where the note says no arm beats uniform, or there is no uniform, no leading arm is named.</p></details>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="method-effect-table" data-source="method_effect" data-row-key="row_id"><thead><tr>
-<th data-field="group" data-fmt="group">Task group</th>
-<th data-field="method" data-fmt="method">Method</th>
-<th data-field="n_configs" data-fmt="int" class="rs-num">Configurations run</th>
-<th data-field="furthest_round_0" data-fmt="int" class="rs-num">Furthest round: Round 1</th>
-<th data-field="furthest_round_1" data-fmt="int" class="rs-num">Furthest round: Round 2</th>
-<th data-field="n_final" data-fmt="int" class="rs-num">In the final round</th>
-<th data-field="k" data-fmt="int" class="rs-num">Seeds per arm</th>
-<th data-field="best_arm" data-fmt="bestarm">Leading arm</th>
-<th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Best IQM AUC</th>
-<th data-field="best_normalised" data-fmt="num" class="rs-num">Best normalised</th>
-<th data-field="median_iqm_auc" data-fmt="auc" class="rs-num">Median IQM AUC</th>
-<th data-field="median_normalised" data-fmt="num" class="rs-num">Median normalised</th>
-<th data-field="group_flags" data-fmt="flags">Note on the group</th>
-</tr></thead><tbody data-draw="tbl-method-effect"></tbody></table></div>
-
-<h3 class="rs-h3" id="q3-score-title">3b. Score effect, inside each method that takes a score</h3>
-<details class="rs-how"><summary>How to read this</summary><p>A score is read inside one method, so the method's own effect does not get mixed in. Each row is one score in one method on one task group: how far it got, and its best final-round arm with that arm's comparison against uniform.</p></details>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="score-effect-table" data-source="score_effect" data-row-key="row_id"><thead><tr>
-<th data-field="group" data-fmt="group">Task group</th>
-<th data-field="method" data-fmt="method">Method</th>
-<th data-field="score_label" data-fmt="score">Score</th>
-<th data-field="n_arms" data-fmt="int" class="rs-num">Arms</th>
-<th data-field="furthest_round_name" data-fmt="text">Furthest round</th>
-<th data-field="n_final" data-fmt="int" class="rs-num">Arms in the final round</th>
-<th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Best IQM AUC</th>
-<th data-field="best_n_iqm" data-fmt="int" class="rs-num">Seeds</th>
-<th data-field="best_normalised" data-fmt="num" class="rs-num">Best normalised</th>
-<th data-field="best_raw_diff_vs_uniform" data-fmt="signed" class="rs-num">AUC minus uniform's</th>
-<th data-field="best_p_bh" data-fmt="p" class="rs-num">Adjusted p</th>
-<th data-field="best_verdict" data-fmt="verdict">Verdict vs uniform</th>
-<th data-field="group_flags" data-fmt="flags">Note on the group</th>
-</tr></thead><tbody data-draw="tbl-score-effect"></tbody></table></div>
-
-<h3 class="rs-h3" id="q4-title">4 and 5. Does the score matter, and do the settings?</h3>
-<div class="rs-controls" id="contrast-controls">
-<label class="rs-control">Comparison<select class="dash-select" data-param="q_family" aria-label="Comparison"><option value="score_vs_random">A real score against the random score</option><option value="score_vs_inverted">A score against the same score inverted</option><option value="p_task">p_task values against the default</option><option value="method_setting">Other method settings</option></select></label>
-</div>
-<details class="rs-how"><summary>How to read this</summary><p>Each row compares two arms of one task group that differ in one thing, A against B, in the highest round where both have at least 3 ok seeds. If a real score does not beat the <a class="rs-g" href="#glossary" data-g="score:random">random</a> score, the gain comes from the method, not the score. The <a class="rs-g" href="#glossary" data-g="score:inverted">inverted</a> control exists only in the final round. <a class="rs-g" href="#glossary" data-g="setting:p_task">p_task</a> is the share of episodes that start from the task's own start. The test and the correction are the same as against uniform, within each comparison family. Pairs with too few seeds are listed as not tested, with the reason.</p></details>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="contrasts-table" data-source="contrasts" data-row-key="row_id"><thead><tr>
-<th data-field="group" data-fmt="group">Task group</th>
-<th data-field="method" data-fmt="method">Method</th>
-<th data-field="contrast" data-fmt="text">What differs</th>
-<th data-field="a_value" data-fmt="text">A</th>
-<th data-field="b_value" data-fmt="text">B</th>
-<th data-field="round_name" data-fmt="text">Round</th>
-<th data-field="k" data-fmt="int" class="rs-num">Seeds compared</th>
-<th data-field="a_iqm" data-fmt="auc" class="rs-num">A: IQM AUC</th>
-<th data-field="b_iqm" data-fmt="auc" class="rs-num">B: IQM AUC</th>
-<th data-field="mean_diff" data-fmt="signed" class="rs-num">Mean AUC, A minus B</th>
-<th data-field="prob_improvement" data-fmt="pct" class="rs-num">P(A better)</th>
-<th data-field="p_bh" data-fmt="p" class="rs-num">Adjusted p</th>
-<th data-field="verdict" data-fmt="verdict">Verdict, A vs B</th>
-<th data-field="reason" data-fmt="text" class="rs-wide">Why not tested</th>
-</tr></thead><tbody data-draw="tbl-contrasts"></tbody></table></div>
-
-<h3 class="rs-h3" id="q5-variants-title">5. Task variants side by side</h3>
-<details class="rs-how"><summary>How to read this</summary><p>One configuration on the variants of one task (maze lanes, trap scale), for the round chosen above. Descriptive: each variant has its own uniform and its own 0-to-1 scale, so normalised scores sit side by side and are not on one scale.</p></details>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="variants-table" data-source="task_variants" data-row-key="row_id"><thead><tr>
-<th data-field="task" data-fmt="task">Task</th>
-<th data-field="config" data-fmt="config">Configuration</th>
-<th data-field="group" data-fmt="text">Variant</th>
-<th data-field="round_name" data-fmt="text">Round</th>
-<th data-field="iqm_k" data-fmt="auc" class="rs-num">IQM AUC</th>
+<th data-field="iqm_k" data-fmt="auc" class="rs-num">AUC</th>
+<th data-field="ci_low" data-fmt="interval" class="rs-num">95% interval</th>
+<th data-field="raw_diff_vs_uniform" data-fmt="signed" class="rs-num">Above plain PPO</th>
 <th data-field="n_iqm" data-fmt="int" class="rs-num">Seeds</th>
-<th data-field="normalised" data-fmt="num" class="rs-num">Normalised</th>
-<th data-field="raw_diff_vs_uniform" data-fmt="signed" class="rs-num">AUC minus uniform's</th>
-<th data-field="p_bh" data-fmt="p" class="rs-num">Adjusted p</th>
-<th data-field="verdict" data-fmt="verdict">Verdict vs uniform</th>
-</tr></thead><tbody data-draw="tbl-variants"></tbody></table></div>
-
-<h3 class="rs-h3" id="q6-trap-title">6a. The trap maze against its escapable twin</h3>
-<details class="rs-how"><summary>How to read this</summary><p><a class="rs-g" href="#glossary" data-g="task:maze_trap">maze_trap</a> has a region the agent cannot leave; <a class="rs-g" href="#glossary" data-g="task:maze_trap_twin">maze_trap_twin</a> is the same maze with an exit. A configuration that does much worse on the trap than on the twin may be spending its starts inside the trap. Descriptive: the two are different tasks with independent seeds, and nothing is tested. For the round chosen above.</p></details>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="trap-table" data-source="diagnostics" data-row-key="row_id"><thead><tr>
-<th data-field="config" data-fmt="text">Configuration</th>
-<th data-field="round_name" data-fmt="text">Round</th>
-<th data-field="trap_iqm_auc" data-fmt="auc" class="rs-num">Trap: IQM AUC</th>
-<th data-field="trap_n_ok" data-fmt="int" class="rs-num">Trap: seeds</th>
-<th data-field="twin_iqm_auc" data-fmt="auc" class="rs-num">Twin: IQM AUC</th>
-<th data-field="twin_n_ok" data-fmt="int" class="rs-num">Twin: seeds</th>
-<th data-field="diff_trap_minus_twin" data-fmt="signed" class="rs-num">Trap minus twin</th>
-</tr></thead><tbody data-draw="tbl-trap"></tbody></table></div>
-
-<h3 class="rs-h3" id="q6-ic-title">6b. What the start states looked like on the diagnostic mazes</h3>
-<details class="rs-how"><summary>How to read this</summary><p>Three numbers each run logs at its end, as the IQM over the ok runs counted beside each. Never succeeded: the share of the method's tracked start states with no recorded success. Sampling entropy: how spread out the choice of the next start state is (in nats; 0 means one state). Worst quarter: the mean success of the quarter of start states that did worst. Descriptive only. For the round chosen above.</p></details>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="ic-table" data-source="diagnostics" data-row-key="row_id"><thead><tr>
-<th data-field="group" data-fmt="group">Task group</th>
-<th data-field="config" data-fmt="config">Configuration</th>
-<th data-field="round_name" data-fmt="text">Round</th>
-<th data-field="n_ok" data-fmt="int" class="rs-num">Ok runs</th>
-<th data-field="never_succeeded_share_iqm" data-fmt="pct" class="rs-num">Never succeeded</th>
-<th data-field="never_succeeded_share_n" data-fmt="int" class="rs-num">Runs with a value</th>
-<th data-field="sampling_entropy_iqm" data-fmt="num" class="rs-num">Sampling entropy</th>
-<th data-field="sampling_entropy_n" data-fmt="int" class="rs-num">Runs with a value</th>
-<th data-field="worst_group_success_iqm" data-fmt="auc" class="rs-num">Worst quarter success</th>
-<th data-field="worst_group_success_n" data-fmt="int" class="rs-num">Runs with a value</th>
-</tr></thead><tbody data-draw="tbl-ic"></tbody></table></div>
-
-<h3 class="rs-h3" id="q7-title">7. Do the finalists hurt on tasks that need no curriculum?</h3>
-<details class="rs-how"><summary>How to read this</summary><p>Final round, dense-reward tasks, where uniform already learns. "Doesn't hurt" needs the whole 95% interval of the mean AUC difference from uniform to stay at or above the margin of −0.05, fixed in advance; "hurts" needs it wholly below; anything else is inconclusive.</p></details>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="dense-table" data-source="dense_check" data-row-key="row_id"><thead><tr>
-<th data-field="group" data-fmt="group">Task group</th>
-<th data-field="config" data-fmt="config">Arm</th>
-<th data-field="k" data-fmt="int" class="rs-num">Seeds compared</th>
-<th data-field="iqm_k" data-fmt="auc" class="rs-num">IQM AUC</th>
-<th data-field="mean_diff_vs_uniform" data-fmt="signed" class="rs-num">Mean AUC minus uniform's</th>
-<th data-field="ci_low" data-fmt="signed" class="rs-num">95% low</th>
-<th data-field="ci_high" data-fmt="signed" class="rs-num">95% high</th>
-<th data-field="margin" data-fmt="signed" class="rs-num">Margin</th>
 <th data-field="verdict" data-fmt="verdict">Verdict</th>
-<th data-field="reason" data-fmt="text" class="rs-wide">Why not tested</th>
-</tr></thead><tbody data-draw="tbl-dense"></tbody></table></div>
-
-<h3 class="rs-h3" id="q8-title">8. How good was the pruning?</h3>
-<details class="rs-how"><summary>How to read this</summary><p>Per task group, the rank correlation (Spearman, −1 to 1) between the arms' IQM AUC in two rounds, over the arms that ran in both, counted beside it. Only arms that were kept appear in the later round, so this cannot show how pruned arms would have done. Then whether the Round 1 leader is also the final-round leader, and how much uniform varies from seed to seed in the final round (standard deviation of its AUC).</p></details>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="pruning-table" data-source="pruning_audit" data-row-key="row_id"><thead><tr>
-<th data-field="group" data-fmt="group">Task group</th>
-<th data-field="spearman_r0_r1" data-fmt="num" class="rs-num">Round 1 vs Round 2</th>
-<th data-field="n_r0_r1" data-fmt="int" class="rs-num">Arms in both</th>
-<th data-field="spearman_r0_r2" data-fmt="num" class="rs-num">Round 1 vs Final round</th>
-<th data-field="n_r0_r2" data-fmt="int" class="rs-num">Arms in both</th>
-<th data-field="spearman_r1_r2" data-fmt="num" class="rs-num">Round 2 vs Final round</th>
-<th data-field="n_r1_r2" data-fmt="int" class="rs-num">Arms in both</th>
-<th data-field="leader_same" data-fmt="bool">Round 1 leader leads the final round</th>
-<th data-field="leader_reason" data-fmt="text" class="rs-wide">Why that is unknown</th>
-<th data-field="uniform_sd_final" data-fmt="auc" class="rs-num">Uniform's seed spread</th>
-<th data-field="uniform_n_final" data-fmt="int" class="rs-num">Uniform's seeds</th>
-</tr></thead><tbody data-draw="tbl-pruning"></tbody></table></div>
-
-<h3 class="rs-h3" id="agreement-title">Do AUC and final success rank the finalists alike?</h3>
-<details class="rs-how"><summary>How to read this</summary><p>AUC, the headline, rewards learning fast; final success looks only at the end. Per task group with at least 3 finalists: the rank correlation between the two over the same seeds, the top arm by each, and whether they disagree.</p></details>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="agreement-table" data-source="metric_agreement" data-row-key="row_id"><thead><tr>
-<th data-field="group" data-fmt="group">Task group</th>
-<th data-field="n_arms" data-fmt="int" class="rs-num">Finalists</th>
-<th data-field="k" data-fmt="int" class="rs-num">Seeds per arm</th>
-<th data-field="spearman" data-fmt="num" class="rs-num">Rank correlation</th>
-<th data-field="top_by_auc" data-fmt="text">Top arm by AUC</th>
-<th data-field="top_by_final_success" data-fmt="text">Top arm by final success</th>
-<th data-field="disagree" data-fmt="bool">Tops disagree</th>
-<th data-field="reason" data-fmt="text" class="rs-wide">Why there is no correlation</th>
-</tr></thead><tbody data-draw="tbl-agreement"></tbody></table></div>
+<th data-field="iqm_final_success" data-fmt="auc" class="rs-num">Success at the end</th>
+</tr></thead><tbody data-draw="tbl-board"></tbody></table></div>
+<h3 class="rs-h3" id="curves-title">Learning curves: the top three arms and the controls</h3>
+<p class="rs-sub">Success rate from the task's own start, against training steps. Thin lines rest on one run. A band shows the 95% interval where an arm has at least 5 seeds. Curves use all of an arm's finished seeds, so their seed count can be higher than the table's, which compares arms on common seeds.</p>
+<div class="rs-chart dash-skeleton" id="curves-chart" data-draw="curves" data-source="curves task_board"></div>
 </section>
 
-<section class="rs-section" id="explorer" hidden>
-<h2 class="rs-h2" id="explorer-title">Group and filter the arms yourself</h2>
+<section class="rs-section" id="analysis" hidden>
+<h2 class="rs-h2" id="analysis-title">Analysis</h2>
+<p class="rs-sub">The questions the sweep was built to answer, each with what the data says at this snapshot and how much it can say.</p>
+
+<article class="rs-q" id="q-evidence">
+<h3 class="rs-q-title">Where the evidence stands</h3>
+<p class="rs-q-answer"><b class="rs-v dash-skeleton" data-draw="calc-value" data-source="evidence_summary" data-field="groups_ready" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="evidence_summary" data-field="groups" data-row="0" data-fmt="int">—</b> task groups have the 3 final-round seeds per arm that a result needs. The final round has <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="evidence_summary" data-field="runs_per_arm" data-row="0" data-fmt="num1">—</b> runs per arm so far, of 5 planned.</p>
+<p class="rs-q-evidence">Until then, the answers below describe single runs: they say where to look, not what is true.</p>
+</article>
+
+<article class="rs-q" id="q-help">
+<h3 class="rs-q-title">1. Does choosing start states help at all?</h3>
+<p class="rs-q-answer">Plain PPO never succeeded on <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="help_summary" data-field="uniform_zero" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="help_summary" data-field="groups" data-row="0" data-fmt="int">—</b> task groups. On <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="help_summary" data-field="curriculum_only" data-row="0" data-fmt="int">—</b> of those, at least one curriculum run did. On <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="help_summary" data-field="none_learned" data-row="0" data-fmt="int">—</b>, nothing succeeded at all.</p>
+<p class="rs-q-detail">Task groups where only a curriculum run succeeded: <span data-draw="calc-list" data-source="help_summary" data-field="curriculum_only_groups" data-row="0">—</span>.</p>
+<p class="rs-q-detail">Nothing succeeded on: <span data-draw="calc-list" data-source="help_summary" data-field="none_learned_groups" data-row="0">—</span>.</p>
+<p class="rs-q-evidence">The chart on the Summary tab shows every arm. Most of these runs are single seeds, so a success could be luck.</p>
+</article>
+
+<article class="rs-q" id="q-score">
+<h3 class="rs-q-title">2. Does the score matter, or only the method?</h3>
+<p class="rs-q-answer">Each scored arm is compared with the same method using the <a class="rs-g" href="#tested" data-g="score:random">random</a> score. In the final round, <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="score_summary" data-field="tested" data-row="2" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="score_summary" data-field="pairs" data-row="2" data-fmt="int">—</b> such pairs had enough seeds to test. In Round 2 (suggestive only), <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="score_summary" data-field="tested" data-row="1" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="score_summary" data-field="pairs" data-row="1" data-fmt="int">—</b> could be tested.</p>
+<div class="rs-tablewrap rs-tablewrap-small dash-skeleton"><table class="rs-table" id="score-summary-table" data-source="score_summary" data-row-key="row_id"><thead><tr>
+<th data-field="round_name" data-fmt="text">Round</th>
+<th data-field="pairs" data-fmt="int" class="rs-num">Pairs</th>
+<th data-field="tested" data-fmt="int" class="rs-num">Tested</th>
+<th data-field="better" data-fmt="int" class="rs-num">Score ahead</th>
+<th data-field="worse" data-fmt="int" class="rs-num">Score behind</th>
+<th data-field="no_clear_difference" data-fmt="int" class="rs-num">No clear difference</th>
+<th data-field="no_signal" data-fmt="int" class="rs-num">Both never succeeded</th>
+</tr></thead><tbody data-draw="tbl-score-summary"></tbody></table></div>
+<p class="rs-q-evidence">"Ahead" and "behind" are provisional until the sweep ends. A pair is tested only with at least 3 seeds on each side; Round 1 has 1 seed, so none of its pairs are tested.</p>
+</article>
+
+<article class="rs-q" id="q-trap">
+<h3 class="rs-q-title">3. Do methods waste resets on hopeless starts?</h3>
+<p class="rs-q-answer"><a class="rs-g" href="#tested" data-g="task:maze_trap">maze_trap</a> has a pit no episode can escape; <a class="rs-g" href="#tested" data-g="task:maze_trap_twin">maze_trap_twin</a> is the same maze with an escapable pit. Of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="trap_summary" data-field="configs" data-row="0" data-fmt="int">—</b> configurations run on both in the final round, <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="trap_summary" data-field="twin_learned" data-row="0" data-fmt="int">—</b> succeeded at all on the twin and <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="trap_summary" data-field="trap_learned" data-row="0" data-fmt="int">—</b> on the trap.</p>
+<p class="rs-q-evidence">The trap test needs the twin to be learnable. Where nothing succeeds on the twin, this question cannot be answered at this training budget.</p>
+</article>
+
+<article class="rs-q" id="q-dense">
+<h3 class="rs-q-title">4. Does a curriculum hurt where none is needed?</h3>
+<p class="rs-q-answer">The three dense sanity tasks reward progress at every step, so plain PPO should learn them without help. Its own AUC there: <span data-draw="calc-list" data-source="dense_summary" data-field="uniform_aucs" data-row="0">—</span>. A finalist "doesn't hurt" if it stays within <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="dense_summary" data-field="margin_abs" data-row="0" data-fmt="num2">—</b> AUC of plain PPO; <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="dense_summary" data-field="tested" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="dense_summary" data-field="arms" data-row="0" data-fmt="int">—</b> finalist arms had enough seeds to test that.</p>
+<p class="rs-q-evidence">Where plain PPO's own AUC is low, it did not learn the task in the budget, and the task does not work as a check that a curriculum is harmless.</p>
+</article>
+
+<article class="rs-q" id="q-pruning">
+<h3 class="rs-q-title">5. Did the early rounds cut the right arms?</h3>
+<p class="rs-q-answer">Round 1 ranked arms on one short run each. In <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="pruning_summary" data-field="same" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="pruning_summary" data-field="comparable" data-row="0" data-fmt="int">—</b> task groups where both can be named, the Round 1 leader is still the final-round front-runner.</p>
+<p class="rs-q-evidence">An arm cut in Round 1 never ran again, so whether it would have done better later is unknown.</p>
+</article>
+
+<article class="rs-q" id="q-seen-once">
+<h3 class="rs-q-title">Seen once, not yet tested</h3>
+<p class="rs-q-answer">Single runs that stand out. Each will be tested when the final round has 3 seeds per arm.</p>
+<ul class="rs-seen" data-draw="seen-once" data-source="leaderboard_r2"></ul>
+</article>
+
+<article class="rs-q" id="q-limits">
+<h3 class="rs-q-title">What could change these conclusions</h3>
+<ul class="rs-limits">
+<li>Each task group is tested separately; nothing is corrected across all 17 at once.</li>
+<li>A method's top arm is picked after the fact from all its settings, which favours methods run with more settings.</li>
+<li>Round 1 cut arms on a single run, so a good arm may have been cut by bad luck.</li>
+</ul>
+</article>
+</section>
+
+<section class="rs-section" id="data" hidden>
+<h2 class="rs-h2" id="data-title">Data and health</h2>
+<p class="rs-sub">Every arm and run, the comparison tables behind the Analysis, and what the sweep cost.</p>
+<div class="rs-stats" id="overview-tiles">
+<div class="rs-stat" id="tile-runs"><p class="rs-stat-label">Sweep runs in this snapshot</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="runs_sweep" data-row="0" data-fmt="int">—</span></p><p class="rs-stat-sub"><span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_ok" data-row="0" data-fmt="int">—</span> ok, <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_not_ok" data-row="0" data-fmt="int">—</span> not ok, <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_running" data-row="0" data-fmt="int">—</span> still running. <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="duplicate_runs" data-row="0" data-fmt="int">—</span> duplicate runs of a seed that was run again are set aside: the latest ok run is the one used.</p></div>
+<div class="rs-stat" id="tile-groups"><p class="rs-stat-label">Task groups</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="task_groups" data-row="0" data-fmt="int">—</span></p><p class="rs-stat-sub">A <a class="rs-g" href="#reference" data-g="concept:task_group">task group</a> is a task with its settings.</p></div>
+<div class="rs-stat" id="tile-spend"><p class="rs-stat-label">Spent on sweep runs so far</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="sweep_spend_usd" data-row="0" data-fmt="usd">—</span></p><p class="rs-stat-sub">Total logged <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="spent_usd" data-row="0" data-fmt="usd">—</span>, minus tuning.</p></div>
+<div class="rs-stat" id="tile-tuning"><p class="rs-stat-label">Spent on tuning before the sweep</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="tuning_usd" data-row="0" data-fmt="usd">—</span></p><p class="rs-stat-sub"><span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_tuning" data-row="0" data-fmt="int">—</span> tuning runs. They are in no result here.</p></div>
+</div>
+<h2 class="rs-h2" id="explorer-title">Group and filter the arms</h2>
 <div class="rs-controls" id="explorer-controls">
 <label class="rs-control">Round (required)<select class="dash-select" data-param="ex_round" aria-label="Round (required)"><option value="">Choose a round…</option><option value="2">Final round</option><option value="1">Round 2</option><option value="0">Round 1</option></select></label>
 <label class="rs-control">Task group<select class="dash-select" data-draw="group-select" data-param="ex_group" data-all="All task groups" data-source="funnel" aria-label="Filter by task group"></select></label>
@@ -537,10 +470,177 @@
 <th data-field="error" data-fmt="text">Error</th>
 <th data-field="wandb_url" data-fmt="link">W&amp;B run</th>
 </tr></thead><tbody data-draw="tbl-explorer-runs"></tbody></table></div>
-</section>
+<h2 class="rs-h2" id="questions-title">Comparison tables</h2>
+<div class="rs-controls" id="questions-controls">
+<label class="rs-control">Task group, for the panels that list one<select class="dash-select" data-draw="group-select" data-param="q_group" data-all="All task groups" data-source="funnel" aria-label="Task group for the question panels"></select></label>
+<label class="rs-control">Round, for the diagnostic panels<select class="dash-select" data-param="q_round" aria-label="Round for the diagnostic panels"><option value="2">Final round</option><option value="1">Round 2</option><option value="0">Round 1</option></select></label>
+</div>
 
-<section class="rs-section" id="cost" hidden>
-<h2 class="rs-h2" id="cost-title">What it cost, and how the runs behaved</h2>
+<h3 class="rs-h3" id="q2-title">In general: which configurations do well across task groups?</h3>
+<details class="rs-how"><summary>How to read this</summary><p>One row per <a class="rs-g" href="#reference" data-g="concept:configuration">configuration</a> (an arm without its task) that reached the final round somewhere, best first. The score is the IQM, over the task groups counted beside it, of the final-round normalised score. Its 95% interval resamples seeds inside every arm and then task groups; it is shown exactly as computed, and can be very wide when a group's leading arm barely beats uniform. Verdict columns count task groups. "Finding" columns stay empty until the arm statuses are authoritative and the sweep has finished.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="overall-table" data-source="overall" data-row-key="row_id"><thead><tr>
+<th data-field="config" data-fmt="config">Configuration</th>
+<th data-field="n_groups_run" data-fmt="int" class="rs-num">Task groups run</th>
+<th data-field="n_groups_final" data-fmt="int" class="rs-num">Groups in the final round</th>
+<th data-field="n_groups_scaled" data-fmt="int" class="rs-num">Groups in the score</th>
+<th data-field="iqm_normalised" data-fmt="num" class="rs-num">IQM normalised score</th>
+<th data-field="ci_low" data-fmt="num" class="rs-num">95% low</th>
+<th data-field="ci_high" data-fmt="num" class="rs-num">95% high</th>
+<th data-field="better" data-fmt="int" class="rs-num">Better (finding)</th>
+<th data-field="worse" data-fmt="int" class="rs-num">Worse (finding)</th>
+<th data-field="provisional_better" data-fmt="int" class="rs-num">Better (provisional)</th>
+<th data-field="provisional_worse" data-fmt="int" class="rs-num">Worse (provisional)</th>
+<th data-field="no_clear_difference" data-fmt="int" class="rs-num">No clear difference</th>
+<th data-field="no_signal" data-fmt="int" class="rs-num">No signal</th>
+<th data-field="one_seed" data-fmt="int" class="rs-num">1 seed, no verdict</th>
+<th data-field="too_few_seeds" data-fmt="int" class="rs-num">Fewer than 3 seeds, no verdict</th>
+<th data-field="ci_note" data-fmt="text" class="rs-wide">Note on the interval</th>
+</tr></thead><tbody data-draw="tbl-overall"></tbody></table></div>
+
+<h3 class="rs-h3" id="q3-method-title">Method effect: the best and the median configuration of each method</h3>
+<details class="rs-how"><summary>How to read this</summary><p>Final round. For each task group and method, how many of its configurations ran and how far they got, then the best and the median over those in the final round, each on the group's common seed count. The best of several settings is an optimistic pick. Where the note says no arm beats uniform, or there is no uniform, no leading arm is named.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="method-effect-table" data-source="method_effect" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="method" data-fmt="method">Method</th>
+<th data-field="n_configs" data-fmt="int" class="rs-num">Configurations run</th>
+<th data-field="furthest_round_0" data-fmt="int" class="rs-num">Furthest round: Round 1</th>
+<th data-field="furthest_round_1" data-fmt="int" class="rs-num">Furthest round: Round 2</th>
+<th data-field="n_final" data-fmt="int" class="rs-num">In the final round</th>
+<th data-field="k" data-fmt="int" class="rs-num">Seeds per arm</th>
+<th data-field="best_arm" data-fmt="bestarm">Leading arm</th>
+<th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Best IQM AUC</th>
+<th data-field="best_normalised" data-fmt="num" class="rs-num">Best normalised</th>
+<th data-field="median_iqm_auc" data-fmt="auc" class="rs-num">Median IQM AUC</th>
+<th data-field="median_normalised" data-fmt="num" class="rs-num">Median normalised</th>
+<th data-field="group_flags" data-fmt="flags">Note on the group</th>
+</tr></thead><tbody data-draw="tbl-method-effect"></tbody></table></div>
+
+<h3 class="rs-h3" id="q3-score-title">Score effect, inside each method that takes a score</h3>
+<details class="rs-how"><summary>How to read this</summary><p>A score is read inside one method, so the method's own effect does not get mixed in. Each row is one score in one method on one task group: how far it got, and its best final-round arm with that arm's comparison against uniform.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="score-effect-table" data-source="score_effect" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="method" data-fmt="method">Method</th>
+<th data-field="score_label" data-fmt="score">Score</th>
+<th data-field="n_arms" data-fmt="int" class="rs-num">Arms</th>
+<th data-field="furthest_round_name" data-fmt="text">Furthest round</th>
+<th data-field="n_final" data-fmt="int" class="rs-num">Arms in the final round</th>
+<th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Best IQM AUC</th>
+<th data-field="best_n_iqm" data-fmt="int" class="rs-num">Seeds</th>
+<th data-field="best_normalised" data-fmt="num" class="rs-num">Best normalised</th>
+<th data-field="best_raw_diff_vs_uniform" data-fmt="signed" class="rs-num">AUC minus uniform's</th>
+<th data-field="best_p_bh" data-fmt="p" class="rs-num">Adjusted p</th>
+<th data-field="best_verdict" data-fmt="verdict">Verdict vs uniform</th>
+<th data-field="group_flags" data-fmt="flags">Note on the group</th>
+</tr></thead><tbody data-draw="tbl-score-effect"></tbody></table></div>
+
+<h3 class="rs-h3" id="q4-title">Does the score matter, and do the settings?</h3>
+<div class="rs-controls" id="contrast-controls">
+<label class="rs-control">Comparison<select class="dash-select" data-param="q_family" aria-label="Comparison"><option value="score_vs_random">A real score against the random score</option><option value="score_vs_inverted">A score against the same score inverted</option><option value="p_task">p_task values against the default</option><option value="method_setting">Other method settings</option></select></label>
+</div>
+<details class="rs-how"><summary>How to read this</summary><p>Each row compares two arms of one task group that differ in one thing, A against B, in the highest round where both have at least 3 ok seeds. If a real score does not beat the <a class="rs-g" href="#reference" data-g="score:random">random</a> score, the gain comes from the method, not the score. The <a class="rs-g" href="#reference" data-g="score:inverted">inverted</a> control exists only in the final round. <a class="rs-g" href="#reference" data-g="setting:p_task">p_task</a> is the share of episodes that start from the task's own start. The test and the correction are the same as against uniform, within each comparison family. Pairs with too few seeds are listed as not tested, with the reason.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="contrasts-table" data-source="contrasts" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="method" data-fmt="method">Method</th>
+<th data-field="contrast" data-fmt="text">What differs</th>
+<th data-field="a_value" data-fmt="text">A</th>
+<th data-field="b_value" data-fmt="text">B</th>
+<th data-field="round_name" data-fmt="text">Round</th>
+<th data-field="k" data-fmt="int" class="rs-num">Seeds compared</th>
+<th data-field="a_iqm" data-fmt="auc" class="rs-num">A: IQM AUC</th>
+<th data-field="b_iqm" data-fmt="auc" class="rs-num">B: IQM AUC</th>
+<th data-field="mean_diff" data-fmt="signed" class="rs-num">Mean AUC, A minus B</th>
+<th data-field="prob_improvement" data-fmt="pct" class="rs-num">P(A better)</th>
+<th data-field="p_bh" data-fmt="p" class="rs-num">Adjusted p</th>
+<th data-field="verdict" data-fmt="verdict">Verdict, A vs B</th>
+<th data-field="reason" data-fmt="text" class="rs-wide">Why not tested</th>
+</tr></thead><tbody data-draw="tbl-contrasts"></tbody></table></div>
+
+<h3 class="rs-h3" id="q5-variants-title">Task variants side by side</h3>
+<details class="rs-how"><summary>How to read this</summary><p>One configuration on the variants of one task (maze lanes, trap scale), for the round chosen above. Descriptive: each variant has its own uniform and its own 0-to-1 scale, so normalised scores sit side by side and are not on one scale.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="variants-table" data-source="task_variants" data-row-key="row_id"><thead><tr>
+<th data-field="task" data-fmt="task">Task</th>
+<th data-field="config" data-fmt="config">Configuration</th>
+<th data-field="group" data-fmt="text">Variant</th>
+<th data-field="round_name" data-fmt="text">Round</th>
+<th data-field="iqm_k" data-fmt="auc" class="rs-num">IQM AUC</th>
+<th data-field="n_iqm" data-fmt="int" class="rs-num">Seeds</th>
+<th data-field="normalised" data-fmt="num" class="rs-num">Normalised</th>
+<th data-field="raw_diff_vs_uniform" data-fmt="signed" class="rs-num">AUC minus uniform's</th>
+<th data-field="p_bh" data-fmt="p" class="rs-num">Adjusted p</th>
+<th data-field="verdict" data-fmt="verdict">Verdict vs uniform</th>
+</tr></thead><tbody data-draw="tbl-variants"></tbody></table></div>
+
+<h3 class="rs-h3" id="q6-trap-title">The trap maze against its escapable twin</h3>
+<details class="rs-how"><summary>How to read this</summary><p><a class="rs-g" href="#reference" data-g="task:maze_trap">maze_trap</a> has a region the agent cannot leave; <a class="rs-g" href="#reference" data-g="task:maze_trap_twin">maze_trap_twin</a> is the same maze with an exit. A configuration that does much worse on the trap than on the twin may be spending its starts inside the trap. Descriptive: the two are different tasks with independent seeds, and nothing is tested. For the round chosen above.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="trap-table" data-source="diagnostics" data-row-key="row_id"><thead><tr>
+<th data-field="config" data-fmt="text">Configuration</th>
+<th data-field="round_name" data-fmt="text">Round</th>
+<th data-field="trap_iqm_auc" data-fmt="auc" class="rs-num">Trap: IQM AUC</th>
+<th data-field="trap_n_ok" data-fmt="int" class="rs-num">Trap: seeds</th>
+<th data-field="twin_iqm_auc" data-fmt="auc" class="rs-num">Twin: IQM AUC</th>
+<th data-field="twin_n_ok" data-fmt="int" class="rs-num">Twin: seeds</th>
+<th data-field="diff_trap_minus_twin" data-fmt="signed" class="rs-num">Trap minus twin</th>
+</tr></thead><tbody data-draw="tbl-trap"></tbody></table></div>
+
+<h3 class="rs-h3" id="q6-ic-title">What the start states looked like on the diagnostic mazes</h3>
+<details class="rs-how"><summary>How to read this</summary><p>Three numbers each run logs at its end, as the IQM over the ok runs counted beside each. Never succeeded: the share of the method's tracked start states with no recorded success. Sampling entropy: how spread out the choice of the next start state is (in nats; 0 means one state). Worst quarter: the mean success of the quarter of start states that did worst. Descriptive only. For the round chosen above.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="ic-table" data-source="diagnostics" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="config" data-fmt="config">Configuration</th>
+<th data-field="round_name" data-fmt="text">Round</th>
+<th data-field="n_ok" data-fmt="int" class="rs-num">Ok runs</th>
+<th data-field="never_succeeded_share_iqm" data-fmt="pct" class="rs-num">Never succeeded</th>
+<th data-field="never_succeeded_share_n" data-fmt="int" class="rs-num">Runs with a value</th>
+<th data-field="sampling_entropy_iqm" data-fmt="num" class="rs-num">Sampling entropy</th>
+<th data-field="sampling_entropy_n" data-fmt="int" class="rs-num">Runs with a value</th>
+<th data-field="worst_group_success_iqm" data-fmt="auc" class="rs-num">Worst quarter success</th>
+<th data-field="worst_group_success_n" data-fmt="int" class="rs-num">Runs with a value</th>
+</tr></thead><tbody data-draw="tbl-ic"></tbody></table></div>
+
+<h3 class="rs-h3" id="q7-title">Do the finalists hurt on tasks that need no curriculum?</h3>
+<details class="rs-how"><summary>How to read this</summary><p>Final round, dense-reward tasks, where uniform already learns. "Doesn't hurt" needs the whole 95% interval of the mean AUC difference from uniform to stay at or above the margin of −0.05, fixed in advance; "hurts" needs it wholly below; anything else is inconclusive.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="dense-table" data-source="dense_check" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="config" data-fmt="config">Arm</th>
+<th data-field="k" data-fmt="int" class="rs-num">Seeds compared</th>
+<th data-field="iqm_k" data-fmt="auc" class="rs-num">IQM AUC</th>
+<th data-field="mean_diff_vs_uniform" data-fmt="signed" class="rs-num">Mean AUC minus uniform's</th>
+<th data-field="ci_low" data-fmt="signed" class="rs-num">95% low</th>
+<th data-field="ci_high" data-fmt="signed" class="rs-num">95% high</th>
+<th data-field="margin" data-fmt="signed" class="rs-num">Margin</th>
+<th data-field="verdict" data-fmt="verdict">Verdict</th>
+<th data-field="reason" data-fmt="text" class="rs-wide">Why not tested</th>
+</tr></thead><tbody data-draw="tbl-dense"></tbody></table></div>
+
+<h3 class="rs-h3" id="q8-title">How good was the pruning?</h3>
+<details class="rs-how"><summary>How to read this</summary><p>Per task group, the rank correlation (Spearman, −1 to 1) between the arms' IQM AUC in two rounds, over the arms that ran in both, counted beside it. Only arms that were kept appear in the later round, so this cannot show how pruned arms would have done. Then whether the Round 1 leader is also the final-round leader, and how much uniform varies from seed to seed in the final round (standard deviation of its AUC).</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="pruning-table" data-source="pruning_audit" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="spearman_r0_r1" data-fmt="num" class="rs-num">Round 1 vs Round 2</th>
+<th data-field="n_r0_r1" data-fmt="int" class="rs-num">Arms in both</th>
+<th data-field="spearman_r0_r2" data-fmt="num" class="rs-num">Round 1 vs Final round</th>
+<th data-field="n_r0_r2" data-fmt="int" class="rs-num">Arms in both</th>
+<th data-field="spearman_r1_r2" data-fmt="num" class="rs-num">Round 2 vs Final round</th>
+<th data-field="n_r1_r2" data-fmt="int" class="rs-num">Arms in both</th>
+<th data-field="leader_same" data-fmt="bool">Round 1 leader leads the final round</th>
+<th data-field="leader_reason" data-fmt="text" class="rs-wide">Why that is unknown</th>
+<th data-field="uniform_sd_final" data-fmt="auc" class="rs-num">Uniform's seed spread</th>
+<th data-field="uniform_n_final" data-fmt="int" class="rs-num">Uniform's seeds</th>
+</tr></thead><tbody data-draw="tbl-pruning"></tbody></table></div>
+
+<h3 class="rs-h3" id="agreement-title">Do AUC and final success rank the finalists alike?</h3>
+<details class="rs-how"><summary>How to read this</summary><p>AUC, the headline, rewards learning fast; final success looks only at the end. Per task group with at least 3 finalists: the rank correlation between the two over the same seeds, the top arm by each, and whether they disagree.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="agreement-table" data-source="metric_agreement" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="n_arms" data-fmt="int" class="rs-num">Finalists</th>
+<th data-field="k" data-fmt="int" class="rs-num">Seeds per arm</th>
+<th data-field="spearman" data-fmt="num" class="rs-num">Rank correlation</th>
+<th data-field="top_by_auc" data-fmt="text">Top arm by AUC</th>
+<th data-field="top_by_final_success" data-fmt="text">Top arm by final success</th>
+<th data-field="disagree" data-fmt="bool">Tops disagree</th>
+<th data-field="reason" data-fmt="text" class="rs-wide">Why there is no correlation</th>
+</tr></thead><tbody data-draw="tbl-agreement"></tbody></table></div>
+<h2 class="rs-h2" id="cost-title">Cost and run health</h2>
 <details class="rs-how"><summary>How to read this</summary><p>Money and worker time add up over all three rounds; this is the one place where rounds are summed. Worker time is the sum of the runs' own wall time. The dollar figure is approximate: the sweep's spend so far, split by each row's share of the timed worker time, so a run without a wall time (failed or still running) is not counted and idle time is spread pro rata.</p></details>
 <h3 class="rs-h3" id="cost-method-title">Worker time by method</h3>
 <div class="rs-chart dash-skeleton" id="cost-method-chart" data-draw="cost-bars" data-kind="method" data-source="cost"></div>
@@ -599,19 +699,13 @@
 </tr></thead><tbody data-draw="tbl-notok"></tbody></table></div>
 </section>
 
-<section class="rs-section" id="glossary" hidden>
-<h2 class="rs-h2" id="glossary-title">Glossary</h2>
-<details class="rs-how"><summary>About this section</summary><p>Every task, method, score, setting, metric and label used on this page, in the same words as the written report. Names elsewhere on the page link here.</p></details>
-<h3 class="rs-h3" id="glossary-concept-title">Ideas and labels</h3>
-<div class="rs-gloss dash-skeleton" data-draw="glossary" data-kind="concept" data-source="glossary"></div>
+<section class="rs-section" id="reference" hidden>
+<h2 class="rs-h2" id="reference-title">Reference</h2>
+<p class="rs-sub">The metrics, statistics and labels used on this page. Methods, scores and tasks are on <button type="button" class="rs-linkbtn" data-tab="tested">What was tested</button>.</p>
 <h3 class="rs-h3" id="glossary-metric-title">Metrics</h3>
 <div class="rs-gloss dash-skeleton" data-draw="glossary" data-kind="metric" data-source="glossary"></div>
-<h3 class="rs-h3" id="glossary-task-title">Tasks</h3>
-<div class="rs-gloss dash-skeleton" data-draw="glossary" data-kind="task" data-source="glossary"></div>
-<h3 class="rs-h3" id="glossary-method-title">Methods</h3>
-<div class="rs-gloss dash-skeleton" data-draw="glossary" data-kind="method" data-source="glossary"></div>
-<h3 class="rs-h3" id="glossary-score-title">Scores</h3>
-<div class="rs-gloss dash-skeleton" data-draw="glossary" data-kind="score" data-source="glossary"></div>
+<h3 class="rs-h3" id="glossary-concept-title">Ideas and labels</h3>
+<div class="rs-gloss dash-skeleton" data-draw="glossary" data-kind="concept" data-source="glossary"></div>
 <h3 class="rs-h3" id="glossary-setting-title">Settings</h3>
 <div class="rs-gloss dash-skeleton" data-draw="glossary" data-kind="setting" data-source="glossary"></div>
 </section>

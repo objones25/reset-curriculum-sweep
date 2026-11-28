@@ -49,13 +49,12 @@ from resetsweep.results.store import (
 from resetsweep.sweep.stats import bootstrap_ci, iqm
 
 SECTION_IDS = (
-    "overview",
+    "summary",
+    "tested",
     "task",
-    "matrix",
-    "questions",
-    "explorer",
-    "cost",
-    "glossary",
+    "analysis",
+    "data",
+    "reference",
 )
 N_POINTS = 21
 
@@ -828,12 +827,14 @@ def test_provisional_banner_is_stored_visible_with_its_two_reasons():
     assert "statuses_authoritative" in APP and "sweep_finished" in APP
 
 
-def test_group_flags_are_shown_in_the_headline_and_task_views():
-    overview = INDEX.split('id="overview"', 1)[1].split("</section>", 1)[0]
+def test_group_flags_are_shown_in_the_summary_and_task_views():
+    summary = INDEX.split('id="summary"', 1)[1].split("</section>", 1)[0]
     task = INDEX.split('id="task"', 1)[1].split("</section>", 1)[0]
-    assert 'data-field="group_flags"' in overview
+    # The front-runner table says why a group has none, from its flags.
+    assert 'data-fmt="leader"' in summary
+    assert "none: no run beat plain PPO" in APP
+    assert "none: no plain-PPO run to compare with" in APP
     assert 'data-field="group_flags"' in task
-    assert "no arm beats uniform" in overview  # the page says what the notes mean
 
 
 def test_every_section_id_present():
@@ -841,7 +842,8 @@ def test_every_section_id_present():
     assert tuple(found) == SECTION_IDS
     hidden = re.findall(r'<section\b[^>]*\bid="([a-z]+)"[^>]*\bhidden\b', INDEX)
     assert tuple(hidden) == SECTION_IDS[1:]  # all but the open one
-    tabs = re.findall(r'data-tab="([a-z]+)"', INDEX)
+    # The tab bar; in-text links to a tab (rs-linkbtn) may repeat a name.
+    tabs = re.findall(r'class="rs-tab[^"]*" data-tab="([a-z]+)"', INDEX)
     assert tuple(tabs) == SECTION_IDS
     assert "dash.setLink(" in APP and "location.hash" in APP
 
@@ -857,7 +859,7 @@ def test_explorer_requires_a_round_and_says_why_it_has_no_intervals():
     body = APP.split("dash.calc('explorer_groups'", 1)[1].split("\n});", 1)[0]
     assert "dash.params()" in body
     assert re.search(r"fn:\s*\(arm_rounds\)\s*=>", body)  # named parameters
-    section = INDEX.split('id="explorer"', 1)[1].split("</section>", 1)[0]
+    section = _section("data")
     assert "no confidence interval" in section
     assert "Choose a round" in section
 
@@ -1045,23 +1047,23 @@ def _section(section_id: str) -> str:
     return INDEX.split(f'id="{section_id}"', 1)[1].split("</section>", 1)[0]
 
 
-def test_headline_names_a_leading_arm_and_describes_the_table_shown():
-    overview = _section("overview")
-    heading = re.search(r'<h3[^>]*id="headline-title"[^>]*>(.*?)</h3>', overview)
+def test_summary_names_front_runners_and_says_one_run_decides_nothing():
+    summary = _section("summary")
+    heading = re.search(r'<h2[^>]*id="leaders-title"[^>]*>(.*?)</h2>', summary)
     assert heading is not None
-    assert _text(heading.group(1)) == "Leading arm per task group (seed counts shown)"
-    how_to = _text(overview.split('id="headline-title"', 1)[1].split("</p>", 1)[0])
-    # The table holds only the groups with a leading arm; the others have their own table.
-    assert "only the task groups whose final round has a leading arm" in how_to
-    assert "one row per task group that has final-round results" not in how_to
-    assert "in the next table" in how_to
+    assert _text(heading.group(1)) == "Front-runner on each task"
+    sub = _text(summary.split('id="leaders-title"', 1)[1].split("</p>", 1)[0])
+    assert "not a winner" in sub
+    # The headline counts front-runners and how many rest on a single run.
+    lede = _text(INDEX.split('id="lede-none"', 1)[1].split("</p>", 1)[0])
+    assert "No conclusions yet" in lede and "single run" in lede
 
 
 def test_the_page_never_says_best_arm_where_one_seed_may_decide():
     assert "best arm" not in _text(INDEX).lower()
     headers = [_text(h) for h in re.findall(r"<th\b[^>]*>(.*?)</th>", INDEX)]
     assert "Best arm" not in headers
-    assert headers.count("Leading arm") == 3
+    assert headers.count("Front-runner") == 1
     assert "best arm" not in APP.lower().replace("hasbestarm", "")
 
 

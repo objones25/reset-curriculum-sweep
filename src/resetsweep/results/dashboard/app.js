@@ -298,13 +298,13 @@ function forestRows(rows, top) {
     .sort((a, b) => a.rank - b.rank);
 }
 
-/** The task group the Task view opens on before a choice: among groups whose final round has
- *  an arm above uniform, the one with the most final-round arms (then any group; ties: by
- *  name), so the first view has a leaderboard worth reading. `board` is the final-round
+/** The task group the Task view opens on before a choice: one that ran from Round 1 (not a
+ *  final-round-only check), whose final round has an arm above uniform, with the most
+ *  final-round arms (ties: by name), so the first view has a leaderboard worth reading. `board` is the final-round
  *  leaderboard. The same rule is written out in the task_board calc, where readers see it. */
 const firstGroup = (rows, board = []) => {
   const above = new Set(board.filter((r) => r.raw_diff_vs_uniform > 0).map((r) => r.group));
-  return [...rows].sort((a, b) => (above.has(b.group) - above.has(a.group))
+  return [...rows].sort((a, b) => ((b.arms_r0 > 0) - (a.arms_r0 > 0)) || (above.has(b.group) - above.has(a.group))
     || ((b.arms_r2 ?? 0) - (a.arms_r2 ?? 0)) || (a.group < b.group ? -1 : a.group > b.group ? 1 : 0))[0]?.group ?? null;
 };
 const pick = (params, name) => {
@@ -324,14 +324,20 @@ globalThis.ResetSweepHelpers = {
 
 dash.calc('headline', {
   title: 'Task groups with a finding',
-  description: 'Of the task groups on the final-round leaderboard: how many have an arm that is better than uniform as a finding, and how many more have one that looks better but is not a finding yet.',
+  description: 'Of the task groups on the final-round leaderboard: how many have an arm that is better than uniform as a finding, how many more have one that looks better but is not a finding yet, how many have a front-runner (a rank-1 arm in a group where some arm beats uniform), and how many of those front-runners rest on a single seed.',
   inputs: ['leaderboard_r2'],
   fn: (leaderboard_r2) => {
     const groups = new Map();
     for (const row of leaderboard_r2) {
-      const seen = groups.get(row.group) ?? { finding: false, unconfirmed: false };
+      const seen = groups.get(row.group) ?? { finding: false, unconfirmed: false, leader: false, oneSeed: false };
       if (row.verdict === 'better' && row.claim === true) seen.finding = true;
       if (row.verdict === 'better' && row.claim !== true) seen.unconfirmed = true;
+      // A front-runner: the rank-1 arm of a group where some arm beats uniform and uniform ran.
+      const flags = JSON.parse(row.group_flags || '[]');
+      if (row.rank === 1 && !flags.includes('unscaled') && !flags.includes('anchorless')) {
+        seen.leader = true;
+        seen.oneSeed = (row.n_iqm ?? 0) < 2;
+      }
       groups.set(row.group, seen);
     }
     const all = [...groups.values()];
@@ -340,21 +346,149 @@ dash.calc('headline', {
       groups: all.length,
       groups_with_finding: all.filter((g) => g.finding).length,
       groups_with_unconfirmed: all.filter((g) => !g.finding && g.unconfirmed).length,
+      groups_with_leader: all.filter((g) => g.leader).length,
+      leaders_one_seed: all.filter((g) => g.leader && g.oneSeed).length,
     }];
   },
 });
 
+dash.calc('counts', {
+  title: 'How many methods, scores and task groups ran',
+  description: 'Distinct methods, scores (a method without a score counts for none) and task groups among all arms in the snapshot, any round.',
+  inputs: ['arm_rounds'],
+  fn: (arm_rounds) => [{
+    row_id: 'c0',
+    methods: new Set(arm_rounds.map((r) => r.method)).size,
+    scores: new Set(arm_rounds.map((r) => r.score).filter((s) => s !== null && s !== undefined)).size,
+    groups: new Set(arm_rounds.map((r) => r.group)).size,
+  }],
+});
+
+dash.calc('evidence_summary', {
+  title: 'How far the evidence has got',
+  description: 'Of the task groups on the final-round leaderboard, how many compare their arms on 3 or more common seeds (n_iqm), and the final round\'s runs per arm (runs_final_round / arms_final_round from the snapshot).',
+  inputs: ['leaderboard_r2', 'snapshot'],
+  fn: (leaderboard_r2, snapshot) => {
+    const seeds = new Map();
+    for (const row of leaderboard_r2) seeds.set(row.group, Math.max(seeds.get(row.group) ?? 0, row.n_iqm ?? 0));
+    const snap = snapshot[0] ?? {};
+    return [{
+      row_id: 'e0',
+      groups: seeds.size,
+      groups_ready: [...seeds.values()].filter((k) => k >= 3).length,
+      runs_per_arm: snap.arms_final_round ? snap.runs_final_round / snap.arms_final_round : null,
+    }];
+  },
+});
+
+dash.calc('help_summary', {
+  title: 'Where only a curriculum succeeded',
+  description: 'Final round, per task group: groups where uniform\'s AUC (iqm_k) is 0; of those, groups where some non-control arm has AUC above 0; and groups where no arm, controls included, has AUC above 0.',
+  inputs: ['leaderboard_r2'],
+  fn: (leaderboard_r2) => {
+    const groups = new Map();
+    for (const row of leaderboard_r2) {
+      const g = groups.get(row.group) ?? { uniform: null, curriculum: 0, any: 0 };
+      if (row.method === 'uniform') g.uniform = row.iqm_k;
+      else if (row.method !== 'point') g.curriculum = Math.max(g.curriculum, row.iqm_k ?? 0);
+      g.any = Math.max(g.any, row.iqm_k ?? 0);
+      groups.set(row.group, g);
+    }
+    const named = [...groups.entries()].filter(([, g]) => g.uniform !== null).sort(([a], [b]) => (a < b ? -1 : 1));
+    const zero = named.filter(([, g]) => g.uniform === 0);
+    const curriculumOnly = zero.filter(([, g]) => g.curriculum > 0).map(([name]) => name);
+    const none = named.filter(([, g]) => g.any === 0).map(([name]) => name);
+    return [{
+      row_id: 'h0',
+      groups: named.length,
+      uniform_zero: zero.length,
+      curriculum_only: curriculumOnly.length,
+      curriculum_only_groups: curriculumOnly.join(', ') || 'none',
+      none_learned: none.length,
+      none_learned_groups: none.join(', ') || 'none',
+    }];
+  },
+});
+
+dash.calc('score_summary', {
+  title: 'Score against the random score, by round',
+  description: 'Rows of the score_vs_random comparisons per round: how many pairs, how many were tested (verdict other than "not tested"), and the count of each verdict.',
+  inputs: ['contrasts'],
+  fn: (contrasts) => [0, 1, 2].map((round) => {
+    const rows = contrasts.filter((r) => r.family === 'score_vs_random' && r.round === round);
+    const count = (v) => rows.filter((r) => r.verdict === v).length;
+    return {
+      row_id: `s${round}`,
+      round,
+      round_name: ['Round 1', 'Round 2', 'Final round'][round],
+      pairs: rows.length,
+      tested: rows.filter((r) => r.verdict !== 'not tested').length,
+      better: count('better'),
+      worse: count('worse'),
+      no_clear_difference: count('no clear difference'),
+      no_signal: count('no signal'),
+    };
+  }),
+});
+
+dash.calc('trap_summary', {
+  title: 'Trap against its escapable twin',
+  description: 'Final round, configurations run on both maze_trap and maze_trap_twin: how many, and on how many each maze has an IQM AUC above 0.',
+  inputs: ['diagnostics'],
+  fn: (diagnostics) => {
+    const rows = diagnostics.filter((r) => r.kind === 'trap_vs_twin' && r.round === 2);
+    return [{
+      row_id: 't0',
+      configs: rows.length,
+      twin_learned: rows.filter((r) => r.twin_iqm_auc > 0).length,
+      trap_learned: rows.filter((r) => r.trap_iqm_auc > 0).length,
+    }];
+  },
+});
+
+dash.calc('dense_summary', {
+  title: 'Curricula on the dense-reward checks',
+  description: 'Final round: finalist arms on the dense tasks, how many had a verdict other than "not tested", the margin used, and uniform\'s own AUC on each dense task group.',
+  inputs: ['dense_check', 'leaderboard_r2'],
+  fn: (dense_check, leaderboard_r2) => {
+    const rows = dense_check.filter((r) => r.round === 2);
+    const groups = [...new Set(rows.map((r) => r.group))].sort();
+    const uniform = groups.map((g) => {
+      const u = leaderboard_r2.find((r) => r.group === g && r.method === 'uniform');
+      return `${g} ${u && typeof u.iqm_k === 'number' ? u.iqm_k.toFixed(2) : '—'}`;
+    });
+    return [{
+      row_id: 'd0',
+      arms: rows.length,
+      tested: rows.filter((r) => r.verdict !== 'not tested').length,
+      margin_abs: rows.length ? Math.abs(rows[0].margin) : null,
+      uniform_aucs: uniform.join(', ') || 'none',
+    }];
+  },
+});
+
+dash.calc('pruning_summary', {
+  title: 'Round 1 leader against the final front-runner',
+  description: 'Task groups where both the Round 1 leader and the final-round leader can be named (leader_same is true or false), and how many of those have the same arm.',
+  inputs: ['pruning_audit'],
+  fn: (pruning_audit) => [{
+    row_id: 'p0',
+    comparable: pruning_audit.filter((r) => r.leader_same === true || r.leader_same === false).length,
+    same: pruning_audit.filter((r) => r.leader_same === true).length,
+  }],
+});
+
 dash.calc('task_board', {
   title: 'Leaderboard of the chosen task group and round',
-  description: 'The rows of one round\'s leaderboard for the task group chosen in the Task view (before a choice, among the groups whose final round has an arm above uniform, the one with the most final-round arms). Nothing is recomputed: the rows are picked, not changed.',
+  description: 'The rows of one round\'s leaderboard for the task group chosen in the Task view (before a choice: a group that ran from Round 1, with an arm above uniform in the final round and the most final-round arms). Nothing is recomputed: the rows are picked, not changed.',
   inputs: ['leaderboard_r0', 'leaderboard_r1', 'leaderboard_r2', 'funnel'],
   fn: (leaderboard_r0, leaderboard_r1, leaderboard_r2, funnel) => {
     const params = dash.params();
     const round = Number(params.task_round ?? 2);
-    // No group chosen yet: among groups whose final round has an arm above uniform, the one
-    // with the most final-round arms (ties: by name).
+    // No group chosen yet: prefer groups that ran from Round 1, then those whose final round
+    // has an arm above uniform, then the most final-round arms (ties: by name).
     const above = new Set(leaderboard_r2.filter((r) => r.raw_diff_vs_uniform > 0).map((r) => r.group));
-    const opening = [...funnel].sort((a, b) => (above.has(b.group) - above.has(a.group))
+    const opening = [...funnel].sort((a, b) => ((b.arms_r0 > 0) - (a.arms_r0 > 0)) || (above.has(b.group) - above.has(a.group))
       || ((b.arms_r2 ?? 0) - (a.arms_r2 ?? 0)) || (a.group < b.group ? -1 : a.group > b.group ? 1 : 0))[0];
     const group = params.task_group ?? opening?.group;
     return [leaderboard_r0, leaderboard_r1, leaderboard_r2][round].filter((r) => r.group === group);
@@ -500,7 +634,7 @@ dash.calc('health_by_method', {
 // --- page state: tabs, filters, banner ------------------------------------------------------------
 
 const param = (name) => pick(dash.params(), name);
-let currentTab = 'overview';
+let currentTab = 'summary';
 
 function showTab(name, link) {
   const sections = [...document.querySelectorAll('.rs-section')];
@@ -518,7 +652,8 @@ function showTab(name, link) {
     // Opened from further down the page: bring the new section's start into view under the
     // sticky tabs instead of leaving the reader partway down it.
     const tabs = document.getElementById('tabs');
-    if (tabs && tabs.getBoundingClientRect().top <= 1) tabs.scrollIntoView({ block: 'start' });
+    const section = document.getElementById(name);
+    if (tabs && section && tabs.getBoundingClientRect().top <= 1) section.scrollIntoView({ block: 'start' });
   }
   return true;
 }
@@ -530,12 +665,13 @@ let glossaryTarget = null;
 
 function focusGlossary() {
   if (!glossaryTarget) return;
-  const entries = [...document.querySelectorAll('.rs-gloss-entry')];
+  const entries = [...document.querySelectorAll('.rs-gloss-entry, .rs-entry')];
   const found = entries.find((e) => (glossaryTarget.key
     ? e.id === glossaryId(glossaryTarget.key)
     : e.dataset.title === glossaryTarget.title));
   if (!found) return;
   entries.forEach((e) => e.classList.toggle('rs-gloss-hit', e === found));
+  if (found.tagName === 'DETAILS') found.open = true;
   if (!glossaryTarget.scrolled) found.scrollIntoView({ block: 'center' });
   glossaryTarget.scrolled = true;
 }
@@ -563,7 +699,8 @@ document.addEventListener('click', (event) => {
   } else {
     event.preventDefault();
     glossaryTarget = target.dataset.g ? { key: target.dataset.g } : { title: target.dataset.gt };
-    showTab('glossary', true);
+    // Methods, scores and tasks are explained on What was tested; everything else in Reference.
+    showTab(/^(method|score|task):/.test(target.dataset.g ?? '') ? 'tested' : 'reference', true);
     focusGlossary();
   }
 });
@@ -596,6 +733,10 @@ dash.onData(() => {
   const s = snapshot.status === 'ok' && snapshot.data.length ? snapshot.data[0] : {};
   const [finished, authoritative] = [s.sweep_finished === true, s.statuses_authoritative === true];
   setHidden('#provisional-banner', finished && authoritative);
+  const headline = dash.data('headline');
+  const findings = headline.status === 'ok' && headline.data.length ? headline.data[0].groups_with_finding : 0;
+  setHidden('#lede-findings', !(findings > 0));
+  setHidden('#lede-none', findings > 0);
   setHidden('#banner-unfinished', finished);
   setHidden('#banner-inferred', authoritative);
   document.querySelectorAll('select[data-param]:not([data-draw])').forEach((sel) => {
@@ -692,6 +833,8 @@ const TEXT_FORMATS = {
   pct: fmtPct,
   p: fmtP,
   num: (v) => fixed(v, 3),
+  num1: (v) => fixed(v, 1),
+  num2: (v) => fixed(v, 2),
   num4: (v) => fixed(v, 4),
   usd: fmtUsd,
   hours: fmtHours,
@@ -736,6 +879,11 @@ function fillCell(td, fmt, field, row) {
     tag.className = `rs-tag${decided ? (claim ? (good ? ' rs-tag-ok' : ' rs-tag-bad') : ' rs-tag-warn') : ''}`;
     tag.append(glossaryLink(verdictText(value, claim, row.evidence, row.statuses, liveArms(row), row.sweep_finished), { title: value }));
     td.append(tag);
+  } else if (fmt === 'interval') {
+    td.textContent = isNum(row.ci_low) && isNum(row.ci_high) ? `${fmtAuc(row.ci_low)} to ${fmtAuc(row.ci_high)}` : DASH;
+  } else if (fmt === 'leader') {
+    if (hasBestArm(row)) appendArm(td, nameParts({ config: value, method: row.method, score: row.score }));
+    else td.textContent = jsonList(row.group_flags).includes('anchorless') ? 'none: no plain-PPO run to compare with' : 'none: no run beat plain PPO';
   } else if (fmt === 'bestarm') {
     td.textContent = hasBestArm(row) ? String(value) : DASH;
   } else if (fmt === 'pick') {
@@ -951,10 +1099,6 @@ dash.draw('score-select', drawSelect('overall', (rows) => [
   ...[...new Set(rows.map((r) => r.score).filter(Boolean))].sort().map((s) => [s, s]),
 ]));
 
-dash.draw('matrix-pick', (el) => {
-  const [method, score] = [param('mx_method'), param('mx_score')];
-  el.textContent = method ? `${method} / ${score ?? '-'}` : 'none yet: select a cell above';
-});
 dash.draw('explorer-pick', (el) => {
   el.textContent = param('ex_pick') ?? 'none yet: select a group above';
 });
@@ -979,26 +1123,9 @@ const taskGroup = () => {
 };
 const atRound = (name) => (row) => row.round === Number(param(name));
 
-dash.draw('tbl-headline', (el) => drawTable(el, 'leaderboard_r2', {
-  filter: (r) => r.rank === 1 && hasBestArm(r),
-  sort: byText('group'),
-  empty: 'No task group has a leading arm in the final round yet.',
-}));
-dash.draw('tbl-no-best', (el) => drawTable(el, 'leaderboard_r2', {
-  filter: (r) => r.rank === 1 && !hasBestArm(r),
-  sort: byText('group'),
-  empty: 'Every task group with final-round results has a leading arm.',
-}));
 dash.draw('tbl-board', (el) => drawTable(el, 'task_board', {
   sort: (a, b) => a.rank - b.rank,
   empty: 'No arm of this task group has an ok run in this round.',
-}));
-dash.draw('tbl-matrix-arms', (el) => drawTable(el, 'arm_rounds', {
-  filter: (r) => param('mx_method') !== null && r.method === param('mx_method')
-    && (r.score ?? '-') === (param('mx_score') ?? '-') && inGroup('mx_group')(r)
-    && r.round === r.max_round_reached,
-  sort: chain(byText('group'), byText('config')),
-  empty: 'Select a cell of the matrix to list its arms.',
 }));
 dash.draw('tbl-overall', (el) => drawTable(el, 'overall', {
   filter: (r) => r.n_groups_final > 0,
@@ -1097,7 +1224,8 @@ dash.draw('forest', (el) => {
   el.replaceChildren();
   const control = (r) => CONTROL_METHODS.includes(r.method);
   const names = rows.map((r) => `${r.rank}. ${configText(r)}${control(r) ? ' (control)' : ''}`);
-  const values = rows.map((r) => `${fmtAuc(r.iqm_k)} · ${seedsText(r.n_iqm)}${r.verdict ? ` · ${verdictText(r.verdict, r.claim, r.evidence, r.statuses, true, r.sweep_finished)}` : ''}`);
+  // The verdict is printed only when there is one: "1 seed — no verdict" on every row says nothing.
+  const values = rows.map((r) => `${fmtAuc(r.iqm_k)} · ${seedsText(r.n_iqm)}${r.verdict && !NO_VERDICT.includes(r.verdict) ? ` · ${verdictText(r.verdict, r.claim, r.evidence, r.statuses, true, r.sweep_finished)}` : ''}`);
   const top = rows[0];
   const { svg, width, tip, resize } = chartSvg(
     el, 100,
@@ -1183,7 +1311,9 @@ dash.draw('curves', (el) => {
         colour: control(r) ? 'var(--cds-chart-muted)' : dash.colors[nextColour++],
         dashed: r.method === 'point',
         points: steps.map((s, i) => ({ step: s, y: y[i], lo: lo[i], hi: hi[i] })),
-        band: lo.length === steps.length && hi.length === steps.length,
+        // A bootstrap band over 2 to 4 seeds is wider than it is informative.
+        band: curve.n_seeds >= 5 && lo.length === steps.length && hi.length === steps.length,
+        thin: curve.n_seeds < 2,
       };
     });
   if (series.length === 0) {
@@ -1226,7 +1356,7 @@ dash.draw('curves', (el) => {
   drawn.filter((s) => s.band).append('path').attr('d', (s) => area(s.points))
     .attr('fill-opacity', 0.1).style('fill', (s) => s.colour);
   drawn.append('path').attr('d', (s) => line(s.points)).attr('fill', 'none')
-    .attr('stroke-width', 2).attr('stroke-linejoin', 'round').attr('stroke-linecap', 'round')
+    .attr('stroke-width', (s) => (s.thin ? 1.25 : 2.25)).attr('stroke-linejoin', 'round').attr('stroke-linecap', 'round')
     .attr('stroke-dasharray', (s) => (s.dashed ? '6 4' : null)).style('stroke', (s) => s.colour);
   const rule = svg.append('line').attr('y1', topPad).attr('y2', height - bottomPad)
     .style('stroke', 'var(--cds-chart-axis)').attr('visibility', 'hidden');
@@ -1249,24 +1379,6 @@ dash.draw('curves', (el) => {
     .attr('height', height - topPad - bottomPad)
     .on('pointerenter pointermove focus', show)
     .on('pointerleave blur', () => { rule.attr('visibility', 'hidden'); tip.hide(); });
-});
-
-dash.draw('funnel', (el) => {
-  if (!ready(el, 'funnel')) return;
-  const group = taskGroup();
-  const row = dash.data('funnel').data.find((r) => r.group === group);
-  if (!row) {
-    message(el, 'No run of this task group is in the snapshot.');
-    return;
-  }
-  el.replaceChildren();
-  const bars = ROUND_NAMES.map((name, round) => {
-    const added = row[`added_r${round}`];
-    const n = row[`arms_r${round}`];
-    const text = `${fmtInt(n)} arms${isNum(added) && added > 0 ? `, ${fmtInt(added)} new` : ''}`;
-    return { name, value: n, text, tip: [`${name}: ${text}`, `task group ${group}`] };
-  });
-  horizontalBars(el, bars, `Arms of ${group} with a run in each round: ${bars.map((b) => `${b.name} ${b.text}`).join('; ')}.`);
 });
 
 dash.draw('cost-bars', (el) => {
@@ -1360,143 +1472,279 @@ dash.draw('heatmap', (el) => {
   });
 });
 
-// --- drawing: the results map (task group x method, final round) -------------------------------
+// --- drawings: summary, what was tested, analysis -------------------------------------------------
 
-const MAP_FLOOR = 0.08; // the lightest fill, so a score just above uniform still shows
+/** A value from row `data-row` (default 0) of the element's `data-source`, formatted by
+ *  `data-fmt`. Used for the numbers inside sentences. */
+function drawValueAt(el) {
+  const got = dash.data(el.dataset.source);
+  if (got.status === 'loading') return;
+  el.classList.remove('dash-skeleton');
+  const row = got.status === 'ok' ? got.data[Number(el.dataset.row ?? 0)] : null;
+  el.textContent = row ? TEXT_FORMATS[el.dataset.fmt ?? 'text'](row[el.dataset.field]) : DASH;
+}
+dash.draw('calc-value', drawValueAt);
+dash.draw('calc-list', drawValueAt);
+dash.draw('counts', drawValueAt);
 
-dash.draw('map-ramp', (el) => {
-  const c = dash.colors[0];
-  el.style.background = `linear-gradient(to right, color-mix(in srgb, ${c} ${MAP_FLOOR * 100}%, transparent), ${c})`;
+/** Glossary rows by key, and each task's family and place in the glossary's order. */
+function glossaryIndex() {
+  const got = dash.data('glossary');
+  const rows = got.status === 'ok' ? got.data : [];
+  return { byKey: new Map(rows.map((r, i) => [r.key, { ...r, order: i }])), rows };
+}
+const pointsOf = (entry) => jsonList(entry.points).map((p) => {
+  const text = String(p);
+  const cut = text.indexOf(': ');
+  return cut < 0 ? { label: '', text } : { label: text.slice(0, cut), text: text.slice(cut + 2) };
 });
 
-dash.draw('results-map', (el) => {
-  if (!ready(el, 'method_effect')) return;
-  const rows = dash.data('method_effect').data;
+/** Text with `code` spans: backtick-quoted names are drawn as code, the rest as plain text. */
+function appendTicked(el, text) {
+  String(text).split('`').forEach((part, i) => {
+    if (!part) return;
+    if (i % 2 === 1) {
+      const code = document.createElement('code');
+      code.className = 'rs-code';
+      code.textContent = part;
+      el.append(code);
+    } else {
+      el.append(part);
+    }
+  });
+}
+
+function appendPoints(box, entry) {
+  const points = pointsOf(entry);
+  if (points.length === 0) {
+    const p = document.createElement('p');
+    appendTicked(p, entry.explain);
+    box.append(p);
+  }
+  for (const point of points) {
+    const p = document.createElement('p');
+    if (point.label) {
+      const b = document.createElement('b');
+      b.textContent = `${point.label}: `;
+      p.append(b);
+    }
+    appendTicked(p, point.text);
+    box.append(p);
+  }
+}
+
+dash.draw('tested-list', (el) => {
+  if (!ready(el, 'glossary')) return;
+  const entries = dash.data('glossary').data.filter((e) => e.kind === el.dataset.kind);
+  const families = [];
+  for (const entry of entries) {
+    const name = entry.family ?? '';
+    let block = families.find((f) => f.name === name);
+    if (!block) families.push(block = { name, entries: [] });
+    block.entries.push(entry);
+  }
+  el.replaceChildren(...families.map((family) => {
+    const block = document.createElement('div');
+    block.className = 'rs-family-block';
+    if (family.name) {
+      const h = document.createElement('p');
+      h.className = 'rs-family-name';
+      h.textContent = family.name;
+      block.append(h);
+    }
+    for (const entry of family.entries) {
+      const details = document.createElement('details');
+      details.className = 'rs-entry';
+      details.id = glossaryId(entry.key);
+      details.dataset.title = entry.title;
+      const summary = document.createElement('summary');
+      const name = document.createElement('span');
+      name.className = 'rs-entry-name';
+      name.textContent = entry.title;
+      const short = document.createElement('span');
+      short.className = 'rs-entry-short';
+      appendTicked(short, entry.short);
+      summary.append(name, short);
+      const body = document.createElement('div');
+      body.className = 'rs-entry-body';
+      appendPoints(body, entry);
+      if (entry.source) {
+        const src = document.createElement('p');
+        src.className = 'rs-entry-source';
+        src.textContent = `Source: ${entry.source}`;
+        body.append(src);
+      }
+      details.append(summary, body);
+      block.append(details);
+    }
+    return block;
+  }));
+  focusGlossary();
+});
+
+dash.draw('task-card', (el) => {
+  if (!ready(el, 'glossary', 'funnel')) return;
+  const group = taskGroup();
+  const funnel = dash.data('funnel').data.find((r) => r.group === group);
+  const task = funnel ? funnel.task : group;
+  const entry = glossaryIndex().byKey.get(`task:${task}`);
+  const line = (cls, text) => {
+    const p = document.createElement('p');
+    if (cls) p.className = cls;
+    p.textContent = text;
+    return p;
+  };
+  const title = document.createElement('p');
+  title.className = 'rs-taskcard-title';
+  title.textContent = group ?? DASH;
+  const parts = [title];
+  if (entry) {
+    const short = document.createElement('p');
+    appendTicked(short, entry.short);
+    parts.push(short);
+    const box = document.createDocumentFragment();
+    appendPoints(box, entry);
+    parts.push(...box.childNodes);
+  }
+  if (group && task && group !== task) parts.push(line('rs-taskcard-meta', `A variant of ${task} with the settings ${settingsText(group.slice(task.length))}.`));
+  if (funnel) {
+    parts.push(line('rs-taskcard-meta', `Arms that ran: ${ROUND_NAMES.map((n, r) => `${n} ${fmtInt(funnel[`arms_r${r}`])}`).join(', ')}.${funnel.arms_r0 === 0 ? ' This task ran only in the final round, for finalists and the controls.' : ''}`));
+  }
+  el.replaceChildren(...parts);
+});
+
+dash.draw('tbl-leaders', (el) => drawTable(el, 'leaderboard_r2', {
+  filter: (r) => r.rank === 1,
+  sort: (a, b) => (hasBestArm(b) - hasBestArm(a)) || ((b.raw_diff_vs_uniform ?? -Infinity) - (a.raw_diff_vs_uniform ?? -Infinity)),
+  empty: 'No task group has final-round results yet.',
+}));
+dash.draw('tbl-score-summary', (el) => drawTable(el, 'score_summary', {
+  sort: (a, b) => b.round - a.round,
+}));
+
+dash.draw('field-strip', (el) => {
+  if (!ready(el, 'leaderboard_r2', 'glossary')) return;
+  const rows = dash.data('leaderboard_r2').data;
   if (rows.length === 0) {
-    message(el, 'No method has an arm in this snapshot.');
+    message(el, 'No task group has final-round results yet.');
     return;
   }
   el.replaceChildren();
-  const cell = new Map(rows.map((r) => [`${r.group} | ${r.method}`, r]));
-  const groups = [...new Set(rows.map((r) => r.group))];
-  const scaled = new Set(rows.filter((r) => isNum(r.best_normalised)).map((r) => r.group));
-  groups.sort((a, b) => (scaled.has(b) - scaled.has(a)) || (a < b ? -1 : a > b ? 1 : 0));
-  const top = new Map(groups.map((g) => [g, d3.max(rows.filter((r) => r.group === g), (r) => r.best_normalised)]));
-  const leads = (r) => isNum(r.best_normalised) && r.best_normalised === top.get(r.group);
-  const ledBy = d3.rollup(rows.filter(leads), (v) => v.length, (r) => r.method);
-  const meanOf = (m) => d3.mean(rows.filter((r) => r.method === m && isNum(r.best_normalised)), (r) => r.best_normalised) ?? -Infinity;
-  const methods = [...new Set(rows.map((r) => r.method))]
-    .filter((m) => !CONTROL_METHODS.includes(m))
-    .sort((a, b) => ((ledBy.get(b) ?? 0) - (ledBy.get(a) ?? 0)) || (meanOf(b) - meanOf(a)));
-  const controls = CONTROL_METHODS.filter((m) => rows.some((r) => r.method === m));
-  const cols = [...methods, ...controls];
-  const rowOf = (g) => rows.find((r) => r.group === g);
-  const rightText = (g) => (scaled.has(g)
-    ? (isNum(rowOf(g).k) ? seedsText(rowOf(g).k) : DASH)
-    : flagsText(rowOf(g).group_flags));
-
-  const probe = chartSvg(el, 10, '');
-  const left = textWidth(probe.svg, groups) + 14;
-  const right = textWidth(probe.svg, groups.map(rightText), 'rs-dim') + 14;
-  const colW = textWidth(probe.svg, cols, 'rs-col');
-  el.replaceChildren();
-  const gap = controls.length ? 14 : 0;
-  const avail = Math.max(el.clientWidth - parseFloat(getComputedStyle(el).paddingLeft) * 2, 220);
-  const cw = Math.max(34, Math.min(92, (avail - left - right - gap) / cols.length));
-  const rotate = colW > cw - 8;
-  const headH = rotate ? colW * 0.72 + 14 : 26;
-  const [ch, footH] = [30, 34];
-  const width = left + cols.length * cw + gap + right;
-  const height = headH + groups.length * ch + footH;
-  const led = cols.map((m) => ledBy.get(m) ?? 0);
-  const { svg, tip } = chartSvg(
+  const { byKey } = glossaryIndex();
+  const byGroup = d3.group(rows, (r) => r.group);
+  const info = [...byGroup.keys()].map((group) => {
+    const arms = byGroup.get(group);
+    const entry = byKey.get(`task:${arms[0].task}`);
+    return {
+      group,
+      arms,
+      family: entry?.family ?? 'Tasks',
+      order: entry ? entry.order : Infinity,
+      seeds: d3.max(arms, (r) => r.n_iqm ?? 0),
+      uniform: arms.find((r) => r.method === 'uniform'),
+      point: arms.find((r) => r.method === 'point'),
+    };
+  }).sort((a, b) => (a.order - b.order) || (a.group < b.group ? -1 : 1));
+  const familyOrder = [...new Set(info.map((g) => g.family))];
+  const lines = familyOrder.flatMap((family) => [{ header: true, family }, ...info.filter((g) => g.family === family)]);
+  const [rowH, famH, axisH, slots] = [28, 26, 28, 5];
+  const height = lines.reduce((h, l) => h + (l.header ? famH : rowH), 0) + axisH;
+  const { svg, width, tip } = chartSvg(
     el, height,
-    `Best final-round normalised score of ${cols.length} methods in ${groups.length} task groups. Task groups led: ${cols.map((m, i) => `${m} ${led[i]}`).join(', ')}.`,
-    width,
+    `AUC of every final-round arm in ${info.length} task groups, with plain PPO and a fixed start marked. ${info.map((g) => `${g.group}: best ${fmtAuc(d3.max(g.arms, (r) => r.iqm_k))}, plain PPO ${fmtAuc(g.uniform?.iqm_k)}`).join('; ')}.`,
   );
-  const x = (i) => left + i * cw + (i >= methods.length ? gap : 0);
-  const y = (j) => headH + j * ch;
-
-  svg.append('g').selectAll('text').data(cols).join('text')
-    .attr('class', (m) => `rs-col${controls.includes(m) ? ' rs-dim' : ''}`)
-    .attr('transform', (m, i) => (rotate
-      ? `translate(${x(i) + cw / 2 + 4},${headH - 8}) rotate(-40)`
-      : `translate(${x(i) + cw / 2},${headH - 10})`))
-    .attr('text-anchor', rotate ? 'start' : 'middle')
-    .text((m) => m);
-  const rowG = svg.append('g').selectAll('g').data(groups).join('g')
-    .attr('transform', (g, j) => `translate(0,${y(j)})`);
-  rowG.append('text').attr('class', (g) => (scaled.has(g) ? 'rs-strong' : 'rs-dim'))
-    .attr('x', left - 12).attr('y', ch / 2).attr('dy', '0.32em').attr('text-anchor', 'end')
-    .text((g) => g);
-  rowG.append('text').attr('class', 'rs-dim').attr('x', width - right + 12).attr('y', ch / 2)
-    .attr('dy', '0.32em').text(rightText);
-
-  const cells = groups.flatMap((g, j) => cols.map((m, i) => ({ g, m, i, j, r: cell.get(`${g} | ${m}`) })));
-  const c = svg.append('g').selectAll('g').data(cells).join('g')
-    .attr('transform', (d) => `translate(${x(d.i)},${y(d.j)})`);
-  c.append('rect').attr('x', 1.5).attr('y', 1.5).attr('width', cw - 3).attr('height', ch - 3).attr('rx', 4)
-    .style('fill', 'none').style('stroke', 'var(--cds-chart-grid)');
-  const valued = c.filter((d) => d.r && isNum(d.r.best_normalised));
-  valued.append('rect').attr('x', 1.5).attr('y', 1.5).attr('width', cw - 3).attr('height', ch - 3).attr('rx', 4)
-    .style('fill', (d) => (d.r.best_normalised < 0 ? 'var(--color-bad)' : dash.colors[0]))
-    .attr('fill-opacity', (d) => {
-      const v = d.r.best_normalised;
-      return v < 0 ? 0.15 + 0.45 * Math.min(1, -v) : MAP_FLOOR + (1 - MAP_FLOOR) * Math.min(1, v);
-    })
-    .style('stroke', (d) => (leads(d.r) ? 'var(--color-fg)' : 'none'))
-    .attr('stroke-width', 1.5);
-  if (cw >= 38) {
-    valued.append('text').attr('class', 'rs-cellnum').attr('x', cw / 2).attr('y', ch / 2).attr('dy', '0.34em')
-      .attr('text-anchor', 'middle')
-      .style('fill', (d) => (d.r.best_normalised > 0.55 ? 'var(--color-bg)' : 'var(--color-fg)'))
-      .text((d) => fixed(d.r.best_normalised, 2));
-  }
-  c.filter((d) => d.r && !isNum(d.r.best_normalised) && d.r.n_final > 0)
-    .append('rect').attr('x', 1.5).attr('y', 1.5).attr('width', cw - 3).attr('height', ch - 3).attr('rx', 4)
-    .style('fill', 'var(--cds-chart-muted)').attr('fill-opacity', 0.22);
-  c.filter((d) => d.r && d.r.n_final === 0)
-    .append('circle').attr('cx', cw / 2).attr('cy', ch / 2).attr('r', 2.5)
-    .style('fill', 'var(--color-fg-muted)');
-
-  const foot = svg.append('g').attr('transform', `translate(0,${headH + groups.length * ch})`);
-  foot.append('line').attr('x1', left).attr('x2', width - right).attr('y1', 6).attr('y2', 6)
-    .style('stroke', 'var(--cds-chart-axis)');
-  foot.append('text').attr('class', 'rs-dim').attr('x', left - 12).attr('y', 22).attr('dy', '0.32em')
-    .attr('text-anchor', 'end').text('task groups led');
-  foot.selectAll('text.rs-led').data(cols).join('text').attr('class', 'rs-led rs-strong')
-    .attr('x', (m, i) => x(i) + cw / 2).attr('y', 22).attr('dy', '0.32em').attr('text-anchor', 'middle')
-    .text((m, i) => fmtInt(led[i]));
-
-  const configOf = (r) => (r.best_arm ? String(r.best_arm).slice(String(r.group).length + 1) : DASH);
-  const hits = c.filter((d) => d.r).append('rect').attr('class', 'rs-hit rs-focus')
-    .attr('width', cw).attr('height', ch).style('cursor', 'pointer');
-  const open = (d) => {
-    dash.setParams({ task_group: d.g });
+  const left = textWidth(svg, info.map((g) => g.group), 'rs-strong') + 16;
+  const slotW = 9;
+  const right = slots * slotW + 16;
+  const x = d3.scaleLinear().domain([0, 1]).range([left, width - right - 8]);
+  let y = 0;
+  const placed = lines.map((l) => {
+    const at = y;
+    y += l.header ? famH : rowH;
+    return { ...l, y: at };
+  });
+  const ticks = [0, 0.25, 0.5, 0.75, 1];
+  svg.append('g').selectAll('line').data(ticks).join('line').attr('class', 'rs-gridline')
+    .attr('x1', x).attr('x2', x).attr('y1', 0).attr('y2', height - axisH);
+  svg.append('g').attr('class', 'rs-axis').attr('transform', `translate(0,${height - axisH})`)
+    .call(d3.axisBottom(x).tickValues(ticks).tickFormat(d3.format('.2f')).tickSizeOuter(0));
+  svg.append('text').attr('class', 'rs-dim').attr('x', width - right - 8).attr('y', height - 2)
+    .attr('text-anchor', 'end').text('AUC: area under the success curve');
+  svg.selectAll('text.rs-family').data(placed.filter((l) => l.header)).join('text').attr('class', 'rs-family')
+    .attr('x', 0).attr('y', (l) => l.y + famH - 8).text((l) => l.family);
+  const open = (g) => {
+    dash.setParams({ task_group: g.group });
     showTab('task', true);
   };
-  hits.on('click', (event, d) => open(d)).on('keydown', (event, d) => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      open(d);
+  const row = svg.append('g').selectAll('g').data(placed.filter((l) => !l.header)).join('g')
+    .attr('transform', (l) => `translate(0,${l.y})`);
+  row.append('rect').attr('class', 'rs-row-hit').attr('x', 0).attr('width', width).attr('height', rowH).attr('rx', 4)
+    .on('click', (event, l) => open(l));
+  row.append('text').attr('class', 'rs-strong').attr('x', left - 12).attr('y', rowH / 2).attr('dy', '0.32em')
+    .attr('text-anchor', 'end').text((l) => l.group);
+  row.append('line').attr('x1', x(0)).attr('x2', x(1)).attr('y1', rowH / 2).attr('y2', rowH / 2)
+    .style('stroke', 'var(--cds-chart-grid)');
+  const tick = (sel, which, open_) => sel.filter((l) => l[which] && isNum(l[which].iqm_k)).append('rect')
+    .attr('x', (l) => x(l[which].iqm_k) - (open_ ? 2.5 : 1.5)).attr('y', rowH / 2 - 9)
+    .attr('width', open_ ? 5 : 3).attr('height', 18).attr('rx', 1)
+    .style('fill', open_ ? 'var(--color-bg)' : 'var(--color-fg)')
+    .style('stroke', open_ ? 'var(--color-fg)' : 'none');
+  const arms = (l) => l.arms.filter((r) => !CONTROL_METHODS.includes(r.method) && isNum(r.iqm_k));
+  const dots = row.selectAll('circle').data((l) => arms(l).map((r, i) => ({ r, l, i }))).join('circle')
+    .attr('cx', (d) => x(d.r.iqm_k))
+    .attr('cy', (d) => rowH / 2 + (((d.i * 7) % 11) - 5) * 0.9)
+    .attr('r', 3.6)
+    .style('fill', (d) => ((d.r.n_iqm ?? 0) >= 3 ? dash.colors[0] : 'var(--color-bg)'))
+    .style('stroke', dash.colors[0]).attr('stroke-width', 1.2).attr('fill-opacity', 0.85)
+    .style('cursor', 'pointer');
+  dots.on('click', (event, d) => open(d.l));
+  hover(dots, tip, (d) => [
+    configText(d.r),
+    `${d.l.group}: AUC ${fmtAuc(d.r.iqm_k)} on ${seedsText(d.r.n_iqm)}`,
+    `plain PPO ${fmtAuc(d.l.uniform?.iqm_k)}, ${fmtSigned(d.r.raw_diff_vs_uniform)} against it`,
+  ]);
+  tick(row, 'point', true);
+  tick(row, 'uniform', false);
+  const slot = row.selectAll('rect.rs-slot').data((l) => d3.range(slots).map((i) => ({ i, filled: i < l.seeds })))
+    .join('rect').attr('class', 'rs-slot')
+    .attr('x', (d) => width - right + 8 + d.i * slotW).attr('y', rowH / 2 - 4).attr('width', slotW - 3).attr('height', 8).attr('rx', 1.5)
+    .style('fill', (d) => (d.filled ? 'var(--color-fg-muted)' : 'none'))
+    .style('stroke', 'var(--color-fg-muted)').attr('stroke-width', 0.8);
+  slot.append('title').text('seeds per arm, of 5 planned');
+});
+
+/** How close to the front-runner counts as "close" in the seen-once list, in AUC. */
+const CLOSE_AUC = 0.05;
+
+dash.draw('seen-once', (el) => {
+  const got = dash.data('leaderboard_r2');
+  if (got.status === 'loading') return;
+  if (got.status !== 'ok') {
+    message(el, 'This part did not load.');
+    return;
+  }
+  const items = [];
+  for (const [group, arms] of d3.group(got.data, (r) => r.group)) {
+    const leader = arms.find((r) => r.rank === 1);
+    if (!leader || !hasBestArm(leader) || (leader.n_iqm ?? 0) >= 3) continue;
+    const point = arms.find((r) => r.method === 'point');
+    const uniform = arms.find((r) => r.method === 'uniform');
+    if (leader.score === 'random' || leader.score === 'inverted') {
+      const what = leader.score === 'random' ? 'which ranks starts at random' : "which reverses another score's ranking";
+      items.push(`${group}: the front-runner, ${configText(leader)}, uses the ${leader.score} control score, ${what}.`);
     }
-  });
-  hover(
-    hits,
-    tip,
-    (d) => [
-      `${d.m} in ${d.g}`,
-      d.r.n_final === 0
-        ? `${fmtInt(d.r.n_configs)} arms ran; none reached the final round`
-        : `highest-scoring arm: ${configOf(d.r)}`,
-      ...(d.r.n_final > 0 ? [
-        `normalised score ${fixed(d.r.best_normalised, 3)}, IQM AUC ${fmtAuc(d.r.best_iqm_auc)}`,
-        `${fmtInt(d.r.n_final)} of ${fmtInt(d.r.n_configs)} arms reached the final round`,
-        `compared on ${isNum(d.r.k) ? seedsText(d.r.k) : DASH}${leads(d.r) ? '; leads the task group' : ''}`,
-      ] : []),
-      ...(flagsText(d.r.group_flags) !== DASH ? [`note: ${flagsText(d.r.group_flags)}`] : []),
-    ],
-  );
+    if (point && leader.method !== 'point' && isNum(point.iqm_k) && point.iqm_k > 0 && point.iqm_k >= leader.iqm_k - CLOSE_AUC) {
+      items.push(`${group}: point, one fixed start that never changes, scored ${fmtAuc(point.iqm_k)} against the front-runner's ${fmtAuc(leader.iqm_k)}.`);
+    }
+    if (uniform && isNum(uniform.iqm_k) && uniform.iqm_k > 0 && isNum(leader.raw_diff_vs_uniform) && leader.raw_diff_vs_uniform < CLOSE_AUC) {
+      items.push(`${group}: plain PPO scored ${fmtAuc(uniform.iqm_k)}, within ${fixed(CLOSE_AUC, 2)} of the front-runner.`);
+    }
+  }
+  if (items.length === 0) {
+    el.replaceChildren(Object.assign(document.createElement('li'), { textContent: 'Nothing stands out in this snapshot.' }));
+    return;
+  }
+  el.replaceChildren(...items.sort().map((text) => Object.assign(document.createElement('li'), { textContent: text })));
 });
 
 // --- drawing: glossary -----------------------------------------------------------------------------
