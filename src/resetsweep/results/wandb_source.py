@@ -29,7 +29,6 @@ from resetsweep.results.records import (
 )
 from resetsweep.results.store import (
     finished_ids_with_curves,
-    replace_history,
     replace_progress,
     upsert_runs_as_inferred,
     write_run_with_curve,
@@ -288,9 +287,9 @@ def ingest(
             for future in as_completed(futures):
                 wandb_id, rows = futures[future], future.result()
                 if sweep_run is not None and wandb_id == sweep_run["id"]:
-                    replace_progress(conn, rows)
-                    # `sweep_progress` keeps the numbers only; the history keeps every value.
-                    replace_history(conn, wandb_id, rows)
+                    # `sweep_progress` keeps the numbers only; the history, written in the
+                    # same transaction, keeps every value.
+                    replace_progress(conn, rows, wandb_id=wandb_id)
                     continue
                 full = {**curve_payloads[wandb_id], "history": rows}
                 record = parse_run(

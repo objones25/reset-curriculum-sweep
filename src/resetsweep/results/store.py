@@ -288,11 +288,38 @@ def read_curves(conn: sqlite3.Connection) -> dict[str, list[tuple[int, float]]]:
 # repeat what the blob holds, for queries that should not unpack it.
 
 _Encoded = tuple[int, str, bytes]
+_NESTING_MAX = 32
+
+
+def _unstorable(value: Any, depth: int = 0) -> str | None:
+    """Why JSON would not give `value` back as it is, or None when it would: only None,
+    bool, int, float, text, lists and dicts with text keys round-trip (a tuple comes back a
+    list, a dict key that is not text comes back as text)."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return None
+    if depth >= _NESTING_MAX:
+        return f"nested deeper than {_NESTING_MAX}"
+    if isinstance(value, list):
+        items: list[Any] = value  # pyright: ignore[reportUnknownVariableType] # any history value
+        return next(
+            (why for v in items if (why := _unstorable(v, depth + 1)) is not None), None
+        )
+    if isinstance(value, dict):
+        pairs: dict[Any, Any] = value  # pyright: ignore[reportUnknownVariableType] # any history value
+        for key, inner in pairs.items():
+            if not isinstance(key, str):
+                return f"a dict with the key {key!r}, which is not text"
+            why = _unstorable(inner, depth + 1)
+            if why is not None:
+                return why
+        return None
+    return f"a {type(value).__name__}"
 
 
 def _encode_history(wandb_id: str, rows: Sequence[Mapping[str, Any]]) -> _Encoded:
     """(n_rows, keys, blob) for `rows`. Raises ValueError, before any write, for a key that
-    is not text and for a value JSON cannot hold: nothing is dropped or converted quietly."""
+    is not text and for a value JSON would not give back as it is (`_unstorable`, at any
+    depth): nothing is dropped or converted quietly."""
     columns: dict[str, dict[str, list[Any]]] = {}
     for i, row in enumerate(rows):
         for key, value in row.items():
@@ -305,12 +332,14 @@ def _encode_history(wandb_id: str, rows: Sequence[Mapping[str, Any]]) -> _Encode
             column["values"].append(value)
     document: dict[str, Any] = {"n_rows": len(rows), "columns": {}}
     for key, column in columns.items():
-        try:
-            json.dumps(column["values"])
-        except (TypeError, ValueError) as e:
+        why = next(
+            (w for v in column["values"] if (w := _unstorable(v)) is not None), None
+        )
+        if why is not None:
             raise ValueError(
-                f"run {wandb_id}: a history value of {key!r} cannot be stored as JSON ({e})"
-            ) from e
+                f"run {wandb_id}: a history value of {key!r} cannot be stored as it is: "
+                f"it holds {why}"
+            )
         document["columns"][key] = {
             "at": None if len(column["at"]) == len(rows) else column["at"],
             "values": column["values"],
@@ -563,18 +592,28 @@ def _progress_rows(rows: Sequence[Mapping[str, Any]]) -> list[tuple[int, str, fl
 
 
 def replace_progress(
-    conn: sqlite3.Connection, rows: Sequence[Mapping[str, Any]]
+    conn: sqlite3.Connection,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    wandb_id: str | None = None,
 ) -> None:
     """Replace `sweep_progress` with W&B history rows, one (step, key, value) row per numeric
     value. The step is the row's `_step`; None, bool and non-numeric values are skipped. NaN is
     stored as NULL and inf is kept. A repeated (step, key) with an identical value is stored
-    once; one with a different value raises ValueError, and either way the old table is kept."""
+    once; one with a different value raises ValueError, and either way the old table is kept.
+
+    With `wandb_id` (the sweep-level run the rows are the history of), the same transaction
+    also stores the rows whole as that run's history (`replace_history`), which keeps the
+    values this table skips. If either write fails, neither is made."""
     values = _progress_rows(rows)  # before any write: a bad row leaves the old table
+    encoded = None if wandb_id is None else _encode_history(wandb_id, rows)
     with _transaction(conn):
         conn.execute("DELETE FROM sweep_progress")
         conn.executemany(
             "INSERT INTO sweep_progress (step, key, value) VALUES (?, ?, ?)", values
         )
+        if wandb_id is not None and encoded is not None:
+            _replace_history(conn, wandb_id, encoded)
 
 
 def read_progress(conn: sqlite3.Connection) -> list[tuple[int, str, float | None]]:

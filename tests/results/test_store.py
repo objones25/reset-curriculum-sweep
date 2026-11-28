@@ -704,3 +704,59 @@ def test_history_keeps_runtime_and_timestamp_on_every_row(tmp_path: Path) -> Non
         if y is not None
     ]
     assert eval_runtimes == [1.25, 9]
+
+
+@pytest.mark.parametrize(
+    ("value", "what"),
+    [
+        ({"a": {1: "x"}}, "key 1"),  # JSON would turn the key into "1"
+        ((1.0, 2.0), "tuple"),  # JSON would turn it into a list
+        ([1.0, (2.0,)], "tuple"),
+        ({"a": [{"b": (1,)}]}, "tuple"),
+        ({"a": {None: 1}}, "key None"),
+    ],
+)
+def test_history_value_json_would_change_is_rejected(
+    tmp_path: Path, value: object, what: str
+) -> None:
+    c = _db(tmp_path)
+    upsert_runs(c, [REC])
+    with pytest.raises(ValueError, match=f"'thing'.*{what}"):
+        replace_history(c, REC.wandb_id, [{"_step": 0, "thing": value}])
+    assert _count(c, "run_history") == 0
+
+
+def test_history_nested_lists_and_dicts_with_text_keys_round_trip(
+    tmp_path: Path,
+) -> None:
+    rows = [{"_step": 0, "thing": {"a": [1, 2.5, None, {"b": "c", "d": [True]}]}}]
+    c = _db(tmp_path)
+    upsert_runs(c, [REC])
+    replace_history(c, REC.wandb_id, rows)
+    assert read_history_rows(c, REC.wandb_id) == rows
+
+
+def test_progress_and_the_sweep_runs_history_are_written_in_one_transaction(
+    tmp_path: Path,
+) -> None:
+    c = _db(tmp_path)
+    summary = parse_run(sweep_summary_payload(), ladder=None)
+    upsert_runs(c, [summary])
+    first = [{"_step": 0, "jobs_done": 1, "note": "started"}]
+    replace_progress(c, first, wandb_id=summary.wandb_id)
+    assert read_progress(c) == [(0, "jobs_done", 1.0)]
+    assert read_history_rows(c, summary.wandb_id) == first
+    # The history cannot be stored: the progress table keeps its old rows too.
+    with pytest.raises(ValueError, match="'bad'"):
+        replace_progress(
+            c,
+            [{"_step": 1, "jobs_done": 2, "bad": object()}],
+            wandb_id=summary.wandb_id,
+        )
+    # The progress cannot be stored: the history keeps its old rows too.
+    with pytest.raises(ValueError, match="_step"):
+        replace_progress(c, [{"jobs_done": 3}], wandb_id=summary.wandb_id)
+    with pytest.raises(sqlite3.IntegrityError):  # no such run: nothing is written
+        replace_progress(c, [{"_step": 5, "jobs_done": 9}], wandb_id="nobody")
+    assert read_progress(c) == [(0, "jobs_done", 1.0)]
+    assert read_history_rows(c, summary.wandb_id) == first
