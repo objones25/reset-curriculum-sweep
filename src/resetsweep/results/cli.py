@@ -1,0 +1,192 @@
+"""`sweep-results`: W&B sweep -> SQLite -> analysis -> dashboard datasets -> report tables.
+
+Subcommands: `ingest` (W&B runs, then the sweep's state files when there are any), `analyse`,
+`dashboard` (dataset files and the store batch) and `report-tables`. The diagnostics go to the
+log; what a command was asked to show (a dataset listing, a mismatch) goes to stdout. The W&B
+key is read by `load_secrets` and handed only to the client.
+"""
+
+import argparse
+import json
+import logging
+import sys
+from collections.abc import Sequence
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Final
+
+from resetsweep.launch.env_file import MissingSecret, load_secrets
+from resetsweep.results.dashboard.datasets import export_datasets, store_batch
+from resetsweep.results.questions import analyse
+from resetsweep.results.report_tables import REPORT_TABLES, fill_markers
+from resetsweep.results.state_source import apply_state, load_state
+from resetsweep.results.store import StoreError, connect, read_result_tables
+from resetsweep.results.wandb_source import RunsClient, WandbClient, ingest
+
+_log = logging.getLogger(__name__)
+
+GROUP_DEFAULT: Final = "sweep-20261126-044842"
+DB_DEFAULT: Final = Path("results") / f"{GROUP_DEFAULT}.sqlite"
+STATE_DIR_DEFAULT: Final = Path("results/state")
+DATASETS_DIR_DEFAULT: Final = Path("results/datasets")
+PROJECT_DEFAULT: Final = "objones25/reset-curriculum-sweep"
+BASE_URL_DEFAULT: Final = "https://api.forge.coreweave.com"
+ENV_FILE_DEFAULT: Final = Path(".env")
+STORE_BATCH_FILE: Final = "store_batch.json"
+# Each address passes `store_batch`'s "/_blob/" check; the controller swaps in the upload's.
+_PLACEHOLDER: Final = "/_blob/<upload:{id}>"
+
+
+def _make_client(api_key: str, base_url: str) -> RunsClient:
+    return WandbClient(api_key, base_url=base_url)
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="sweep-results",
+        description="Analyse the reset-curriculum sweep's W&B runs and state files.",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def add_db(s: argparse.ArgumentParser) -> None:
+        s.add_argument(
+            "--db",
+            type=Path,
+            default=DB_DEFAULT,
+            help=f"SQLite file (default {DB_DEFAULT})",
+        )
+
+    def add_state_dir(s: argparse.ArgumentParser) -> None:
+        s.add_argument(
+            "--state-dir",
+            type=Path,
+            default=None,
+            help=f"copy of the sweep's state files (default {STATE_DIR_DEFAULT} when it exists)",
+        )
+
+    ing = sub.add_parser("ingest", help="read the W&B runs, then apply the state files")
+    add_db(ing)
+    add_state_dir(ing)
+    ing.add_argument("--group", default=GROUP_DEFAULT, help="W&B run group")
+    ing.add_argument("--project", default=PROJECT_DEFAULT, help="W&B entity/project")
+    ing.add_argument("--base-url", default=BASE_URL_DEFAULT, help="W&B server URL")
+    ing.add_argument(
+        "--env-file",
+        type=Path,
+        default=ENV_FILE_DEFAULT,
+        help="file holding WANDB_API_KEY (its value is never shown)",
+    )
+
+    ana = sub.add_parser("analyse", help="compute the result tables")
+    add_db(ana)
+    add_state_dir(ana)
+
+    dash = sub.add_parser("dashboard", help="write the dashboard dataset files")
+    add_db(dash)
+    dash.add_argument(
+        "--out", type=Path, default=DATASETS_DIR_DEFAULT, help="output directory"
+    )
+    dash.add_argument(
+        "--project",
+        default=PROJECT_DEFAULT,
+        help="W&B entity/project the run links use",
+    )
+
+    rep = sub.add_parser("report-tables", help="fill the table markers of a report")
+    add_db(rep)
+    rep.add_argument(
+        "--report", type=Path, required=True, help="markdown file with table markers"
+    )
+    return p
+
+
+def _state_dir(given: Path | None) -> Path | None:
+    if given is not None:
+        return given
+    return STATE_DIR_DEFAULT if STATE_DIR_DEFAULT.is_dir() else None
+
+
+def _ingest(args: argparse.Namespace) -> int:
+    secrets = load_secrets(args.env_file)
+    client = _make_client(secrets.wandb_api_key, args.base_url)
+    args.db.parent.mkdir(parents=True, exist_ok=True)
+    with closing(connect(args.db)) as conn:
+        summary = ingest(
+            conn,
+            client,
+            project=args.project,
+            group=args.group,
+            now=lambda: datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        _log.info("ingest: %s", summary)
+        state_dir = _state_dir(args.state_dir)
+        if state_dir is None:
+            _log.info("no state dir: arm and run statuses stay inferred from W&B")
+        else:
+            applied = apply_state(conn, load_state(state_dir))
+            _log.info("state applied from %s: %s", state_dir, applied)
+    return 0
+
+
+def _analyse(args: argparse.Namespace) -> int:
+    state_dir = _state_dir(args.state_dir)
+    report = load_state(state_dir).report if state_dir is not None else None
+    with closing(connect(args.db)) as conn:
+        names = analyse(conn, report=report)
+        _log.info("analysed: %d result tables", len(names))
+        mismatches = read_result_tables(conn).get("cross_check", [])
+    if mismatches:
+        print("res_cross_check: the sweep's own report disagrees with the analysis:")
+        for row in mismatches:
+            print(f"  {row['problem']}")
+        return 1
+    return 0
+
+
+def _dashboard(args: argparse.Namespace) -> int:
+    with closing(connect(args.db)) as conn:
+        files = export_datasets(conn, args.out, wandb_project=args.project)
+    urls = {f.id: _PLACEHOLDER.format(id=f.id) for f in files}
+    batch = store_batch(
+        files, urls, updated_at=datetime.now(UTC).isoformat(timespec="seconds")
+    )
+    (args.out / STORE_BATCH_FILE).write_text(json.dumps(batch), encoding="utf-8")
+    for f in files:
+        print(f"{f.id}: {f.n_rows} rows, {f.path.stat().st_size} bytes")
+    return 0
+
+
+def _report_tables(args: argparse.Namespace) -> int:
+    with closing(connect(args.db)) as conn:
+        results = read_result_tables(conn)
+    tables = {name: build(results) for name, build in REPORT_TABLES.items()}
+    text = args.report.read_text(encoding="utf-8")
+    args.report.write_text(fill_markers(text, tables), encoding="utf-8")
+    _log.info("filled the table markers of %s", args.report)
+    return 0
+
+
+_COMMANDS: Final = {
+    "ingest": _ingest,
+    "analyse": _analyse,
+    "dashboard": _dashboard,
+    "report-tables": _report_tables,
+}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """`sweep-results`. Exit 0 on success; 1 for a failed run: a missing .env or key, bad
+    state or database, a missing result table, or an analysis that disagrees with the sweep's
+    own report."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    args = _parser().parse_args(argv)
+    try:
+        return _COMMANDS[args.command](args)
+    except (ValueError, StoreError, FileNotFoundError, MissingSecret) as e:
+        print(f"sweep-results {args.command}: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -235,6 +235,29 @@ fails, the bootstrap exits and the pod deletes itself. `scripts/pod_bootstrap.sh
 to start, 124 if a step hit the deadline, 137 if a step ignored TERM and was killed, otherwise
 the failing step's exit code.
 
+## Results
+
+`sweep-results` (`resetsweep.results.cli:main`) turns the sweep's W&B runs and state files into
+result tables, dashboard datasets and report tables. It keeps everything in one SQLite file,
+`results/sweep-20261126-044842.sqlite` by default (`--db`). `results/` is gitignored.
+
+```bash
+uv run sweep-results ingest         # W&B runs, then results/state/ if it exists (or --state-dir DIR)
+uv run sweep-results analyse        # result tables; exits 1 if the sweep's report.json disagrees
+uv run sweep-results dashboard      # dataset files and store_batch.json in results/datasets/ (--out)
+uv run sweep-results report-tables --report docs/results/<file>.md   # fill the table markers
+```
+
+`ingest` reads `WANDB_API_KEY` from `.env` (`--env-file`); the value is never printed or logged.
+It reads the project `objones25/reset-curriculum-sweep` at `https://api.forge.coreweave.com`
+(`--project`, `--base-url`) and group `sweep-20261126-044842` (`--group`). Without state files the
+arm and run statuses are inferred from W&B and every table says so; copy the sweep's
+`results.jsonl`, `scheduler.json`, `sweep_meta.json` and `report.json` to `results/state/` and
+rerun `ingest` and `analyse` to make them authoritative. `dashboard` leaves the upload addresses
+in `store_batch.json` as `/_blob/<upload:ID>` placeholders to be replaced when the files are
+uploaded. A report marks each table with `<!-- table:NAME -->` ... `<!-- /table -->`; NAME is one
+of `headline`, `overall`, `controls`, `p_task`, `dense`, `pruning`, `cost`, `funnel`.
+
 ## Known limits
 
 - With 3 seeds, the IQM (25% trimmed mean) drops no runs, so it equals the mean. At 5 seeds it
