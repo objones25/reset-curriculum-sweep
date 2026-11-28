@@ -8,7 +8,9 @@ import pytest
 from resetsweep.methods import METHODS
 from resetsweep.results import analysis, common
 from resetsweep.results.glossary import (
+    FAMILIES,
     KINDS,
+    POINT_LABELS,
     Entry,
     Glossary,
     GlossaryError,
@@ -21,6 +23,8 @@ from resetsweep.tasks.base import TASKS
 
 _SHORT_CHARS_MAX = 120
 _EXPLAIN_WORDS_MAX = 120
+_POINT_WORDS_MAX = 25
+_CARD_KINDS = ("method", "score", "task")
 _CONTROLS = ("method:uniform", "method:point", "score:random", "score:inverted")
 _SHORTLIST = Path(__file__).parents[2] / "reset_curriculum_shortlist.md"
 _SOURCE_ITEM = re.compile(r"arXiv:(\d{4}\.\d{5}) — (.+)")
@@ -258,6 +262,56 @@ def test_tests_for_is_filled_for_every_task_and_control(glossary: Glossary) -> N
         assert tests_for is not None and tests_for.strip() != "", key
 
 
+# --- family and points: the "What was tested" rows ----------------------------------------------
+
+
+def test_families_and_point_labels_cover_exactly_the_card_kinds() -> None:
+    assert set(FAMILIES) == set(POINT_LABELS) == set(_CARD_KINDS)
+    assert POINT_LABELS == {
+        "method": ("Next start", "Needs a score", "Note"),
+        "score": ("Ranks highly", "Before the first reward", "Note"),
+        "task": ("The job", "The catch", "What it tells you"),
+    }
+    for kind in _CARD_KINDS:
+        assert 1 <= len(FAMILIES[kind]) <= 6, kind
+        assert len(set(FAMILIES[kind])) == len(FAMILIES[kind]), kind
+
+
+def test_every_method_score_and_task_has_a_family_of_its_kind(
+    glossary: Glossary,
+) -> None:
+    for key, entry in glossary.entries.items():
+        if entry.kind in _CARD_KINDS:
+            assert entry.family in FAMILIES[entry.kind], key
+        else:
+            assert entry.family is None, key
+
+
+def test_every_family_has_at_least_one_entry(glossary: Glossary) -> None:
+    for kind in _CARD_KINDS:
+        used = {e.family for e in glossary.entries.values() if e.kind == kind}
+        assert used == set(FAMILIES[kind]), kind
+
+
+def test_controls_are_in_the_controls_family(glossary: Glossary) -> None:
+    for key in _CONTROLS:
+        assert glossary.entries[key].family == "Controls", key
+
+
+def test_every_method_score_and_task_has_labelled_points(glossary: Glossary) -> None:
+    for key, entry in glossary.entries.items():
+        if entry.kind not in _CARD_KINDS:
+            assert entry.points is None, key
+            continue
+        assert entry.points is not None, key
+        labels = POINT_LABELS[entry.kind]
+        assert 2 <= len(entry.points) <= 3, key
+        for point, label in zip(entry.points, labels, strict=False):
+            assert point.startswith(f"{label}: "), (key, point)
+            text = point.removeprefix(f"{label}: ")
+            assert 1 <= len(text.split()) <= _POINT_WORDS_MAX, (key, point)
+
+
 # --- citations --------------------------------------------------------------------------------
 
 
@@ -292,11 +346,21 @@ def test_every_cited_id_is_cited_by_the_shortlist(glossary: Glossary) -> None:
 
 # --- loader -----------------------------------------------------------------------------------
 
-_GOOD = """
+_POINTS_LINE = """points = ["Next start: the environment's own start state.", "Needs a score: yes."]"""
+_GOOD = f"""
 [method.walk]
 title = "walk"
 short = "Random-action walks from kept start states."
 explain = "Replaces low-scored start states."
+family = "Keep a population and breed it"
+{_POINTS_LINE}
+"""
+
+_GOOD_CONCEPT = """
+[concept.arm]
+title = "Arm"
+short = "One cell of the sweep."
+explain = "A task, a method and a score."
 """
 
 
@@ -311,8 +375,30 @@ def test_parse_reads_an_entry_with_optional_fields_absent() -> None:
             explain="Replaces low-scored start states.",
             tests_for=None,
             source=None,
+            family="Keep a population and breed it",
+            points=(
+                "Next start: the environment's own start state.",
+                "Needs a score: yes.",
+            ),
         )
     }
+
+
+def test_parse_reads_a_concept_without_family_or_points() -> None:
+    entry = parse_glossary(_GOOD_CONCEPT).entries["concept:arm"]
+    assert entry.family is None
+    assert entry.points is None
+
+
+def test_parse_accepts_a_third_point_labelled_note() -> None:
+    text = _GOOD.replace(
+        '"Needs a score: yes."]', '"Needs a score: yes.", "Note: walks are charged."]'
+    )
+    assert parse_glossary(text).entries["method:walk"].points == (
+        "Next start: the environment's own start state.",
+        "Needs a score: yes.",
+        "Note: walks are charged.",
+    )
 
 
 def test_parse_strips_the_newlines_of_a_multiline_explain() -> None:
@@ -357,6 +443,76 @@ def test_glossary_entries_cannot_be_reassigned(glossary: Glossary) -> None:
             'title = "walk"\nsource = ""',
             "method:walk: source is empty",
         ),
+        (
+            'family = "Keep a population and breed it"\n',
+            "",
+            "method:walk: missing field 'family'",
+        ),
+        (
+            'family = "Keep a population and breed it"',
+            'family = "Breeders"',
+            "method:walk: unknown family 'Breeders'",
+        ),
+        (
+            'family = "Keep a population and breed it"',
+            'family = "Success rate"',  # a score family, not a method family
+            "method:walk: unknown family 'Success rate'",
+        ),
+        (
+            'family = "Keep a population and breed it"',
+            "family = 3",
+            "method:walk: family must be a string",
+        ),
+        (
+            _POINTS_LINE + "\n",
+            "",
+            "method:walk: missing field 'points'",
+        ),
+        (
+            '"Needs a score: yes."]',
+            '"Needs a score: yes.", "Note: a.", "Note: b."]',
+            "method:walk: points must have 2 or 3 items, got 4",
+        ),
+        (
+            ', "Needs a score: yes."]',
+            "]",
+            "method:walk: points must have 2 or 3 items, got 1",
+        ),
+        (
+            '"Needs a score: yes."',
+            '"The catch: yes."',  # a task label
+            "method:walk: points[1] must start with 'Needs a score: '",
+        ),
+        (
+            '"Needs a score: yes."',
+            '"Note: yes."',  # Note cannot stand in for a required label
+            "method:walk: points[1] must start with 'Needs a score: '",
+        ),
+        (
+            '"Needs a score: yes."',
+            '"Needs a score:"',
+            "method:walk: points[1] must start with 'Needs a score: '",
+        ),
+        (
+            '"Needs a score: yes."',
+            '"Needs a score:  "',
+            "method:walk: points[1] has no text after its label",
+        ),
+        (
+            '"Needs a score: yes."',
+            '"Needs a score: ' + "word " * 26 + '"',
+            "method:walk: points[1] has 26 words, the limit is 25",
+        ),
+        (
+            '"Needs a score: yes."',
+            "7",
+            "method:walk: points[1] must be a string",
+        ),
+        (
+            _POINTS_LINE,
+            'points = "Next start: x. Needs a score: yes."',
+            "method:walk: points must be a list",
+        ),
     ],
 )
 def test_parse_rejects_a_malformed_entry(old: str, new: str, message: str) -> None:
@@ -382,3 +538,26 @@ def test_parse_rejects_text_that_is_not_toml() -> None:
 def test_parse_rejects_a_kind_that_is_not_a_table() -> None:
     with pytest.raises(GlossaryError, match="method must be a table of entries"):
         parse_glossary('method = "walk"\n')
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ('family = "Controls"', "concept:arm: unknown field 'family'"),
+        ('points = ["Note: a.", "Note: b."]', "concept:arm: unknown field 'points'"),
+    ],
+)
+def test_parse_rejects_family_and_points_on_other_kinds(
+    extra: str, message: str
+) -> None:
+    with pytest.raises(GlossaryError, match=re.escape(message)):
+        parse_glossary(_GOOD_CONCEPT + extra + "\n")
+
+
+def test_parse_accepts_a_point_of_exactly_25_words() -> None:
+    text = _GOOD.replace(
+        '"Needs a score: yes."', '"Needs a score: ' + "word " * 24 + 'word"'
+    )
+    points = parse_glossary(text).entries["method:walk"].points
+    assert points is not None
+    assert len(points[1].removeprefix("Needs a score: ").split()) == 25
