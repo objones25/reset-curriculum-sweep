@@ -5,8 +5,9 @@ caption plus a markdown table; `fill_markers` writes each one between its
 ``<!-- table:NAME -->`` and ``<!-- /table -->`` markers in the report, so a rerun replaces the
 tables and nothing else.
 
-Rules every table follows: seed counts sit next to the IQM they belong to, the evidence label
-and the arm-status basis are columns, rounds read as `common.ROUND_NAMES`, numbers have three
+Rules every table follows: seed counts sit next to the IQM they belong to, the evidence in the
+reader's words (`common.evidence_words`, empty for a final-round row without a verdict) and
+the arm-status basis are columns, the caption names the snapshot, rounds read as `common.ROUND_NAMES`, numbers have three
 decimals, p values three significant figures, a missing value is an em dash, and a table is cut
 at `ROWS_MAX` rows with a closing line saying how many more the dashboard holds.
 """
@@ -22,7 +23,12 @@ from resetsweep.results.analysis import (
     FLAG_UNSCALED,
     MIN_COMMON_SEEDS,
 )
-from resetsweep.results.common import ROUND_NAMES, is_claim, provenance
+from resetsweep.results.common import (
+    ROUND_NAMES,
+    evidence_words,
+    is_claim,
+    provenance,
+)
 
 ROWS_MAX: Final = 40
 MISSING: Final = "—"
@@ -177,7 +183,21 @@ def _render(
     if verdicts:
         note += " A verdict is a finding only where Claim is yes."
     note += _provenance_note(tables)
-    return f"Table: {caption}{note}\n\n{table_markdown(rows, columns, fmt=fmt)}"
+    finished = bool(_meta(tables)["sweep_finished"])
+    worded = [
+        {
+            **row,
+            "evidence": evidence_words(
+                evidence=row.get("evidence"),
+                statuses=row.get("statuses"),
+                sweep_finished=finished,
+                verdict=row.get("verdict"),
+                k=row.get("k"),
+            ),
+        }
+        for row in rows
+    ]
+    return f"Table: {caption}{note}\n\n{table_markdown(worded, columns, fmt=fmt)}"
 
 
 _CONTRAST_COLUMNS: Final = [
@@ -232,6 +252,7 @@ def _headline_row(members: Sequence[Row], *, sweep_finished: bool) -> Row:
         "iqm_k",
         "n_iqm",
         "seeds_ok",
+        "k",
         "mean_diff_vs_uniform",
         "p_bh",
         "verdict",
@@ -278,6 +299,7 @@ def headline(tables: Tables) -> str:
             ("iqm_k", "IQM AUC"),
             ("n_iqm", "Seeds (IQM)"),
             ("seeds_ok", "Seeds ok"),
+            ("k", "Seeds compared (k)"),
             ("mean_diff_vs_uniform", "Mean diff vs uniform"),
             ("p_bh", "p (BH)"),
             ("verdict", "Verdict"),
@@ -290,6 +312,7 @@ def headline(tables: Tables) -> str:
             "iqm_k": "dec3",
             "n_iqm": "int",
             "seeds_ok": "int",
+            "k": "int",
             "mean_diff_vs_uniform": "dec3",
             "p_bh": "p3",
             "claim": "yesno",
@@ -342,8 +365,9 @@ def overall(tables: Tables) -> str:
 def controls(tables: Tables) -> str:
     return _render(
         tables,
-        "Score against random and score against inverted, paired by seed; A is the first "
-        "arm of the contrast, B the reference.",
+        "Score against random and score against inverted: each arm's first k ok seeds; "
+        "unpaired exact permutation test. A is the first arm of the contrast, B the "
+        "reference.",
         _contrast_rows(tables, ["score_vs_random", "score_vs_inverted"]),
         _CONTRAST_COLUMNS,
         _CONTRAST_FMT,
@@ -354,8 +378,8 @@ def controls(tables: Tables) -> str:
 def p_task(tables: Tables) -> str:
     return _render(
         tables,
-        "The p_task setting compared in pairs, paired by seed; A is the first arm of the "
-        "contrast, B the reference.",
+        "The p_task setting, two arms at a time: each arm's first k ok seeds; unpaired "
+        "exact permutation test. A is the first arm of the contrast, B the reference.",
         _contrast_rows(tables, ["p_task"]),
         _CONTRAST_COLUMNS,
         _CONTRAST_FMT,

@@ -16,6 +16,7 @@ const ROUND_NAMES = ['Round 1', 'Round 2', 'Final round'];
 const FINAL_ROUND = ROUND_NAMES.length - 1;
 const CONTROL_METHODS = ['uniform', 'point'];
 const DECIDED = ['better', 'worse', "doesn't hurt", 'hurts'];
+const MIN_SEEDS_VERDICT = 3; // analysis.MIN_SEEDS_VERDICT
 const LIVE_STATUSES = ['active', 'promoted', 'final'];
 const FLAG_WORDS = {
   unscaled: 'no arm beats uniform',
@@ -156,13 +157,21 @@ function hasBestArm(row) {
   return !flags.includes('unscaled') && !flags.includes('anchorless');
 }
 
-/** The evidence level of a round's numbers, in the words the page uses: "descriptive",
- *  "suggestive", and for the final round "can support a finding" under authoritative arm
- *  statuses, else "provisional"; "—" for none. */
-function evidenceText(evidence, statuses) {
+/** The evidence behind a row, in the reader's words: the page's copy of common.evidence_words
+ *  (a test pins the two for every combination). "descriptive" and "suggestive" for Round 1 and
+ *  Round 2. A final-round row with no verdict compared nothing and gets ''; with one it is
+ *  "provisional (statuses inferred)", "provisional (sweep unfinished)" unless `sweepFinished`
+ *  is the boolean true, "too few seeds for a finding" below 3 compared seeds, and otherwise
+ *  "can support a finding". '' for no evidence level; throws on an unknown one. */
+function evidenceText(evidence, statuses, sweepFinished, verdict, k) {
+  if (evidence === null || evidence === undefined) return '';
   if (evidence === 'descriptive' || evidence === 'suggestive') return evidence;
-  if (evidence === 'claim') return statuses === 'authoritative' ? 'can support a finding' : 'provisional';
-  return DASH;
+  if (evidence !== 'claim') throw new Error(`unknown evidence level: ${evidence}`);
+  if (verdict === null || verdict === undefined) return '';
+  if (statuses !== 'authoritative') return 'provisional (statuses inferred)';
+  if (sweepFinished !== true) return 'provisional (sweep unfinished)';
+  if (typeof k !== 'number' || k < MIN_SEEDS_VERDICT) return 'too few seeds for a finding';
+  return 'can support a finding';
 }
 
 /** The value when it is a run page of the sweep's W&B deployment
@@ -341,7 +350,7 @@ dash.calc('task_board', {
 
 dash.calc('matrix_cells', {
   title: 'Method by score: how far each pair got',
-  description: 'Per method and score, over the arms of the chosen task group (or of all groups): the furthest round any of them ran in, how many arms and task groups, in how many groups the pair ran in the final round, and, for one task group only, the best final-round normalised score among its arms with `k`, the seeds that arm was compared with uniform on. `evidence` and `statuses` are the evidence level of the furthest round, as the leaderboard of that round states it.',
+  description: 'Per method and score, over the arms of the chosen task group (or of all groups): the furthest round any of them ran in, how many arms and task groups, in how many groups the pair ran in the final round, and, for one task group only, the best final-round normalised score among its arms with `k`, the seeds that arm was compared with uniform on. `evidence`, `statuses` and `sweep_finished` are the evidence level of the furthest round, as the leaderboard of that round states it, with the verdict (`evidence_verdict`) and compared seeds (`evidence_k`) of the first arm there that was compared with uniform.',
   inputs: ['arm_rounds'],
   fn: (arm_rounds) => {
     const group = dash.params().mx_group || '';
@@ -355,7 +364,7 @@ dash.calc('matrix_cells', {
         cells.set(key, {
           method: row.method, score, arms: new Set(), groups: new Set(), finalGroups: new Set(),
           finalArms: 0, furthest: -1, furthestName: null, best: null, k: null,
-          evidence: null, statuses: null,
+          evidence: null, statuses: null, evidenceVerdict: null, evidenceK: null, sweepFinished: null,
         });
       }
       const cell = cells.get(key);
@@ -366,10 +375,18 @@ dash.calc('matrix_cells', {
         cell.furthestName = row.round_name;
         cell.evidence = null;
         cell.statuses = null;
+        cell.evidenceVerdict = null;
       }
-      if (row.round === cell.furthest && row.evidence && cell.evidence === null) {
+      // The first arm at the furthest round that is on its leaderboard, or, when there is
+      // one, the first that was compared with uniform (it has a verdict).
+      const compared = row.verdict !== null && row.verdict !== undefined;
+      if (row.round === cell.furthest && row.evidence
+          && (cell.evidence === null || (cell.evidenceVerdict === null && compared))) {
         cell.evidence = row.evidence;
         cell.statuses = row.statuses;
+        cell.evidenceVerdict = compared ? row.verdict : null;
+        cell.evidenceK = row.k ?? null;
+        cell.sweepFinished = row.sweep_finished ?? null;
       }
       if (row.round === final) {
         cell.finalGroups.add(row.group);
@@ -396,6 +413,9 @@ dash.calc('matrix_cells', {
       k: cell.k,
       evidence: cell.evidence,
       statuses: cell.statuses,
+      evidence_verdict: cell.evidenceVerdict,
+      evidence_k: cell.evidenceK,
+      sweep_finished: cell.sweepFinished,
     }));
   },
 });
@@ -916,12 +936,12 @@ const atRound = (name) => (row) => row.round === Number(param(name));
 dash.draw('tbl-headline', (el) => drawTable(el, 'leaderboard_r2', {
   filter: (r) => r.rank === 1 && hasBestArm(r),
   sort: byText('group'),
-  empty: 'No task group has a best arm in the final round yet.',
+  empty: 'No task group has a leading arm in the final round yet.',
 }));
 dash.draw('tbl-no-best', (el) => drawTable(el, 'leaderboard_r2', {
   filter: (r) => r.rank === 1 && !hasBestArm(r),
   sort: byText('group'),
-  empty: 'Every task group with final-round results has a best arm.',
+  empty: 'Every task group with final-round results has a leading arm.',
 }));
 dash.draw('tbl-board', (el) => drawTable(el, 'task_board', {
   sort: (a, b) => a.rank - b.rank,
@@ -1035,7 +1055,7 @@ dash.draw('forest', (el) => {
   const top = rows[0];
   const { svg, width, tip, resize } = chartSvg(
     el, 100,
-    `Leaderboard of ${top.group} in the ${top.round_name}: IQM AUC, 95% interval and per-seed AUC of ${rows.length} arms. ${hasBestArm(top) ? `Best: ${configText(top)} at ${fmtAuc(top.iqm_k)} over ${seedsText(top.n_iqm)}` : `No best arm: ${flagsText(top.group_flags)}`}.`,
+    `Leaderboard of ${top.group} in the ${top.round_name}: IQM AUC, 95% interval and per-seed AUC of ${rows.length} arms. ${hasBestArm(top) ? `Leading: ${configText(top)} at ${fmtAuc(top.iqm_k)} over ${seedsText(top.n_iqm)}` : `No leading arm: ${flagsText(top.group_flags)}`}.`,
   );
   const oneLine = textWidth(svg, names) + textWidth(svg, values, 'rs-dim') + 16 <= width;
   const [labelH, marksH, gap, topPad, axisH] = [oneLine ? 16 : 32, 18, 8, 20, 26];
@@ -1280,7 +1300,7 @@ dash.draw('heatmap', (el) => {
       `furthest round: ${d.cell.furthest_round_name}`,
       `${fmtInt(d.cell.n_arms)} arms in ${fmtInt(d.cell.n_groups)} task groups`,
       `in the final round in ${fmtInt(d.cell.n_groups_final)} task groups (${fmtInt(d.cell.n_final_arms)} arms)`,
-      `evidence at that round: ${evidenceText(d.cell.evidence, d.cell.statuses)}`,
+      `evidence at that round: ${evidenceText(d.cell.evidence, d.cell.statuses, d.cell.sweep_finished, d.cell.evidence_verdict, d.cell.evidence_k) || DASH}`,
       ...(oneGroup ? [`best final-round normalised score: ${fixed(d.cell.best_normalised, 3)}${isNum(d.cell.k) ? `, compared with uniform on ${seedsText(d.cell.k)}` : ''}`] : []),
     ]);
     hit.on('click', (event, d) => choose(d))

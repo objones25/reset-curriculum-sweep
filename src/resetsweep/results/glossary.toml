@@ -211,8 +211,8 @@ explain = """
 Given when at least 3 seeds per side are compared, the exact permutation test on the
 difference of mean AUC has a Benjamini-Hochberg adjusted p-value of at most 0.10, and the
 arm's mean is the higher one. It counts as a finding only at the final round with
-authoritative statuses; elsewhere it is shown as provisional. In a paired contrast it is a
-finding only if both arms are also still live.
+authoritative statuses once the sweep has finished; elsewhere it is shown as provisional.
+In a contrast of two arms it is a finding only if both arms are also still live.
 """
 
 [concept.verdict_worse]
@@ -221,8 +221,8 @@ short = "The arm's AUC is lower than `uniform`'s and the corrected permutation t
 explain = """
 The mirror image of "better": at least 3 seeds per side, a Benjamini-Hochberg adjusted
 p-value of at most 0.10, and the arm's mean AUC is the lower one. It counts as a finding
-only at the final round with authoritative statuses, and in a paired contrast only if both
-arms are also still live.
+only at the final round with authoritative statuses once the sweep has finished, and in a
+contrast of two arms only if both arms are also still live.
 """
 
 [concept.verdict_no_clear_difference]
@@ -262,9 +262,9 @@ verdict.
 
 [concept.verdict_not_tested]
 title = "not tested"
-short = "A paired comparison that had too few common seeds, or no partner, to be tested."
+short = "A comparison of two arms that had too few common seeds, or no partner, to be tested."
 explain = """
-Used in the paired tables: a score against `random` or `inverted`, one `p_task` or
+Used in the two-arm tables (the seeds are not paired): a score against `random` or `inverted`, one `p_task` or
 setting against another, and the dense-task check. A pair is tested only at a round where
 both arms have at least 3 common finished seeds; a dense-task row also needs a `uniform`
 in its group. Otherwise the row is shown with this label and a reason.
@@ -302,7 +302,8 @@ short = "Evidence level of the final round: up to 5 seeds per arm, the only basi
 explain = """
 Each result row carries the evidence level of the round its numbers come from. "claim" is
 the final round. A verdict there is stated as a finding only when the arm statuses are
-also authoritative.
+also authoritative and the sweep has finished; the tables print this level in those words
+("can support a finding", or "provisional" with the reason), never as the bare word.
 """
 
 [concept.evidence_suggestive]
@@ -329,7 +330,7 @@ explain = """
 The sweep records each arm as active, promoted, final, pruned or failed in its state
 files. When those files have been loaded, the final-round tables include only arms that
 were still live, exactly as the sweep's own report does, and final-round verdicts can be
-stated as findings.
+stated as findings once the sweep has finished.
 """
 
 [concept.statuses_inferred]
@@ -347,8 +348,9 @@ title = "Provisional"
 short = "A result that may still change: the sweep was unfinished or the arm statuses were inferred."
 explain = """
 A "better" or "worse" verdict is counted as provisional unless it comes from the final
-round under authoritative statuses. Results from a snapshot taken before the sweep ended
-are provisional as well, because later runs can add seeds and change rankings.
+round under authoritative statuses after the sweep has finished. Every verdict from a
+snapshot taken before the sweep ended is provisional, because later runs can add seeds
+and change rankings.
 """
 
 # --- metrics ----------------------------------------------------------------------------------

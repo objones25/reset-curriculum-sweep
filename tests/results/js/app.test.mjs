@@ -232,12 +232,19 @@ test('hasBestArm is false where no arm can be called best', () => {
   assert.equal(H.hasBestArm({ group_flags: '["anchorless","insufficient_seeds"]' }), false);
 });
 
-test('evidenceText names the evidence level of a round in reader words', () => {
-  assert.equal(H.evidenceText('descriptive', 'inferred'), 'descriptive');
-  assert.equal(H.evidenceText('suggestive', 'authoritative'), 'suggestive');
-  assert.equal(H.evidenceText('claim', 'inferred'), 'provisional');
-  assert.equal(H.evidenceText('claim', 'authoritative'), 'can support a finding');
-  assert.equal(H.evidenceText(null, 'inferred'), '—');
+test('evidenceText names the evidence level of a row in reader words', () => {
+  // (evidence, statuses, sweepFinished, verdict, k); test_dashboard.py pins every combination
+  // to common.evidence_words.
+  assert.equal(H.evidenceText('descriptive', 'inferred', false, null, null), 'descriptive');
+  assert.equal(H.evidenceText('suggestive', 'authoritative', true, 'better', 3), 'suggestive');
+  assert.equal(H.evidenceText('claim', 'inferred', true, 'better', 5), 'provisional (statuses inferred)');
+  assert.equal(H.evidenceText('claim', 'authoritative', false, 'better', 5), 'provisional (sweep unfinished)');
+  assert.equal(H.evidenceText('claim', 'authoritative', 1, 'better', 5), 'provisional (sweep unfinished)');
+  assert.equal(H.evidenceText('claim', 'authoritative', true, 'better', 5), 'can support a finding');
+  assert.equal(H.evidenceText('claim', 'authoritative', true, 'better', 2), 'too few seeds for a finding');
+  assert.equal(H.evidenceText('claim', 'authoritative', true, null, 5), '');
+  assert.equal(H.evidenceText(null, 'inferred', true, 'better', 5), '');
+  assert.throws(() => H.evidenceText('proof', 'inferred', true, 'better', 5), /evidence/);
 });
 
 test('wandbRunUrl accepts only a run page of the W&B deployment', () => {

@@ -9,6 +9,7 @@ from typing import Any, Final
 from resetsweep.results.analysis import (
     EVIDENCE,
     FINAL_ROUND,
+    MIN_SEEDS_VERDICT,
     VERDICT_BETTER,
     VERDICT_WORSE,
 )
@@ -107,3 +108,43 @@ def any_row(rounds: Mapping[int, Mapping[str, Any]]) -> Mapping[str, Any]:
 def score_label(row: Mapping[str, Any]) -> str:
     """The score part of the config label (`method[...]/score[...]`); `-` without a score."""
     return str(row["config"]).partition("/")[2]
+
+
+def evidence_words(
+    *,
+    evidence: str | None,
+    statuses: str | None,
+    sweep_finished: bool,
+    verdict: str | None,
+    k: int | None,
+) -> str:
+    """The evidence behind a row, in the words a reader sees: the one wording of the report
+    tables and the dashboard (app.js `evidenceText` is a copy a test pins to this).
+
+    - No evidence level (a contrast that was never measured): "".
+    - Round 1 and Round 2: the tier word, ``descriptive`` / ``suggestive``.
+    - Final round: "" for a row without a verdict (nothing was compared, so there is no
+      evidence to label); else ``provisional (statuses inferred)``, ``provisional (sweep
+      unfinished)``, ``too few seeds for a finding`` when fewer than `MIN_SEEDS_VERDICT`
+      seeds were compared, and only otherwise ``can support a finding``.
+
+    The raw tier word of the final round (``claim``) is never returned: it names the round,
+    not the row. Raises ValueError for an unknown evidence level.
+    """
+    if evidence is None:
+        return ""
+    if evidence not in EVIDENCE.values():
+        raise ValueError(
+            f"unknown evidence level {evidence!r}; valid: {sorted(EVIDENCE.values())}"
+        )
+    if evidence != EVIDENCE[FINAL_ROUND]:
+        return evidence
+    if verdict is None:
+        return ""
+    if statuses != STATUSES_AUTHORITATIVE:
+        return "provisional (statuses inferred)"
+    if sweep_finished is not True:
+        return "provisional (sweep unfinished)"
+    if k is None or k < MIN_SEEDS_VERDICT:
+        return "too few seeds for a finding"
+    return "can support a finding"

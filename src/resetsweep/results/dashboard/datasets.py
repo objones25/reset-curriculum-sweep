@@ -603,7 +603,7 @@ _SPECS: Final[tuple[_Spec, ...]] = (
     _Spec(
         "score_effect",
         "Score effect inside each method",
-        "Per task group, method and score: the best arm and how far the score got.",
+        "Per task group, method and score: the leading arm and how far the score got.",
         "analyse",
         questions.score_effect,
         partial(_table_rows, name="score_effect", verdict="best_verdict"),
@@ -611,7 +611,7 @@ _SPECS: Final[tuple[_Spec, ...]] = (
     ),
     _Spec(
         "contrasts",
-        "Paired contrasts",
+        "Contrasts of two arms",
         "Two arms that differ in one thing: score against random or inverted, and settings.",
         "analyse",
         contrasts.contrasts,

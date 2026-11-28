@@ -23,7 +23,7 @@ from fixtures.runs import (
     walk_runs,
 )
 
-from resetsweep.results.common import ROUND_NAMES
+from resetsweep.results.common import ROUND_NAMES, evidence_words
 from resetsweep.results.dashboard import datasets as ds
 from resetsweep.results.dashboard.datasets import (
     DATASET_BYTES_MAX,
@@ -799,8 +799,10 @@ def test_provisional_banner_is_stored_visible_with_its_two_reasons():
     assert 'no "better" or "worse" on this page is a finding' in inferred
     # An unfinished sweep with authoritative statuses can already hold findings.
     assert "not finished" in unfinished
-    assert "findings so far can still change as the sweep adds seeds" in unfinished
-    assert "no " not in unfinished.lower().split("findings so far")[0][-40:]
+    assert "any findings can still change as the sweep adds seeds" in unfinished
+    assert "findings so far" not in unfinished
+    # No verdict is a finding until the sweep ends, and each is labelled so.
+    assert "provisional (sweep unfinished)" in unfinished
     outside = _text(re.sub(r"<span id=\"banner-.*?</span>", "", body, flags=re.DOTALL))
     assert outside == "Provisional results."
     assert "dash.onData(" in APP and "provisional-banner" in APP
@@ -942,3 +944,103 @@ def test_export_refuses_without_the_analysis_meta(tmp_path: Path):
     conn.commit()
     with pytest.raises(ValueError, match="res_analysis_meta is missing"):
         export_datasets(conn, tmp_path / "out")
+
+
+# --- final-review fix wave, theme C -------------------------------------------------------------
+
+
+def _evidence_cases() -> list[dict[str, Any]]:
+    return [
+        {
+            "evidence": evidence,
+            "statuses": statuses,
+            "sweep_finished": finished,
+            "verdict": verdict,
+            "k": k,
+        }
+        for evidence in (None, "descriptive", "suggestive", "claim")
+        for statuses in ("authoritative", "inferred")
+        for finished in (True, False)
+        for verdict in (
+            None,
+            "better",
+            "worse",
+            "doesn't hurt",
+            "hurts",
+            "no clear difference",
+            "no signal",
+            "not tested",
+            "inconclusive",
+            "1 seed — no verdict",
+            "fewer than 3 seeds — no verdict",
+        )
+        for k in (None, 1, 2, 3, 5)
+    ]
+
+
+def test_evidence_words_are_the_readers_words():
+    def words(evidence: str | None, verdict: str | None = "better", **kw: Any) -> str:
+        case = {"statuses": "authoritative", "sweep_finished": True, "k": 5, **kw}
+        return evidence_words(evidence=evidence, verdict=verdict, **case)
+
+    assert words("descriptive") == "descriptive"
+    assert words("suggestive", statuses="inferred") == "suggestive"
+    assert words("claim") == "can support a finding"
+    assert words("claim", sweep_finished=False) == "provisional (sweep unfinished)"
+    assert words("claim", statuses="inferred") == "provisional (statuses inferred)"
+    assert (
+        words("claim", statuses="inferred", sweep_finished=False)
+        == "provisional (statuses inferred)"
+    )
+    assert words("claim", k=2) == "too few seeds for a finding"
+    assert words("claim", k=None) == "too few seeds for a finding"
+    # A final-round row without a verdict compared nothing: no evidence to label.
+    assert words("claim", verdict=None) == ""
+    assert words(None) == ""
+    with pytest.raises(ValueError, match="evidence"):
+        words("proof")
+    # The raw tier word of the final round is never what a reader sees.
+    assert "claim" not in {evidence_words(**case) for case in _evidence_cases()}
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_the_page_and_the_report_use_one_evidence_wording(tmp_path: Path):
+    cases = _evidence_cases()
+    assert len(cases) == 4 * 2 * 2 * 11 * 5
+    (tmp_path / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+    result = subprocess.run(
+        [
+            "node",
+            str(Path(__file__).parent / "js" / "evidence_of.mjs"),
+            str(tmp_path / "cases.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    assert json.loads(result.stdout) == [evidence_words(**case) for case in cases]
+
+
+def _section(section_id: str) -> str:
+    return INDEX.split(f'id="{section_id}"', 1)[1].split("</section>", 1)[0]
+
+
+def test_headline_names_a_leading_arm_and_describes_the_table_shown():
+    overview = _section("overview")
+    heading = re.search(r'<h3[^>]*id="headline-title"[^>]*>(.*?)</h3>', overview)
+    assert heading is not None
+    assert _text(heading.group(1)) == "Leading arm per task group (seed counts shown)"
+    how_to = _text(overview.split('id="headline-title"', 1)[1].split("</p>", 1)[0])
+    # The table holds only the groups with a leading arm; the others have their own table.
+    assert "only the task groups whose final round has a leading arm" in how_to
+    assert "one row per task group that has final-round results" not in how_to
+    assert "in the next table" in how_to
+
+
+def test_the_page_never_says_best_arm_where_one_seed_may_decide():
+    assert "best arm" not in _text(INDEX).lower()
+    headers = [_text(h) for h in re.findall(r"<th\b[^>]*>(.*?)</th>", INDEX)]
+    assert "Best arm" not in headers
+    assert headers.count("Leading arm") == 3
+    assert "best arm" not in APP.lower().replace("hasbestarm", "")

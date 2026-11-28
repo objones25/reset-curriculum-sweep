@@ -257,3 +257,85 @@ def test_markers_match_loosely(opener: str) -> None:
 def test_markers_validate_strictly(text: str, word: str) -> None:
     with pytest.raises(ValueError, match=word):
         fill_markers(text, {"a": "x"})
+
+
+# --- final-review fix wave, theme C -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["controls", "p_task"])
+def test_contrast_captions_say_the_test_is_unpaired(
+    tables: dict[str, list[dict[str, Any]]], name: str
+) -> None:
+    caption = REPORT_TABLES[name](tables).splitlines()[0]
+    assert "paired by seed" not in caption
+    assert "each arm's first k ok seeds; unpaired exact permutation test" in caption
+
+
+def test_no_report_table_prints_the_raw_tier_word(
+    tmp_path: Path, tables: dict[str, list[dict[str, Any]]]
+) -> None:
+    finished = _authoritative(tmp_path)
+    for name, build in REPORT_TABLES.items():
+        for source in (tables, finished):
+            assert "claim" not in _column(build(source), "Evidence level"), name
+
+
+def test_evidence_cells_carry_the_readers_words(tmp_path: Path) -> None:
+    def cells(source: dict[str, list[dict[str, Any]]]) -> set[tuple[str, str, str]]:
+        text = REPORT_TABLES["controls"](source)
+        return set(
+            zip(
+                _column(text, "Verdict"),
+                _column(text, "Claim"),
+                _column(text, "Evidence level"),
+                strict=True,
+            )
+        )
+
+    inferred = _database(tmp_path / "i.sqlite", _small_runs())
+    assert ("better", "no", "provisional (statuses inferred)") in cells(
+        read_result_tables(inferred)
+    )
+    (tmp_path / "u").mkdir()
+    unfinished = _authoritative(tmp_path / "u", finished=False)
+    assert ("better", "no", "provisional (sweep unfinished)") in cells(unfinished)
+    (tmp_path / "f").mkdir()
+    assert ("better", "yes", "can support a finding") in cells(
+        _authoritative(tmp_path / "f")
+    )
+
+
+def test_rows_without_a_verdict_have_an_empty_evidence_cell(
+    tmp_path: Path, tables: dict[str, list[dict[str, Any]]]
+) -> None:
+    for source in (tables, _authoritative(tmp_path)):
+        text = REPORT_TABLES["headline"](source)
+        rows = dict(
+            zip(
+                _column(text, "Group"),
+                zip(
+                    _column(text, "Verdict"),
+                    _column(text, "Evidence level"),
+                    strict=True,
+                ),
+                strict=True,
+            )
+        )
+        assert rows["maze_trap"] == ("—", "")  # no leader: nothing was compared
+        assert rows["maze"][1] != ""
+        overall = REPORT_TABLES["overall"](source)
+        assert set(_column(overall, "Evidence level")) == {
+            ""
+        }  # `overall` has no verdict
+    # A descriptive table keeps its tier word: nothing in it is a finding.
+    assert set(_column(REPORT_TABLES["funnel"](tables), "Evidence level")) == {
+        "descriptive"
+    }
+
+
+def test_headline_caption_says_leading_and_shows_the_compared_seeds(
+    tables: dict[str, list[dict[str, Any]]],
+) -> None:
+    text = REPORT_TABLES["headline"](tables)
+    assert "best arm" not in text.lower()
+    assert "Seeds compared (k)" in _parse(text)[0]
