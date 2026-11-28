@@ -272,10 +272,13 @@ A database written before schema version 3 is refused: delete it and ingest agai
 `ingest` keeps every run's whole W&B history, every key of every row as received (`_runtime` and
 `_timestamp` too), in the table `run_history`, one zlib-compressed row per run;
 `store.read_history`, `read_history_rows` and `iter_histories` read it back. The `dashboard`
-datasets `train_curves` (per arm and round) and `run_curves` (per final-round run) are built
-from it on a 25-point grid of the step budget. When either would pass the 15 MB a dataset file
-may hold, whole keys are left out in the priority order set in
-`src/resetsweep/results/dashboard/datasets.py`, and the file's meta names them.
+series datasets are built from it on a 25-point grid of the step budget: `train_curves_ic`,
+`_method`, `_ppo` and `_budget` (per arm and round, the IQM over the ok seeds) and
+`run_curves_eval`, `_ic`, `_method`, `_ppo`, `_budget`, `_cost` and `_other` (per final-round
+run). A key's file is decided by its name, so the set of files is fixed and no key is left out
+for size; a file over the 15 MB a dataset may hold is an export error. Their rows carry only the
+join keys (`arm` and `round` into `arm_rounds`, `wandb_id` into `runs`), where the step budget
+of the grid is.
 
 ## Known limits
 

@@ -19,7 +19,8 @@ Rules the rows follow:
 - The export adds columns the page needs side by side (`task`, `round_name`, `claim`, and on
   `arm_rounds` the leaderboard's score and verdict of the same round and the medians of
   the ok runs' end-of-training values and compute cost); it changes no number the analysis
-  wrote. `curves`, `train_curves`, `run_curves` and `snapshot` are computed here.
+  wrote. `curves`, the `train_curves_*` and `run_curves_*` series and `snapshot` are
+  computed here.
 """
 
 from __future__ import annotations
@@ -49,10 +50,11 @@ from resetsweep.results.dashboard.history_curves import (
     SHARE_KEYS,
     VALUE_DIGITS,
     RunSeries,
+    count_per_point,
     grid,
     iqm_per_point,
-    keys_that_fit,
-    priority_order,
+    key_family,
+    last_update_past,
     round_values,
     run_series,
     with_shares,
@@ -87,8 +89,17 @@ DATASET_IDS: Final = (
     "metric_agreement",
     "cost",
     "curves",
-    "train_curves",
-    "run_curves",
+    "train_curves_ic",
+    "train_curves_method",
+    "train_curves_ppo",
+    "train_curves_budget",
+    "run_curves_eval",
+    "run_curves_ic",
+    "run_curves_method",
+    "run_curves_ppo",
+    "run_curves_budget",
+    "run_curves_cost",
+    "run_curves_other",
     "glossary",
 )
 PAGE_FILES: Final = ("index.html", "app.js")
@@ -96,9 +107,6 @@ PAGE_TITLE: Final = "Reset-curriculum sweep results"
 # The page type's limits, taken on the safe side of "256 KB" and "15 MB".
 FILE_BYTES_MAX: Final = 256_000
 DATASET_BYTES_MAX: Final = 15_000_000
-# What the rows of `train_curves` and of `run_curves` may take: the file limit less room for
-# the meta (the source of the functions, a few tens of KB; a test holds it to this room).
-CURVE_ROWS_BYTES_MAX: Final = 14_750_000
 UPDATED_BY: Final = "sweep-results"
 # wandb 0.31.2 builds a run's page as app_url + "entity/project/runs/id" (`Run.url`), and
 # the app URL of this deployment is the Forge host plus `urls.FORGE_APP_PATH`.
@@ -455,269 +463,214 @@ def _curve_rows(inputs: _Inputs) -> list[Row]:
 
 # --- series from the stored histories -----------------------------------------------------------
 
-# Which keys go first when a file would be too big (`keys_that_fit`): a key, or `prefix/*`
-# for every key under a prefix; keys no entry names come last, by name. With everything in,
-# the real sweep's files would be about twice the limit, so the order decides what readers
-# see. `train_curves`: what the curriculum did (return, start-state shares, the method's own
-# counters), then the overhead it paid and the two PPO statistics `arm_rounds` reports, then
-# the rest. The train share goes last: the four shares add up to 1.
-_TRAIN_CURVE_PRIORITY: Final = (
-    "train/curriculum_return",
-    "ic/success",
-    "ic/never_succeeded_share",
-    "ic/sampling_entropy",
-    "method/*",
-    "env_steps/walk_share",
-    "ppo/approx_kl",
-    "ppo/explained_var",
-    "env_steps/scout_share",
-    "env_steps/screen_share",
-    "ic/*",
-    "ppo/*",
-    "env_steps/train_share",
+# One dataset per key family, always: a key's file is decided by its name (`key_family`),
+# never by how much data there is, and no key is ever left out for size. Each entry is
+# (family, patterns, what the description calls the family); a pattern is a key or
+# `prefix/*`. `train_curves_<family>` holds per-arm series, `run_curves_<family>` per-run.
+_TRAIN_FAMILIES: Final = (
+    ("ic", ("ic/*", "train/*"), "start-state and curriculum-return"),
+    ("method", ("method/*", "method_update/*"), "method-counter"),
+    ("ppo", ("ppo/*",), "PPO-statistic"),
+    ("budget", SHARE_KEYS, "env-step-share"),
 )
-_TRAIN_CURVE_PREFIXES: Final = ("ic/", "ppo/", "method/")
-_TRAIN_CURVE_EXCLUDED: Final = frozenset({"ppo/n_minibatches"})
-# `run_curves`: the evaluations and the wall clock they were taken at first, then as above.
-# Last come the keys that repeat the x axis or count rows.
-_RUN_CURVE_PRIORITY: Final = (
-    "eval/*",
-    "_runtime",
-    "train/*",
-    "ic/*",
-    "method/*",
-    "method_update/*",
-    "env_steps/walk",
-    "env_steps/scout",
-    "env_steps/screen",
-    "env_steps/train",
-    "ppo/approx_kl",
-    "ppo/explained_var",
-    "ppo/entropy",
-    "ppo/clip_frac",
-    "ppo/kl_stopped",
-    "ppo/*",
-    "first_reward_step",
-    "side/*",
-    "perf/*",
+# A run's key that no family names goes to `other`, so every numeric key has a file. The
+# env-step shares are not a run's own keys (`with_shares` derives them for `train_curves`).
+_RUN_OTHER: Final = "other"
+_RUN_FAMILIES: Final = (
+    ("eval", ("eval/*",), "evaluation"),
+    ("ic", ("ic/*", "train/*"), "start-state and curriculum-return"),
+    ("method", ("method/*", "method_update/*"), "method-counter"),
+    ("ppo", ("ppo/*",), "PPO-statistic"),
+    ("budget", ("env_steps/*",), "env-step-count"),
+    ("cost", ("perf/*", "side/*", "_runtime", "_timestamp"), "speed and wall-clock"),
+    (_RUN_OTHER, (), "remaining (`step`, `_step`, `first_reward_step`, any other)"),
 )
-_RUN_CURVE_LAST: Final = ("env_steps/total", "step", "_step", "_timestamp")
-# `"row_id": "r123456", ` and the comma and space after a row, which the export adds.
-_ROW_OVERHEAD_BYTES: Final = 24
 _CURVE_RULE: Final = (
     f"on {GRID_POINTS} points evenly spaced from 0 to the step budget, each the last "
     "value logged at or before the point (null before the first log; no interpolation, "
     "no smoothing)"
 )
 _GRID_TEXT: Final = (
-    f"`env_steps` is {GRID_POINTS} points evenly spaced, to the whole step, from 0 to the "
-    "step budget of the round, in env steps charged (a history row's `env_steps/total`, or "
-    "its `step` when the row has no total). `value` is aligned with it. A point is the "
-    "last value the key was logged with at or before it, and null before the key's first "
-    "log: nothing is interpolated or smoothed. A value logged as NaN or infinity is a log, "
-    "so the point is null until the next one. Training stops with the first update that "
-    "reaches the budget, so a run's last row can lie just past it; that row is counted at "
-    f"the budget. Values are rounded to {VALUE_DIGITS} significant digits, or to the whole "
-    "number when that keeps more."
+    f"`value` is a list of {GRID_POINTS} points. Point i (from 0) is at "
+    f"`i * step_budget // {GRID_POINTS - 1}` env steps charged, evenly spaced from 0 to "
+    "the step budget; the budget is the `step_budget` of the row's {join}. Env steps are "
+    "a history row's `env_steps/total`, or its `step` when the row has no total. A point "
+    "is the last value the key was logged with at or before it, and null before the key's "
+    "first log: nothing is interpolated or smoothed. A value logged as NaN or infinity is "
+    "a log, so the point is null until the next one. Training stops with the first update "
+    "that reaches the budget, so the last update can end just past it: the rows of the "
+    "first step past the budget are counted at the budget when that step is no longer than "
+    "the longest step before it, and no other row past the budget is placed. Values are "
+    f"rounded to {VALUE_DIGITS} significant digits, or to the whole number when that keeps "
+    "more."
 )
 
 
-def _is_train_key(key: str) -> bool:
-    """Whether `train_curves` shows the key: the curriculum return, every `ic/`, `ppo/` and
-    `method/` key but `ppo/n_minibatches`, and the four env-step shares."""
-    return key not in _TRAIN_CURVE_EXCLUDED and (
-        key == "train/curriculum_return"
-        or key in SHARE_KEYS
-        or key.startswith(_TRAIN_CURVE_PREFIXES)
+def _train_family(key: str) -> str | None:
+    return key_family(
+        key, [(family, patterns) for family, patterns, _ in _TRAIN_FAMILIES]
     )
+
+
+def _run_family(key: str) -> str | None:
+    """The run file a key goes to; None only for the derived env-step shares."""
+    if key in SHARE_KEYS:
+        return None
+    families = [(family, patterns) for family, patterns, _ in _RUN_FAMILIES]
+    return key_family(key, families) or _RUN_OTHER
 
 
 def _list_cell(values: Sequence[float | int | None]) -> str:
     """A list as the JSON text of a dataset cell, without spaces: these cells are most of
-    the two series files."""
+    the series files."""
     return json.dumps(values, separators=(",", ":"), allow_nan=False)
 
 
-def _fit_rows(
-    rows_by_key: Mapping[str, list[Row]], priority: Sequence[str]
-) -> tuple[list[Row], list[str], list[str]]:
-    """(rows, keys kept, keys cut): the rows of the keys that fit `CURVE_ROWS_BYTES_MAX`,
-    taken key by key in `priority_order`. A key is in for every arm-round or run, or for
-    none."""
-    sizes = {
-        key: sum(
-            len(json.dumps(_flat(row), ensure_ascii=False).encode("utf-8"))
-            + _ROW_OVERHEAD_BYTES
-            for row in rows_by_key[key]
-        )
-        for key in priority_order(rows_by_key, priority)
-    }
-    kept, cut = keys_that_fit(sizes, bytes_max=CURVE_ROWS_BYTES_MAX)
-    return [row for key in kept for row in rows_by_key[key]], kept, cut
+def _plural(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"
 
 
 def _curve_notes(
     *,
+    join: str,
     left_out: str,
-    kept: Sequence[str],
-    cut: Sequence[str],
-    priority_name: str,
+    keys: Sequence[str],
+    in_family: Callable[[str], bool],
     used: Sequence[RunSeries],
 ) -> dict[str, str]:
-    """The meta entries of a series dataset: what is in it and, in words, what is not."""
-    not_numeric = Counter(key for series in used for key in series.not_numeric)
+    """The meta entries of a series dataset: how to read a row, what is in the file and, in
+    words, what is not. `in_family` says whether a key belongs to this file."""
+    not_numeric = Counter(
+        key for series in used for key in series.not_numeric if in_family(key)
+    )
     unplaced = sum(series.rows_unplaced for series in used)
+    past = sum(series.rows_past_budget for series in used)
     return {
-        "Grid": _GRID_TEXT,
+        "Grid": _GRID_TEXT.format(join=join),
         "Runs left out": left_out,
-        "Keys": ", ".join(kept) if kept else "none",
-        "Keys left out for size": (
-            "none"
-            if not cut
-            else f"{', '.join(cut)}: with them the rows would pass "
-            f"{CURVE_ROWS_BYTES_MAX:,} bytes (a dataset file holds at most 15 MB). Keys "
-            f"are kept in the order of `{priority_name}` until one does not fit, the same "
-            "keys for every row. Every run's whole history is in the database, table "
-            "`run_history`."
-        ),
+        "Keys": ", ".join(keys) if keys else "none",
         "Keys left out as not numbers": (
             ", ".join(
-                f"{key} ({n} run{'s' if n != 1 else ''})"
-                for key, n in sorted(not_numeric.items())
+                f"{key} ({_plural(n, 'run')})" for key, n in sorted(not_numeric.items())
             )
             or "none"
         ),
-        "History rows without env steps": (
-            f"{unplaced} row{'s' if unplaced != 1 else ''} of the runs used "
-            "with neither `env_steps/total` nor `step`; such a row cannot be placed."
+        "History rows not placed": (
+            f"{_plural(unplaced, 'row')} without env steps and {_plural(past, 'row')} "
+            "past the budget, over the runs used. A row with neither `env_steps/total` "
+            "nor `step` has no place on the grid; a row past the budget that is not the "
+            "run's last update is not counted at the budget."
         ),
     }
 
 
-def _train_curve_rows(inputs: _Inputs) -> _Built:
-    """One row per (arm, round, key): a training series of the arm-round's ok runs, on the
-    grid of the round's step budget (`history_curves`). The keys are
-    `train/curriculum_return`, every `ic/`, `ppo/` (but `ppo/n_minibatches`) and `method/`
-    key, and `env_steps/train_share`, `walk_share`, `scout_share` and `screen_share` (the
-    part over `env_steps/total` of the same history row). `eval/` is in `curves`; `perf/`
-    and `side/` are in `run_curves`.
+def _train_curve_rows(inputs: _Inputs, *, family: str) -> _Built:
+    """One row per (arm, round, key) for the keys of one family (`_TRAIN_FAMILIES`): a
+    training series of the arm-round's ok runs, on the grid of the round's step budget
+    (`history_curves`). The families together hold `train/curriculum_return`, every `ic/`,
+    `ppo/` and `method/` key, and `env_steps/train_share`, `walk_share`, `scout_share` and
+    `screen_share` (the part over `env_steps/total` of the same history row). `eval/` is
+    in `curves`; `perf/` and `side/` are in `run_curves_cost`.
 
     Each run is put on the grid first (`run_series`: the last value logged at or before a
     point, null before the first log, no interpolation, no smoothing). `value` is then,
-    point by point, `stats.iqm` over the runs that have a value there, and null where none
-    has. `n_seeds` is the number of ok runs of the arm-round that logged the key (one per
-    seed: a duplicate run that `arm_rounds` set aside is left out, and so is a run with no
-    stored history, which the meta counts). A key with no number at any point has no row.
+    point by point, `stats.iqm` over the runs that have a value there, null where none has,
+    and `n` is how many runs that was, point by point. `n_seeds` is the number of ok runs of
+    the arm-round that logged the key (one per seed: a duplicate run that `arm_rounds` set
+    aside is left out, and so is a run with no stored history, which the meta counts). A
+    key with no number at any point has no row.
 
-    When the rows would not fit the file, whole keys are cut, lowest priority first
-    (`_fit_rows`); the meta names them."""
+    A row carries `arm` and `round` and nothing else about the arm: the rest, the step
+    budget of the grid included, is on the `arm_rounds` row of the same arm and round."""
     counted = {i for row in inputs.tables["arm_rounds"] for i in row["wandb_ids"]}
     cells: dict[tuple[str, int], list[RunRecord]] = {}
     n_ok = 0
     for r in inputs.runs:
         if r.kind != "sweep" or r.status != "ok" or r.wandb_id not in counted:
             continue
-        if r.arm_label is None or r.round is None or r.step_budget is None:
-            raise ValueError(f"sweep run {r.wandb_id} has no label, round or budget")
+        if r.arm_label is None or r.round is None:
+            raise ValueError(f"sweep run {r.wandb_id} has no label or round")
         n_ok += 1
         if r.wandb_id in inputs.series:
             cells.setdefault((r.arm_label, r.round), []).append(r)
-    rows_by_key: dict[str, list[Row]] = {}
+    rows: list[Row] = []
     for (arm, round), runs in sorted(cells.items()):
-        first = runs[0]
-        budgets = {r.step_budget for r in runs}
-        if len(budgets) != 1 or first.step_budget is None:
+        if len({r.step_budget for r in runs}) != 1:
             raise ValueError(f"arm {arm} has several step budgets at round {round}")
         series = [inputs.series[r.wandb_id].values for r in runs]
-        env_steps = _list_cell(grid(first.step_budget))
-        for key in sorted({k for s in series for k in s if _is_train_key(k)}):
+        keys = {k for s in series for k in s if _train_family(k) == family}
+        for key in sorted(keys):
             stacked = np.stack([s[key] for s in series if key in s])
             value = iqm_per_point(stacked)
             if np.isnan(value).all():
                 continue
-            rows_by_key.setdefault(key, []).append(
+            rows.append(
                 {
-                    "group": first.group_label,
-                    "task": first.task,
                     "arm": arm,
-                    "config": first.config_label,
-                    "method": first.method,
-                    "score": first.score,
                     "round": round,
-                    "round_name": ROUND_NAMES[round],
                     "key": key,
                     "n_seeds": len(stacked),
-                    "env_steps": env_steps,
                     "value": _list_cell(round_values(value)),
+                    "n": _list_cell(count_per_point(stacked)),
                 }
             )
-    rows, kept, cut = _fit_rows(rows_by_key, _TRAIN_CURVE_PRIORITY)
     used = [inputs.series[r.wandb_id] for runs in cells.values() for r in runs]
     notes = _curve_notes(
+        join="arm and round in `arm_rounds`",
         left_out=(
-            f"{n_ok - len(used)} of {n_ok} ok runs have no stored history and are in "
-            "no row; run `sweep-results ingest` to fetch it."
+            f"{n_ok - len(used)} of {n_ok} ok runs have no stored history, or one with "
+            "no rows, and are in no row; run `sweep-results ingest` to fetch it."
         ),
-        kept=kept,
-        cut=cut,
-        priority_name="_TRAIN_CURVE_PRIORITY",
+        keys=sorted({row["key"] for row in rows}),
+        in_family=lambda key: _train_family(key) == family,
         used=used,
     )
     return _Built(rows, notes)
 
 
-def _run_curve_rows(inputs: _Inputs) -> _Built:
-    """One row per (final-round sweep run, key): every numeric key of the run's stored
-    history, `eval/`, `perf/`, `side/` and W&B's `_runtime` among them, on the grid of the
-    run's own step budget (`run_series`: the last value logged at or before a point, null
-    before the first log, no interpolation, no smoothing). Runs of every status are in it,
-    failed and duplicate runs too; `runs` has the rest about a run, by `wandb_id`. A run
-    with no stored history is left out and the meta counts it. A key with no number at any
-    point has no row, and neither have the env-step shares, which `train_curves` derives.
+def _run_curve_rows(inputs: _Inputs, *, family: str) -> _Built:
+    """One row per (final-round sweep run, key) for the keys of one family
+    (`_RUN_FAMILIES`): the run's own values on the grid of its step budget (`run_series`:
+    the last value logged at or before a point, null before the first log, no
+    interpolation, no smoothing). Every numeric key of a run's stored history is in exactly
+    one family; a key no family names is in `other`. A key with no number at any point has
+    no row.
 
-    When the rows would not fit the file, whole keys are cut, lowest priority first
-    (`_fit_rows`); the meta names them."""
+    Runs of every status are in it. `status` is the run's (ok, not_ok or running), and
+    `duplicate` is true for a run `arm_rounds` set aside because its seed was run again: it
+    is in no statistic. A run with no stored history is left out and the meta counts it.
+
+    A row carries `wandb_id` and nothing else about the run: the rest, the step budget of
+    the grid included, is on the `runs` row with the same `wandb_id`."""
     final = [r for r in inputs.runs if r.kind == "sweep" and r.round == FINAL_ROUND]
     used = [r for r in final if r.wandb_id in inputs.series]
-    rows_by_key: dict[str, list[Row]] = {}
+    set_aside = {
+        i for row in inputs.tables["arm_rounds"] for i in row["duplicate_wandb_ids"]
+    }
+    rows: list[Row] = []
     for r in sorted(used, key=lambda r: (r.arm_label or "", r.seed or 0, r.wandb_id)):
-        if r.step_budget is None:
-            raise ValueError(f"sweep run {r.wandb_id} has no step budget")
-        env_steps = _list_cell(grid(r.step_budget))
-        for key, value in inputs.series[r.wandb_id].values.items():
-            if key in SHARE_KEYS or np.isnan(value).all():
+        values = inputs.series[r.wandb_id].values
+        for key in sorted(k for k in values if _run_family(k) == family):
+            if np.isnan(values[key]).all():
                 continue
-            rows_by_key.setdefault(key, []).append(
+            rows.append(
                 {
                     "wandb_id": r.wandb_id,
-                    "group": r.group_label,
-                    "arm": r.arm_label,
-                    "config": r.config_label,
-                    "round": r.round,
-                    "seed": r.seed,
                     "key": key,
-                    "env_steps": env_steps,
-                    "value": _list_cell(round_values(value)),
+                    "status": r.status,
+                    "duplicate": r.wandb_id in set_aside,
+                    "value": _list_cell(round_values(values[key])),
                 }
             )
-    last = [k for k in _RUN_CURVE_LAST if k in rows_by_key]
-    ordered = {
-        key: rows_by_key[key]
-        for key in (
-            *priority_order(set(rows_by_key) - set(last), _RUN_CURVE_PRIORITY),
-            *last,
-        )
-    }
-    # `ordered` is already in priority order; naming every key keeps `_fit_rows` to it.
-    rows, kept, cut = _fit_rows(ordered, tuple(ordered))
     notes = _curve_notes(
+        join="`wandb_id` in `runs`",
         left_out=(
             f"{len(final) - len(used)} of {len(final)} final-round runs have no stored "
-            "history and are in no row; run `sweep-results ingest` to fetch it."
+            "history, or one with no rows, and are in no row; run `sweep-results ingest` "
+            "to fetch it."
         ),
-        kept=kept,
-        cut=cut,
-        priority_name="_RUN_CURVE_PRIORITY",
+        keys=sorted({row["key"] for row in rows}),
+        in_family=lambda key: _run_family(key) == family,
         used=[inputs.series[r.wandb_id] for r in used],
     )
     return _Built(rows, notes)
@@ -925,6 +878,7 @@ def _arm_round_rows(inputs: _Inputs) -> list[Row]:
             statuses=board["statuses"],
             sweep_finished=finished,
         )
+        out["step_budget"] = by_id[row["wandb_ids"][0]].step_budget
         uniform_wall_s, _ = _median(uniform_wall.get((row["group"], row["round"]), []))
         out.update(_end_columns(ok_runs[row["arm"], row["round"]], uniform_wall_s))
         rows.append(out)
@@ -1115,25 +1069,30 @@ _SPECS: Final[tuple[_Spec, ...]] = (
         _curve_rows,
         _curve_rows,
     ),
-    _Spec(
-        "train_curves",
-        "Training series per arm",
-        "Per arm, round and logged training key (curriculum return, start-state shares, "
-        "PPO statistics, the method's own counters, env-step shares): the IQM over the ok "
-        f"seeds {_CURVE_RULE}.",
-        "dashboard",
-        _train_curve_rows,
-        _train_curve_rows,
-    ),
-    _Spec(
-        "run_curves",
-        "Every logged series per final-round run",
-        "Per final-round run and logged key (evaluations, wall clock, PPO, method, "
-        f"budget and speed): the run's own values {_CURVE_RULE}.",
-        "dashboard",
-        _run_curve_rows,
-        _run_curve_rows,
-    ),
+    *[
+        _Spec(
+            f"train_curves_{family}",
+            f"Training series per arm: {words}",
+            f"Per arm, round and logged {words} key: the IQM over the ok seeds "
+            f"{_CURVE_RULE}, with the seed count at each point.",
+            "dashboard",
+            _train_curve_rows,
+            partial(_train_curve_rows, family=family),
+        )
+        for family, _, words in _TRAIN_FAMILIES
+    ],
+    *[
+        _Spec(
+            f"run_curves_{family}",
+            f"Series per final-round run: {words.split(' (')[0]}",
+            f"Per final-round run and logged {words} key: the run's own values "
+            f"{_CURVE_RULE}.",
+            "dashboard",
+            _run_curve_rows,
+            partial(_run_curve_rows, family=family),
+        )
+        for family, _, words in _RUN_FAMILIES
+    ],
     _Spec(
         "glossary",
         "Glossary",
@@ -1149,18 +1108,28 @@ _SPECS: Final[tuple[_Spec, ...]] = (
 # with the export step when the dataset has one, else with its code.
 _SERIES_HELPERS: Final = (
     run_series,
+    last_update_past,
     with_shares,
     grid,
     round_values,
-    _fit_rows,
-    priority_order,
-    keys_that_fit,
+    key_family,
 )
 _HELPERS: Final[Mapping[str, tuple[Callable[..., Any], ...]]] = MappingProxyType(
     {
         "arm_rounds": (_end_columns, _median, _overhead_share),
-        "train_curves": (_is_train_key, iqm_per_point, *_SERIES_HELPERS),
-        "run_curves": _SERIES_HELPERS,
+        **{
+            f"train_curves_{family}": (
+                _train_family,
+                iqm_per_point,
+                count_per_point,
+                *_SERIES_HELPERS,
+            )
+            for family, _, _ in _TRAIN_FAMILIES
+        },
+        **{
+            f"run_curves_{family}": (_run_family, *_SERIES_HELPERS)
+            for family, _, _ in _RUN_FAMILIES
+        },
     }
 )
 
@@ -1220,7 +1189,8 @@ def _series(
     conn: sqlite3.Connection, runs: Sequence[RunRecord]
 ) -> dict[str, RunSeries]:
     """Every sweep run with a stored history on the grid of its budget, shares included.
-    One history is unpacked at a time: together they are far larger than their series."""
+    A history with no rows is no history: the run is not in the result. One history is
+    unpacked at a time: together they are far larger than their series."""
     budgets = {
         r.wandb_id: r.step_budget
         for r in runs
@@ -1229,7 +1199,7 @@ def _series(
     return {
         wandb_id: run_series(with_shares(columns), step_budget=budgets[wandb_id])
         for wandb_id, columns in iter_histories(conn)
-        if wandb_id in budgets
+        if wandb_id in budgets and any(len(column) for column in columns.values())
     }
 
 

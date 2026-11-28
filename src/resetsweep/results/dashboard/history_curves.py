@@ -9,9 +9,11 @@ rules, which the dataset descriptions repeat:
   step budget.
 - A point holds the last value the key was logged with at or before that point, and is null
   before the key's first log. Nothing is interpolated and nothing is smoothed.
-- Training stops with the first update that reaches the budget, so a run's last row lies at
-  or just past it. A row past the budget is counted at the budget; otherwise the last grid
-  point would miss the end of every run.
+- Training stops with the first update that reaches the budget, so a run's last update can
+  end just past it. The rows of the first step past the budget are counted at the budget
+  when that step is no longer than the longest step between the rows before it (it is one
+  update, not a jump); otherwise the last grid point would miss the end of every run. Any
+  other row past the budget is not placed, and is counted (`rows_past_budget`).
 - A value logged as NaN or infinity is a log: the point is null until the key's next log.
 
 Pure functions over columns: no database and no I/O.
@@ -19,8 +21,9 @@ Pure functions over columns: no database and no I/O.
 
 from __future__ import annotations
 
+import itertools
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -42,12 +45,14 @@ _NOT_FINITE_TEXT: Final = frozenset({"NaN", "Infinity", "-Infinity"})
 @dataclass(frozen=True)
 class RunSeries:
     """One run on the grid: `values[key]` is `GRID_POINTS` floats, NaN where the point is
-    null. `not_numeric` names the keys left out because a logged value was not a number, and
-    `rows_unplaced` counts the history rows with neither `env_steps/total` nor `step`."""
+    null. `not_numeric` names the keys left out because a logged value was not a number,
+    `rows_unplaced` counts the history rows with neither `env_steps/total` nor `step`, and
+    `rows_past_budget` those past the budget that are not the run's last update."""
 
     values: Mapping[str, np.ndarray]
     not_numeric: tuple[str, ...]
     rows_unplaced: int
+    rows_past_budget: int
 
 
 def grid(step_budget: int) -> list[int]:
@@ -100,6 +105,19 @@ def with_shares(columns: Mapping[str, Sequence[Any]]) -> dict[str, Sequence[Any]
     return out
 
 
+def last_update_past(clock: Sequence[float | None], step_budget: int) -> float | None:
+    """The env-step count just past the budget that is the run's last update, or None: the
+    smallest count past the budget, when the step into it from the last row at or before
+    the budget is no longer than the longest step between the rows before it (from 0)."""
+    inside = sorted({at for at in clock if at is not None and at <= step_budget})
+    past = [at for at in clock if at is not None and at > step_budget]
+    if not inside or not past:
+        return None
+    longest = max(b - a for a, b in itertools.pairwise([0.0, *inside]))
+    first = min(past)
+    return first if first - inside[-1] <= longest else None
+
+
 def run_series(columns: Mapping[str, Sequence[Any]], *, step_budget: int) -> RunSeries:
     """Every numeric key of a run's history on the grid of its budget; see the module
     docstring for the rules. `columns` are aligned, one per key, None where a row does not
@@ -108,11 +126,18 @@ def run_series(columns: Mapping[str, Sequence[Any]], *, step_budget: int) -> Run
     n_rows = _n_rows(columns)
     totals = columns.get(TOTAL_KEY, [None] * n_rows)
     steps = columns.get(STEP_KEY, [None] * n_rows)
-    clock: list[float | None] = []
+    raw: list[float | None] = []
     for total, step in zip(totals, steps, strict=True):
         at = _finite(total)
-        at = _finite(step) if at is None else at
-        clock.append(None if at is None else min(at, float(step_budget)))
+        raw.append(_finite(step) if at is None else at)
+    overshoot = last_update_past(raw, step_budget)
+    clock: list[float | None] = []
+    rows_past_budget = 0
+    for at in raw:
+        if at is not None and at > step_budget:
+            rows_past_budget += at != overshoot
+            at = float(step_budget) if at == overshoot else None
+        clock.append(at)
     values: dict[str, np.ndarray] = {}
     not_numeric: list[str] = []
     for key, column in columns.items():
@@ -136,8 +161,9 @@ def run_series(columns: Mapping[str, Sequence[Any]], *, step_budget: int) -> Run
         not_numeric=tuple(sorted(not_numeric)),
         rows_unplaced=sum(
             at is None and any(column[i] is not None for column in columns.values())
-            for i, at in enumerate(clock)
+            for i, at in enumerate(raw)
         ),
+        rows_past_budget=rows_past_budget,
     )
 
 
@@ -177,33 +203,21 @@ def round_values(values: np.ndarray) -> list[float | int | None]:
     return out
 
 
-def priority_order(keys: Iterable[str], priority: Sequence[str]) -> list[str]:
-    """The keys by the first entry of `priority` that names them (a key, or ``prefix/*`` for
-    every key under a prefix), then by name; keys no entry names come last."""
+def count_per_point(values: np.ndarray) -> list[int]:
+    """How many seeds of a (seeds, points) array have a value (not NaN) at each point."""
+    if values.ndim != 2:
+        raise ValueError(f"need a (seeds, points) array, got shape {values.shape}")
+    return (~np.isnan(values)).sum(axis=0).tolist()
 
-    def rank(key: str) -> int:
-        for i, pattern in enumerate(priority):
+
+def key_family(key: str, families: Sequence[tuple[str, Sequence[str]]]) -> str | None:
+    """The first family one of whose patterns names the key (the key itself, or
+    ``prefix/*`` for every key under a prefix); None when no family does. A key's family
+    depends on its name alone, never on the data."""
+    for family, patterns in families:
+        for pattern in patterns:
             if key == pattern or (
                 pattern.endswith("/*") and key.startswith(pattern[:-1])
             ):
-                return i
-        return len(priority)
-
-    return sorted(set(keys), key=lambda key: (rank(key), key))
-
-
-def keys_that_fit(
-    sizes: Mapping[str, int], *, bytes_max: int
-) -> tuple[list[str], list[str]]:
-    """(keys kept, keys cut): the keys of `sizes` (bytes of each key's rows) in their order,
-    kept until the next one would take the total past `bytes_max`; that key and every later
-    one are cut, so what is kept is always a prefix of the order."""
-    kept: list[str] = []
-    total = 0
-    ordered = list(sizes)
-    for key in ordered:
-        if total + sizes[key] > bytes_max:
-            break
-        total += sizes[key]
-        kept.append(key)
-    return kept, ordered[len(kept) :]
+                return family
+    return None

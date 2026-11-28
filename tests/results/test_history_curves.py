@@ -8,10 +8,10 @@ import pytest
 
 from resetsweep.results.dashboard.history_curves import (
     GRID_POINTS,
+    count_per_point,
     grid,
     iqm_per_point,
-    keys_that_fit,
-    priority_order,
+    key_family,
     round_values,
     run_series,
     with_shares,
@@ -92,12 +92,53 @@ def test_a_row_with_neither_clock_is_counted_and_not_placed():
     assert 7.0 not in series.values["a"]
 
 
-def test_the_update_that_ends_past_the_budget_is_counted_at_the_budget():
+def _updates(*, last: float) -> list[dict[str, Any]]:
+    """An update every 100 steps, at 60, 160, ..., 2,360, then one ending at `last`."""
+    rows = [{"env_steps/total": 100.0 * k - 40, "a": float(k)} for k in range(1, 25)]
+    return [*rows, {"env_steps/total": last, "a": 99.0}]
+
+
+def test_the_update_that_ends_just_past_the_budget_is_counted_at_the_budget():
+    # The loop stops once total >= budget, so the last update may overshoot by one step.
+    series = run_series(_columns(_updates(last=2460.0)), step_budget=BUDGET)
+    assert series.values["a"][-2:].tolist() == [23.0, 99.0]
+    assert series.rows_past_budget == 0
+
+
+def test_a_step_past_the_budget_longer_than_any_earlier_update_is_not_placed():
+    # 2,360 -> 2,499 is a step of 139; no update before it was longer than 100.
+    series = run_series(_columns(_updates(last=2499.0)), step_budget=BUDGET)
+    assert series.values["a"][-1] == 24.0 and series.rows_past_budget == 1
+
+
+def test_a_row_at_five_times_the_budget_is_not_placed_and_is_counted():
+    series = run_series(_columns(_updates(last=5 * 2400.0)), step_budget=BUDGET)
+    assert series.values["a"][-2:].tolist() == [23.0, 24.0]  # 99.0 is nowhere
+    assert 99.0 not in series.values["a"]
+    assert series.rows_past_budget == 1
+    assert np.nanmax(series.values["env_steps/total"]) == 2360.0
+
+
+def test_only_the_first_step_past_the_budget_is_placed():
     rows = [
-        {"env_steps/total": 2300.0, "a": 1.0},
-        {"env_steps/total": 2460.0, "a": 2.0},  # the loop stops once total >= budget
+        *_updates(last=2450.0),
+        {
+            "env_steps/total": 2450.0,
+            "b": 7.0,
+        },  # the evaluation of that same last update
+        {"env_steps/total": 2550.0, "a": 100.0},
+        {"env_steps/total": 2650.0, "a": 101.0},
     ]
-    assert _values(rows)[-2:] == [1.0, 2.0]
+    series = run_series(_columns(rows), step_budget=BUDGET)
+    assert series.values["a"][-1] == 99.0 and series.values["b"][-1] == 7.0
+    assert series.rows_past_budget == 2
+
+
+def test_a_lone_row_past_the_budget_has_no_update_length_to_be_checked_against():
+    series = run_series(
+        _columns([{"env_steps/total": 2460.0, "a": 2.0}]), step_budget=BUDGET
+    )
+    assert series.values == {} and series.rows_past_budget == 1
 
 
 def test_of_two_rows_at_one_step_the_later_wins():
@@ -175,21 +216,30 @@ def test_values_are_rounded_to_5_significant_digits_or_the_whole_number():
     assert [type(v) for v in round_values(np.asarray([3.0, 2.5e-7]))] == [int, float]
 
 
-def test_priority_order_puts_named_keys_first_then_the_rest_by_name():
-    keys = ["ppo/entropy", "method/b", "zeta", "ic/success", "method/a", "eval/success"]
-    order = priority_order(keys, ("eval/*", "ic/success", "method/*"))
-    assert order == [
-        "eval/success",
-        "ic/success",
-        "method/a",
-        "method/b",
-        "ppo/entropy",
-        "zeta",
-    ]
+def test_count_per_point_is_the_number_of_seeds_with_a_value():
+    values = np.asarray([[np.nan, 1.0, 2.0], [np.nan, np.nan, 3.0]])
+    assert count_per_point(values) == [0, 1, 2]
 
 
-def test_keys_that_fit_keeps_keys_in_order_until_one_does_not_fit():
-    sizes = {"a": 40, "b": 50, "c": 20, "d": 5}
-    assert keys_that_fit(sizes, bytes_max=100) == (["a", "b"], ["c", "d"])
-    assert keys_that_fit(sizes, bytes_max=115) == (["a", "b", "c", "d"], [])
-    assert keys_that_fit(sizes, bytes_max=10) == ([], ["a", "b", "c", "d"])
+FAMILIES = (
+    ("cost", ("perf/*", "side/*", "_runtime")),
+    ("ic", ("ic/*", "train/*")),
+    ("budget", ("env_steps/*",)),
+)
+
+
+@pytest.mark.parametrize(
+    ("key", "family"),
+    [
+        ("perf/wall_s", "cost"),
+        ("_runtime", "cost"),
+        ("ic/success", "ic"),
+        ("train/curriculum_return", "ic"),
+        ("env_steps/total", "budget"),
+        ("_runtime_extra", None),  # a name is matched whole, a prefix up to its slash
+        ("icx/success", None),
+        ("step", None),
+    ],
+)
+def test_a_keys_family_is_decided_by_its_name_alone(key: str, family: str | None):
+    assert key_family(key, FAMILIES) == family
