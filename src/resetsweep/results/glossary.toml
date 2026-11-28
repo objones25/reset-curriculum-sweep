@@ -1,0 +1,1174 @@
+# Glossary for the sweep results dashboard and report. Read by resetsweep.results.glossary.
+#
+# One table per entry: [<kind>.<name>], kind in task, method, score, setting, metric, concept.
+# Fields: title, short (one line, at most 120 characters), explain (at most 120 words),
+# and optionally tests_for and source.
+#
+# Every entry is written from the code (src/resetsweep) and reset_curriculum_shortlist.md.
+# "The shortlist" below means that file. `source` holds only citations the shortlist makes,
+# each checked against its arXiv abstract page (id and title); tests/results/test_glossary.py
+# pins the checked titles. Concept entries for verdicts, evidence levels and status kinds use
+# the label the analysis prints as their title.
+
+# --- concepts: the experiment -------------------------------------------------------------------
+
+[concept.reset_curriculum]
+title = "Reset curriculum"
+short = "A rule for choosing the state each training episode starts from."
+explain = """
+In simulation an episode can start from any stored state, not only from the task's own
+start. A reset curriculum is a rule that picks those start states during training, for
+example states the agent has already visited, or states from which it succeeds about half
+the time. The policy is still judged only from the task's own start states. This sweep
+compares such rules under PPO with thousands of simulated environments running in
+parallel. The shortlist notes that most published evidence is about choosing levels, goals
+or demonstration frames; applying it to start states is this project's transfer.
+"""
+
+[concept.start_state]
+title = "Start state (IC)"
+short = "A simulator state an episode can begin from; the code and the shortlist call it an IC."
+explain = """
+A start state is a full simulator state: joint positions, joint velocities and any extra
+task state, such as the coin flip in `maze_coinflip`. IC stands for initial condition.
+Methods keep a set of them (a buffer, a table or a population) and restart environments
+from it. A state is accepted as a start only when it is finite, lies inside the task's
+start box (bounds on positions and velocities) and passes the task's validity check, for
+example not inside a maze wall.
+"""
+
+[concept.task_start]
+title = "Task start"
+short = "The task's own start distribution: where plain PPO starts and where every policy is evaluated."
+explain = """
+Each task defines its own start states, usually one pose plus small noise. `uniform`
+sends every reset there. Other methods send a share `p_task` of resets there and the rest
+to their own start states. Evaluation always uses a fixed set of task-start states, so a
+method cannot score well just by starting near the goal. One task differs:
+`maze_infeasible` trains from a mixed start distribution and is evaluated from the maze
+start only.
+"""
+
+[concept.sparse_reward]
+title = "Sparse reward"
+short = "Reward is paid only while the goal condition holds, so most early episodes return no signal."
+explain = """
+The sparse tasks pay 1 for each control step in which the success condition holds, minus a
+small action cost (`ramp_deceptive` has no action cost). Until some episode reaches the
+goal there is no positive reward to learn from. The shortlist's first finding is that
+scores computed from reward or success cannot tell start states apart during that phase:
+they are identical while every return is zero. That is its argument, not a measured result.
+The dense tasks instead pay a shaped reward at every step, such as height or negative
+distance to the goal.
+"""
+
+[concept.ppo]
+title = "PPO and parallel environments"
+short = "The learner: PPO, trained on thousands of simulated environments stepped together on one GPU."
+explain = """
+Every run trains one policy with Proximal Policy Optimization, an on-policy
+reinforcement-learning algorithm, on a batch of MuJoCo Warp environments stepped in
+lockstep. Each environment is reset by the run's reset method whenever its episode ends.
+One PPO configuration is used per task family. It was tuned once, before the sweep, by
+running `uniform` on the family's dense sibling task (the calibration compares two
+learning rates there), and is reused unchanged for every arm, so arms differ only in
+their reset method, score and settings.
+"""
+
+[concept.method]
+title = "Method"
+short = "The rule that builds and updates the set of start states and draws from it at each reset."
+explain = """
+Ten methods are registered. Two are controls (`uniform`, `point`). `visited`,
+`visited_count` and `buffer_scored` restart from states the training environments passed
+through. `own_success` restarts along the agent's own successful trajectories. `walk`,
+`ball` and `genetic` keep a population of start states and replace the weak ones with new
+candidates. `phased` chains `visited_count` and `own_success`. Some methods need a score,
+some accept none; the sweep only runs pairs the method declares it accepts.
+"""
+
+[concept.score]
+title = "Score"
+short = "A number per start state estimating how much there is to learn from starting there."
+explain = """
+A score ranks a method's start states. `buffer_scored` turns the ranking into sampling
+probabilities: by default the weight is (1/rank) to the power 10, so the top-ranked state
+gets about a thousand times the weight of the second, before the method mixes in its
+staleness and rehearsal terms. `walk`, `ball` and `genetic` use the ranking to decide
+which start states to keep and which to replace. A start state with too few outcomes is
+untrusted: it gets the median of the trusted scores and is not culled.
+"""
+
+[concept.control]
+title = "Control"
+short = "An arm that removes one ingredient, so a difference against it shows what that ingredient adds."
+explain = """
+The method controls are `uniform` (no curriculum: plain PPO) and `point` (one fixed start
+state, never updated). The score controls are `random` (a score with no information) and
+`inverted` (a score's ranking reversed). `uniform` and `point` run in every task group and
+are never pruned. `random` runs wherever the other scores of its method run. `inverted`
+is added only in the final round, for pairs that got there.
+"""
+
+[concept.arm]
+title = "Arm"
+short = "One cell of the sweep: a task with its settings, a method with its settings, and a score."
+explain = """
+An arm is written `task/method[settings]/score[settings]`, for example
+`maze_trap/walk[p_task=0.5]/slope[form=abs]`. A `-` means the method takes no score.
+Several seeds of one arm are repeats of the same experiment. The same arm keeps its label
+across rounds; only its step budget and number of seeds change.
+"""
+
+[concept.configuration]
+title = "Configuration"
+short = "An arm without its task: a method, its settings and a score. Used to compare across tasks."
+explain = """
+`walk[p_task=0.5]/slope[form=abs]` is a configuration. It can be an arm on many tasks.
+The "in general" results count, for each configuration, its verdicts over the task groups
+and average its normalised score over the groups where it reached the final round.
+"""
+
+[concept.task_group]
+title = "Task group"
+short = "A task together with its task settings; arms are ranked and compared only within one group."
+explain = """
+`maze` and `maze[lanes=5]` are different groups, and so are `maze_trap` at each
+`trap_scale`. Each group has its own `uniform` and `point` controls, its own ranking, its
+own normalised scale and its own family of statistical tests. Results from different
+groups are combined only through the normalised score.
+"""
+
+[concept.seed]
+title = "Seed"
+short = "One independent training run of an arm; conclusions rest on several seeds, never on one run."
+explain = """
+A seed fixes the random numbers of one run. Round 1 runs seed 0, round 2 seeds 0 to 2,
+and the final round seeds 0 to 4. A failed run is retried once with a new seed, the
+original plus 1000 (controls get up to three retries), so seeds of 1000 and above are
+retries. The sweep's design notes that batched GPU simulation is not reproducible from
+run to run, which is why it draws conclusions from several seeds.
+"""
+
+[concept.round]
+title = "Round (rung)"
+short = "A stage of the sweep: each round gives the surviving arms three times the steps and more seeds."
+explain = """
+The sweep is not a full grid. Round 1 runs every compatible pair once, with one seed. In
+each task group about the top third of non-control arms move on; the rest are pruned.
+Round 2 uses three times the step budget and up to 3 seeds, and adds `p_task` and task
+variants of the survivors. The final round uses nine times the first budget and up to 5
+seeds, and adds `inverted` controls and dense-task copies. Budgets differ between rounds,
+so numbers from different rounds are never averaged or ranked together. The code and the
+database number the rounds 0, 1 and 2 and call them rungs.
+"""
+
+[concept.pruning]
+title = "Pruning"
+short = "Stopping an arm early because it looked unlikely to win its task group."
+explain = """
+An arm is pruned in two ways. When a round finishes for a group, only the top third
+(rounded up) of its non-control arms are promoted and the others are pruned; round 1 ranks
+by AUC with tie-breaks for arms at zero, later rounds by an upper confidence bound. From
+round 2 on, an arm is also pruned as soon as its upper confidence bound falls below the
+group leader's lower bound. `uniform` and `point` are never pruned. A pruned arm was seen
+with few seeds and a short budget: it looked worse, which is not the same as being shown
+to be worse.
+"""
+
+[concept.env_steps]
+title = "Env steps charged"
+short = "Every simulator step an arm uses, including a method's extra rollouts, counts against its budget."
+explain = """
+A run stops when its step budget is used up. The count includes ordinary training steps
+and any extra simulation the method asks for, such as the random-action walks of `walk`.
+Evaluation steps are not charged. All curves and the AUC are plotted against this count,
+so a method that spends steps on extra rollouts has fewer left for training, and arms are
+compared at equal total simulation.
+"""
+
+[concept.common_seeds]
+title = "Common seed count (k)"
+short = "The number of seeds per side actually used when an arm is compared with `uniform`."
+explain = """
+In the final round every arm of a task group is scored on the same number of seeds: k, the
+fewest finished seeds any ranked arm of the group has, taking each arm's first k finished
+seeds in seed order. In earlier rounds each arm's own number uses all its finished seeds,
+and its comparison with `uniform` uses the smaller of the two counts. Failed seeds are
+counted and shown, not dropped silently.
+"""
+
+# --- concepts: verdicts, evidence, statuses -----------------------------------------------------
+
+[concept.verdict_better]
+title = "better"
+short = "The arm's AUC is higher than `uniform`'s and the corrected permutation test rejects."
+explain = """
+Given when at least 3 seeds per side are compared, the exact permutation test on the
+difference of mean AUC has a Benjamini-Hochberg adjusted p-value of at most 0.10, and the
+arm's mean is the higher one. It counts as a finding only at the final round with
+authoritative statuses; elsewhere it is shown as provisional.
+"""
+
+[concept.verdict_worse]
+title = "worse"
+short = "The arm's AUC is lower than `uniform`'s and the corrected permutation test rejects."
+explain = """
+The mirror image of "better": at least 3 seeds per side, a Benjamini-Hochberg adjusted
+p-value of at most 0.10, and the arm's mean AUC is the lower one. It counts as a finding
+only at the final round with authoritative statuses.
+"""
+
+[concept.verdict_no_clear_difference]
+title = "no clear difference"
+short = "The test was run and did not reject: the data cannot separate the arm from `uniform`."
+explain = """
+This is not evidence that the two are equal. With at most 5 seeds per side the smallest
+p-value the test can produce is 2/252, and the correction for testing many arms raises the
+bar further, so a real but moderate difference can easily land here.
+"""
+
+[concept.verdict_no_signal]
+title = "no signal"
+short = "Every compared seed of the arm and of `uniform` has an AUC of exactly 0."
+explain = """
+Neither side ever succeeded in evaluation, so there is nothing to compare. No test is
+run, the p-value is shown as 1, and the arm is left out of the group's multiple-comparison
+correction so it cannot dilute the arms that were tested. Needs at least 3 seeds per side.
+"""
+
+[concept.verdict_one_seed]
+title = "1 seed — no verdict"
+short = "Only one seed per side is available, so no test is possible."
+explain = """
+Round 1 runs one seed per arm, so every round-1 comparison gets this label. The numbers
+are shown for description only.
+"""
+
+[concept.verdict_too_few_seeds]
+title = "fewer than 3 seeds — no verdict"
+short = "Two seeds per side: the exact test could never reject, so none is run."
+explain = """
+With 2 values against 2 there are only 6 ways to split them, so the smallest possible
+two-sided p-value is 2/6, far above the 0.10 threshold. The comparison is shown without a
+verdict.
+"""
+
+[concept.verdict_not_tested]
+title = "not tested"
+short = "A paired comparison that had too few common seeds, or no partner, to be tested."
+explain = """
+Used in the paired tables: a score against `random` or `inverted`, one `p_task` or
+setting against another, and the dense-task check. A pair is tested only at a round where
+both arms have at least 3 common finished seeds; a dense-task row also needs a `uniform`
+in its group. Otherwise the row is shown with this label and a reason.
+"""
+
+[concept.verdict_doesnt_hurt]
+title = "doesn't hurt"
+short = "On a dense task, the whole 95% interval of (arm - uniform) lies at or above -0.05 AUC."
+explain = """
+The dense sanity tasks ask whether a curriculum harms learning where plain PPO already
+works. The 95% bootstrap interval of the difference in mean AUC between the arm and
+`uniform` is compared with a margin of -0.05, a threshold this project chose. If even the
+low end is at or above the margin, the arm "doesn't hurt".
+"""
+
+[concept.verdict_hurts]
+title = "hurts"
+short = "On a dense task, the whole 95% interval of (arm - uniform) lies below -0.05 AUC."
+explain = """
+The opposite of "doesn't hurt": even the high end of the 95% bootstrap interval of the
+difference in mean AUC is below the -0.05 margin.
+"""
+
+[concept.verdict_inconclusive]
+title = "inconclusive"
+short = "On a dense task, the 95% interval of (arm - uniform) straddles the -0.05 AUC margin."
+explain = """
+The interval of the difference in mean AUC contains the margin, so the data neither show
+that the arm hurts nor that it doesn't.
+"""
+
+[concept.evidence_claim]
+title = "claim"
+short = "Evidence level of the final round: up to 5 seeds per arm, the only basis for better or worse."
+explain = """
+Each result row carries the evidence level of the round its numbers come from. "claim" is
+the final round. A verdict there is stated as a finding only when the arm statuses are
+also authoritative.
+"""
+
+[concept.evidence_suggestive]
+title = "suggestive"
+short = "Evidence level of round 2: up to 3 seeds per arm."
+explain = """
+Round-2 results can show a direction but not settle it: with 3 seeds per side the smallest
+possible p-value of the test is 2/20 = 0.10, reached only when the two sets of seeds are
+completely separated.
+"""
+
+[concept.evidence_descriptive]
+title = "descriptive"
+short = "Evidence level of round 1: one seed per arm, shown to describe what was eliminated."
+explain = """
+A single run cannot separate a method's effect from seed-to-seed noise. Round-1 numbers
+say what the sweep saw when it decided which arms to keep, nothing more.
+"""
+
+[concept.statuses_authoritative]
+title = "authoritative"
+short = "Arm statuses were read from the sweep's own state files."
+explain = """
+The sweep records each arm as active, promoted, final, pruned or failed in its state
+files. When those files have been loaded, the final-round tables include only arms that
+were still live, exactly as the sweep's own report does, and final-round verdicts can be
+stated as findings.
+"""
+
+[concept.statuses_inferred]
+title = "inferred"
+short = "Arm statuses were guessed from the run records because the state files were not loaded yet."
+explain = """
+The run records alone show how far an arm got, not why it stopped: a run without a result
+may have failed, timed out or been stopped after its arm was pruned. Under inferred
+statuses the membership of the final-round tables and the common seed count can still
+change, so no verdict is stated as a finding.
+"""
+
+[concept.provisional]
+title = "Provisional"
+short = "A result that may still change: the sweep was unfinished or the arm statuses were inferred."
+explain = """
+A "better" or "worse" verdict is counted as provisional unless it comes from the final
+round under authoritative statuses. Results from a snapshot taken before the sweep ended
+are provisional as well, because later runs can add seeds and change rankings.
+"""
+
+# --- metrics ----------------------------------------------------------------------------------
+
+[metric.eval_success]
+title = "Eval success"
+short = "Share of fixed task-start states from which the current policy succeeds, measured during training."
+explain = """
+About 20 times per run, plus once before training, the policy is evaluated: it plays one
+full episode from each state of a fixed set of task-start states, the same set for every
+arm and seed, taking its mean action without exploration noise. An episode succeeds when
+the task's success condition holds for a set number of consecutive control steps (0.25 to
+0.5 seconds). Eval success is the share of episodes that succeed. Evaluation steps are not
+charged to the run.
+"""
+
+[metric.auc]
+title = "AUC"
+short = "Area under a run's eval-success curve over its step budget, from 0 to 1. Rewards learning early."
+explain = """
+The trapezoid area under eval success plotted against env steps charged to the run,
+divided by the run's step budget. A point logged past the budget is moved to the budget.
+0 means the policy never succeeded at any evaluation; 1 would mean full success from the
+first step. A run that learns earlier scores higher than one that reaches the same final
+success later, which is what a curriculum is meant to buy. AUC is the sweep's ranking
+metric and the headline number here. Values from different rounds are not comparable,
+because the budgets differ.
+"""
+
+[metric.final_success]
+title = "Final success"
+short = "Eval success at the last evaluation of a run."
+explain = """
+Shown next to AUC because the two can disagree: an arm can learn late and still end at
+high success, or learn early and end no higher than the others. It is one evaluation, so
+it is noisier than AUC, which averages over the whole run.
+"""
+
+[metric.reached_reward]
+title = "Reached reward"
+short = "Whether any evaluation episode of the run ever received a positive reward."
+explain = """
+Measured in evaluation, from task-start states, so start states near the goal do not
+count. The share of an arm's seeds that reached reward is reported next to its AUC: an
+AUC of 0 with no seed reaching reward means the policy never found the goal from the task
+start.
+"""
+
+[metric.steps_to_first_reward]
+title = "Steps to first reward"
+short = "Env steps charged at the first evaluation in which any episode received a positive reward."
+explain = """
+Empty when the run never reached reward in evaluation. It is resolved only to the spacing
+between evaluations, about a twentieth of the step budget. Round 1 uses it as a tie-break
+between arms whose AUC is zero.
+"""
+
+[metric.ever_succeeded_share]
+title = "Ever-succeeded share"
+short = "Share of a method's tracked start states that have had at least one successful episode."
+explain = """
+Read at the end of a run from the method's own bookkeeping, over the start states it holds
+at that moment. Not defined for `uniform`, `point` and `visited`, which track no outcomes
+per start state. A low share means the method is holding many start states from which no
+episode has succeeded, either because they are too hard so far or because success from
+them is impossible.
+"""
+
+[metric.iqm]
+title = "IQM"
+short = "Interquartile mean: the mean of the middle half of the seeds, less swayed by one odd run."
+explain = """
+Sort the seeds' values, drop the lowest and highest quarter (rounded down), and average
+the rest. With 5 seeds it is the mean of the middle 3 and with 4 the middle 2; with 3 or
+fewer nothing is dropped and it equals the plain mean. Because it can hide a single failed seed, the share of
+seeds that end at zero success is shown next to it.
+"""
+source = "arXiv:2108.13264 — Deep Reinforcement Learning at the Edge of the Statistical Precipice"
+
+[metric.bootstrap_ci]
+title = "Bootstrap CI"
+short = "A 95% interval for an arm's IQM, from resampling its seeds 2,000 times with replacement."
+explain = """
+The seeds are resampled with replacement, the IQM is recomputed each time, and the
+interval runs from the 2.5th to the 97.5th percentile of those values. It needs at least 2
+seeds. It is built from at most 5 values, so it is a rough range, not a precise one: it
+cannot be wider than the spread of the seeds that were run.
+"""
+source = "arXiv:2108.13264 — Deep Reinforcement Learning at the Edge of the Statistical Precipice"
+
+[metric.normalised_score]
+title = "Normalised score"
+short = "An arm's IQM AUC rescaled within its task group: `uniform` = 0, the group's best arm = 1."
+explain = """
+(arm - uniform) / (best - uniform), on IQM AUC, within one task group and one round.
+Negative means worse than `uniform`. It puts tasks of different difficulty on one scale so
+a configuration can be averaged across task groups. Two cautions. When the best arm is
+only slightly above `uniform` the scale stretches small gaps, so the raw difference is
+shown beside it. And the best arm is 1 by construction, having been picked from the same
+runs. A group has no normalised score when no arm beats `uniform` or when it has no
+`uniform` arm.
+"""
+
+[metric.raw_diff_vs_uniform]
+title = "Raw difference from uniform"
+short = "The arm's IQM AUC minus `uniform`'s IQM AUC in the same task group and round."
+explain = """
+In AUC units, so +0.10 means the area under the arm's success curve is larger by a tenth
+of the largest possible area. It is shown next to the normalised score, which can make a
+small raw gap look large.
+"""
+
+[metric.prob_improvement]
+title = "Probability of improvement"
+short = "Chance that a random seed of the arm beats a random seed of `uniform`; ties count half."
+explain = """
+Over every pairing of one of the arm's k AUC values with one of `uniform`'s: the share of
+pairs where the arm is higher, plus half the share of ties. 0.5 means no tendency either
+way; 1 means every seed of the arm beat every seed of `uniform`. It says how often the
+arm wins, not by how much.
+"""
+
+[metric.permutation_test]
+title = "Permutation test (p)"
+short = "Exact test of whether the arm's and `uniform`'s mean AUC differ more than relabelling would give."
+explain = """
+Pool the k values of the arm and the k of `uniform`, split them into two groups of k in
+every possible way, and count the share of splits whose difference of means is at least as
+large in size as the observed one. That share is the two-sided p-value. With 5 against 5
+there are 252 splits, so the smallest possible p is 2/252, about 0.008; with 3 against 3
+it is 2/20 = 0.10. The test is run only with at least 3 seeds per side.
+"""
+
+[metric.bh_fdr]
+title = "BH-adjusted p (FDR)"
+short = "The p-value after the Benjamini-Hochberg correction for testing many arms in one task group."
+explain = """
+Testing many arms against `uniform` makes some small p-values likely by chance. The
+Benjamini-Hochberg procedure adjusts each p-value for the number of tests in its family;
+it is designed to limit the expected share of false alarms among the comparisons flagged.
+A family is every tested arm of one task group at one round. A verdict of better or worse
+needs an adjusted p of at most 0.10. The correction is per task group, not across the
+whole sweep, so across many groups some flagged differences can still be chance.
+"""
+
+[metric.zero_final_share]
+title = "Seeds ending at zero"
+short = "Share of an arm's finished seeds whose final success is exactly 0."
+explain = """
+Reported next to the IQM because an interquartile mean can hide a seed that failed
+completely.
+"""
+source = "arXiv:2304.01315 — Empirical Design in Reinforcement Learning"
+
+# --- settings ---------------------------------------------------------------------------------
+
+[setting.p_task]
+title = "p_task"
+short = "Share of resets sent to the task's own start; the rest go to the method's start states."
+explain = """
+Each reset independently goes to the task start with probability `p_task`. At 1.0 a
+method behaves like `uniform`; at 0.0 it never trains from the task start, although it is
+still evaluated there. The default is 0.5, the share the shortlist takes from the cited
+paper. `visited` runs 0, 0.2, 0.5, 0.8 and 1.0 from round 1; other methods run 0.5, and
+0.2 and 0.8 are added for those that reach round 2. `uniform` and `point` have no
+`p_task`.
+"""
+source = "arXiv:2602.20809 — Regret-Guided Search Control for Efficient Learning in AlphaZero"
+
+[setting.order]
+title = "order"
+short = "For `own_success`: how a start state is chosen along the stored successful trajectories."
+explain = """
+`uniform` draws from every stored state of every stored trajectory. `frontier` keeps one
+position per trajectory, starting next to the reward; it moves one state further from the
+reward when at least 80% of the last 10 episodes from it succeeded and one state closer
+when at most 15% did. The sweep's `own_success` arms all use `uniform`; `frontier` is used
+only inside `phased`.
+"""
+source = "arXiv:2607.26417 — Per-Context Reverse Curricula for Sparse-Reward Reinforcement Learning"
+
+[setting.count]
+title = "count"
+short = "For `visited_count`: what is counted to decide that a start state is rarely visited."
+explain = """
+`neighbour`: the number of recently visited states within a fixed radius of the start
+state, on standardised state features. `lineage_depth`: how many restarts lie between the
+task start and the episode in which the state was visited; deeper states are preferred.
+`embedding`: the neighbour count, taken in the space of a small learned network trained so
+that consecutive states are close (`step_distance`). The shortlist marks lineage depth as
+its own untested idea, and notes that none of the three has been tested for choosing
+start states with PPO.
+"""
+
+[setting.form]
+title = "form"
+short = "Which variant of a score is computed; `success_band`, `slope` and `critic_loss` each have several."
+explain = """
+`success_band`: `sgs` or `pq`. `slope`: `signed`, `abs` or `fast_minus_slow`.
+`critic_loss`: `pos_value_loss`, `max_mc` or `abs_gae`. Each form is its own arm and is
+ranked separately. See the entry of the score for what each form computes.
+"""
+
+[setting.temperature]
+title = "temperature"
+short = "For `critic_value`: how sharply sampling concentrates on the highest-scored start states."
+explain = """
+Sampling probabilities are a softmax of the score divided by its largest possible value
+and by the temperature. The sweep uses 0.01. The code documents this as the cited paper's
+rule with beta = 1 / temperature, and the shortlist reports beta of 90 to 130 in that
+paper. Smaller values concentrate sampling more.
+"""
+source = "arXiv:2405.02481 — Proximal Curriculum with Task Correlations for Deep Reinforcement Learning"
+
+[setting.post_reward]
+title = "post_reward"
+short = "For `visit_count`: whether the score changes once the first reward has been seen."
+explain = """
+`count`: the score is always 1/sqrt(count + 1). `count_x_learnability`: after any
+training episode first reaches reward, that value is multiplied by p(1 - p) + 0.05, where
+p is the start state's recent success rate, so rarely visited states with mixed outcomes
+rank highest. The added 0.05 keeps the product above zero for states with no success yet.
+The shortlist proposes this combination itself; no paper tests it.
+"""
+
+[setting.inner]
+title = "inner"
+short = "For the `inverted` control: the name of the score whose ranking is reversed."
+explain = """
+`inverted[inner=slope,...]` is the `slope` score turned upside down. The inverted arm
+otherwise matches the arm it controls for: same task, method and method settings.
+"""
+
+[setting.inner_kw]
+title = "inner_kw"
+short = "For the `inverted` control: the settings of the score being reversed."
+explain = """
+For example `inner_kw={form=abs}` with `inner=slope` reverses `slope[form=abs]`. It holds
+exactly the score settings of the arm the control belongs to.
+"""
+
+[setting.lanes]
+title = "lanes"
+short = "For `maze`: the number of corridor lanes. More lanes make a longer path to the goal."
+explain = """
+The default maze has 3 lanes; the sweep adds a 5-lane variant for arms that reach round
+2. Episodes are lengthened in proportion to the shortest path. `maze[lanes=5]` is its own
+task group with its own `uniform` and `point` controls. The shortlist's reason for a size
+sweep is a result it reports from the cited paper, on discrete grids with a different
+learner.
+"""
+source = "arXiv:1803.10227 — Forward-Backward Reinforcement Learning"
+
+[setting.trap_scale]
+title = "trap_scale"
+short = "For `maze_trap`: scales the side of the inescapable pit. The sweep adds 0.5 and 2.0."
+explain = """
+The pit is a square of whole maze cells: 2 cells per side at the default scale 1.0, 1
+cell at 0.5 and 3 cells at 2.0 (the side is capped at 3). Each scale is its own task
+group. The variants run only for arms that reach round 2. In the sweep's arm space the
+variants are added to `maze_trap` only, not to `maze_trap_twin`.
+"""
+source = "arXiv:2609.17745 — REVERSAL-BENCH: A Reversibility Axis and Reset Oracle for Measuring the Reset-Free RL Cliff"
+
+# --- methods ----------------------------------------------------------------------------------
+
+[method.uniform]
+title = "uniform"
+short = "Control: every reset starts from the task's own start distribution. This is plain PPO."
+explain = """
+No curriculum. It is the baseline of every task group: its IQM AUC is the 0 of the
+normalised score and every other arm's verdict is a comparison with it. It runs in every
+group, is never pruned, and takes no score and no `p_task`.
+"""
+tests_for = """
+A difference from `uniform` is the effect of the reset curriculum on that task. An arm
+that is not better than `uniform` has shown no benefit there at this budget.
+"""
+
+[method.point]
+title = "point"
+short = "Control: every environment always restarts from one fixed start state, never updated."
+explain = """
+In the sweep the fixed state is the task's canonical start, a single start pose without
+the noise of the task-start distribution. It takes no score and no `p_task`, runs in every task
+group and is never pruned.
+"""
+tests_for = """
+A control with a set of start states that never adapts. A method that is no better than
+`point` gains nothing from building and updating its start states.
+"""
+
+[method.visited]
+title = "visited"
+short = "Restart from a uniformly drawn state that the training environments recently passed through."
+explain = """
+Every 8 steps each environment's current state is offered to a ring buffer of 65,536
+states; invalid states are rejected and the oldest are overwritten. At a reset, with
+probability `p_task` the episode starts at the task start, otherwise from a state drawn
+uniformly from the buffer. Until the buffer holds one state per environment every reset
+goes to the task start. It takes no score. The shortlist treats it as the reference every
+buffer method has to beat and identifies it with the cited paper's uniform-draw setting;
+the shortlist notes that paper uses discrete-action agents, not PPO.
+"""
+source = "arXiv:2301.12579 — Sample Efficient Deep Reinforcement Learning via Local Planning"
+
+[method.visited_count]
+title = "visited_count"
+short = "Restart from visited states, favouring those in rarely visited regions."
+explain = """
+Keeps the `visited` buffer plus a table of 1,024 start states copied from it. A reset
+(outside the `p_task` share) draws from the table with probability proportional to
+1/sqrt(count + 1), where the count comes from the `count` setting. After each PPO update,
+once the table is full, the 103 entries with the lowest draw probability are replaced by
+random buffer states. It takes only the `visit_count` score. The weight is the one the
+shortlist reports from the cited paper, where it weights cells by their visit count; the
+three counting rules here are this project's substitutes for a cell.
+"""
+source = "arXiv:2004.12919 — First return, then explore"
+
+[method.own_success]
+title = "own_success"
+short = "Restart from states along the agent's own first successful trajectories."
+explain = """
+When a training episode that began at the task start reaches reward, its states up to the
+first reward are stored as a trajectory; up to 16 are kept and never overwritten. From
+then on a reset outside the `p_task` share restarts from a stored state, chosen by the
+`order` setting and, if given, the `steps_to_reward` score. Before any success every reset
+goes to the task start, so the method does nothing. The cited papers restart along
+demonstrations; using the agent's own successes instead is the shortlist's proposal, which
+it marks as untested.
+"""
+source = "arXiv:1807.06919 — Backplay: \"Man muss immer umkehren\"; arXiv:1812.03381 — Learning Montezuma's Revenge from a Single Demonstration"
+
+[method.buffer_scored]
+title = "buffer_scored"
+short = "Restart from a table of visited states, sampled according to a score."
+explain = """
+Keeps the `visited` buffer plus a table of 1,024 start states copied from it. A reset
+outside the `p_task` share draws from the table with a probability that is 70% the
+score's own weighting and 30% a staleness term favouring entries not drawn recently; a
+further 10% goes to entries that succeeded before and now mostly fail. A score is trusted
+for an entry after 3 outcomes. After each PPO update the lowest-probability tenth of a
+full table is replaced by random buffer states. The mixing rule follows the cited paper,
+which replays game levels and replaces a level only if the new one scores higher; here a
+new state replaces unconditionally.
+"""
+source = "arXiv:2010.03934 — Prioritized Level Replay"
+
+[method.walk]
+title = "walk"
+short = "Keep a population of start states; replace low-scored ones by random-action walks from good ones."
+explain = """
+The population has one start state per 4 environments, which always restart from it
+(outside the `p_task` share), and begins as task-start draws. Every 20 PPO updates, among
+start states with a trusted score, the top 20% are kept and the rest replaced. Each
+replacement is the state reached after 20 control steps of random actions from a kept
+parent; better-ranked parents are chosen more often. Walk steps are charged to the budget.
+An invalid child is walked again, up to 8 times, then replaced by a task start. The
+shortlist reports that both cited papers grow start sets by random-action walks, the
+second from a known goal state; here walks start from the population itself.
+"""
+source = "arXiv:1707.05300 — Reverse Curriculum Generation for Reinforcement Learning; arXiv:2610.03395 — Bidirectional Voronoi-biased Exploration Curriculum for Reinforcement Learning"
+
+[method.ball]
+title = "ball"
+short = "Keep a population of start states; replace low-scored ones by points near good ones."
+explain = """
+Same population as `walk`. Every 20 PPO updates, if the trusted scores differ enough
+(relative spread of at least 0.1), the top 20% are kept and the rest replaced. A
+replacement is drawn uniformly inside a ball around a kept parent, in start-box
+coordinates scaled to 0-1 over positions and velocities; the radius runs from 0.02 for
+the best parent to 0.3 for the worst kept one. The new point was never visited by the
+agent, so it must lie in the start box and pass the task's validity check; it is redrawn
+up to 8 times, then replaced by a task start. The optional hold-rollout screening is off
+in the sweep. The definition is this project's own.
+"""
+
+[method.genetic]
+title = "genetic"
+short = "Keep a population of start states; replace the worst fifth by mutated copies of the best fifth."
+explain = """
+Same population as `walk`. Every 20 PPO updates, if the trusted scores differ enough
+(relative spread of at least 0.1), the bottom 20% of trusted start states are replaced by
+children of the top 20%. A child is its parent plus Gaussian noise in start-box
+coordinates scaled to 0-1; the noise scale runs from 0.02 for the best parent to 0.3 for
+the weakest. Parents in the weaker half of that pool try 4 mutations and keep the valid
+one farthest from its 5 nearest neighbours in the population. Children are not visited
+states and pass the same validity checks as in `ball`. The definition is this project's
+own.
+"""
+
+[method.phased]
+title = "phased"
+short = "`visited_count` until the first reward is seen, then `own_success` for the rest of the run."
+explain = """
+Before any training episode reaches reward, resets follow `visited_count` with the
+neighbour count. At the first rewarded episode the method switches for good to
+`own_success` with the `frontier` order and a p(1 - p) success-band score over the stored
+trajectory states; the rewarded trajectory is captured even though `visited_count` chose
+its start. It builds both scores itself, so the arm has no score. This is the shortlist's
+"suggested build", which it labels its own proposal: it states that nothing in the papers
+shows the combination works.
+"""
+
+# --- scores -----------------------------------------------------------------------------------
+
+[score.success_band]
+title = "success_band"
+short = "High for start states whose recent success rate is intermediate: neither solved nor hopeless."
+explain = """
+p is the start state's success rate over its last 100 episodes. Form `pq` scores p(1 - p),
+highest at p = 0.5. Form `sgs` uses the cited paper's weight (p + eps)^0.5 x (1 - p +
+eps)^0.5, with its target success rate of 0.5, and samples by a softmax with temperature
+2 instead of by rank. Both forms are the same for every start state until one of them
+has a success. The shortlist suspects a weakness, which `maze_coinflip` is built to
+test: a start state whose outcome is pure chance keeps looking worth training on.
+"""
+source = "arXiv:2610.12465 — A Balanced Data Diet: Addressing the Exploration Bottleneck in Mega-Scale RL for Robot Control"
+
+[score.visit_count]
+title = "visit_count"
+short = "High for rarely visited start states: 1/sqrt(count + 1)."
+explain = """
+Used only by `visited_count`, which supplies the count (see the `count` setting). It
+needs no reward, so unlike the success-based scores it differs between start states
+before the first reward. With `post_reward=count_x_learnability` it is multiplied by a
+success-band term once reward has been seen. The 1/sqrt(count + 1) weight is the one the
+shortlist reports from the cited paper.
+"""
+source = "arXiv:2004.12919 — First return, then explore"
+
+[score.slope]
+title = "slope"
+short = "Learning progress: high for start states whose recent outcomes are changing."
+explain = """
+`signed`: the least-squares slope of episode return over the start state's last 20
+episodes, so improving states rank highest. `abs`: its absolute value, so states getting
+worse also rank high. `fast_minus_slow`: a fast-moving average of success minus a
+slow-moving one (rates 0.1 and 0.01 per episode). A start state needs 2 outcomes to be
+trusted. The shortlist takes the absolute form from the first cited paper and the
+fast-minus-slow form from the second.
+"""
+source = "arXiv:1707.00183 — Teacher-Student Curriculum Learning; arXiv:2106.14876 — Multi-task curriculum learning in a complex, visual, hard-exploration domain: Minecraft"
+
+[score.critic_loss]
+title = "critic_loss"
+short = "High for start states where PPO's value estimates were most wrong in the last rollout."
+explain = """
+Computed from data PPO already has, over the rollout steps of episodes begun at the start
+state. `pos_value_loss`: the mean of the positive part of the advantage estimate (GAE).
+`max_mc`: the highest return seen from that start state minus the mean value estimate.
+`abs_gae`: the mean absolute advantage. Each rollout overwrites the score of the start
+states it used. The code takes the definitions of the first two from the cited paper. The
+shortlist calls the evidence for these scores conflicting and treats them as a cheap
+experiment, not a recommendation.
+"""
+source = "arXiv:2408.15099 — No Regrets: Investigating and Improving Regret Approximations for Curriculum Discovery"
+
+[score.critic_value]
+title = "critic_value"
+short = "High where the critic values the start state at about half the best possible return."
+explain = """
+V x (Vmax - V), where V is PPO's value estimate at the start state and Vmax is the
+discounted return of an episode paid the largest reward at every step. It is largest at V
+= Vmax / 2. Sampling is a softmax with the `temperature` setting, not by rank. The sweep
+never runs it on the dense tasks: the `arm_dense` and `claw` rewards are mostly negative,
+where the formula loses its meaning. The shortlist identifies the formula as an ablation in the cited paper.
+"""
+source = "arXiv:2405.02481 — Proximal Curriculum with Task Correlations for Deep Reinforcement Learning"
+
+[score.steps_to_reward]
+title = "steps_to_reward"
+short = "Ranks stored trajectory states by how few steps they are from the reward; closest first."
+explain = """
+Used only with `own_success`. Each stored state is tagged with the number of steps from
+it to the first reward on its trajectory, and the score is minus that number. With the
+default rank weighting almost every draw lands on the states nearest the reward, so
+`own_success` with this score is close to "restart next to the reward". The shortlist
+proposes it as an ordering that needs no distance between states, noting that the cited
+paper orders by step index along a demonstration.
+"""
+source = "arXiv:1807.06919 — Backplay: \"Man muss immer umkehren\""
+
+[score.success_classifier]
+title = "success_classifier"
+short = "A small network predicts each start state's success rate; high where the prediction is 0.3 to 0.7."
+explain = """
+The network is trained each PPO update on the state features and recorded success rates
+of the method's start states. The score is 1 where the predicted probability is between
+0.3 and 0.7 and falls linearly to 0 outside. Until some start state has a success it is
+the same for all. Unlike per-state counters it can score a start state with no episodes
+yet. The band is the range the shortlist reports from the cited paper; the linear falloff
+and training on per-start-state success rates are this project's choices. Training the
+network costs extra wall-clock time.
+"""
+source = "arXiv:2311.09195 — Self-Supervised Curriculum Generation for Autonomous Reinforcement Learning without Task-Specific Knowledge"
+
+[score.rnd]
+title = "rnd"
+short = "Novelty: high for start states unlike those training has recently started from."
+explain = """
+Random network distillation. A fixed random network maps state features to a vector, and
+a second network is trained to predict that vector for the start states used in each
+rollout. The score is the prediction error, which stays high for start states unlike the
+ones already used. It needs no reward, so it differs between start states before the
+first reward. Training the network costs extra wall-clock time. No citation is given:
+the shortlist cites no paper for the technique itself, and the code marks its reference
+as unverified.
+"""
+
+[score.step_distance]
+title = "step_distance"
+short = "Not a ranking score: a learned embedding in which states a few steps apart lie close together."
+explain = """
+A small network trained on pairs of consecutive visited states to place them close
+together while pushing other pairs apart up to a margin. `visited_count` with
+`count=embedding` counts neighbours in this space instead of in raw state features. It is
+registered with the scores but never paired with a method as one; as a score it returns
+the same value for every start state. The idea follows the cited paper; the code states
+that it uses a simpler margin loss than that paper's objective and does not learn graded
+distances beyond the margin.
+"""
+source = "arXiv:2407.08464 — TLDR: Unsupervised Goal-Conditioned RL via Temporal Distance-Aware Representations"
+
+[score.random]
+title = "random"
+short = "Control: each start state gets a random number as its score."
+explain = """
+The number is drawn uniformly once per start state and kept until that start state is
+replaced. Everything else about the method is unchanged: the same buffer or population,
+the same sampling and replacement rules. It runs with every method that takes a general
+score (`buffer_scored`, `walk`, `ball`, `genetic`).
+"""
+tests_for = """
+Whether the score matters. If a method does as well with `random` as with a real score,
+its result comes from the method's set of start states, not from the score.
+"""
+
+[score.inverted]
+title = "inverted"
+short = "Control: another score with its ranking reversed, so the least promising start states rank first."
+explain = """
+The score is the largest value of the inner score minus that score, so the order is
+reversed and nothing else changes. Which score is reversed is given by `inner` and
+`inner_kw`. It is added only in the final round, for scored pairs that reached it, so the
+control is run only where a comparison will be made.
+"""
+tests_for = """
+Whether the direction of a score matters. If the reversed score does as well as the
+score itself, the score's ranking is not what produces the result.
+"""
+
+# --- tasks ------------------------------------------------------------------------------------
+
+[task.maze]
+title = "maze"
+short = "A point mass must cross a walled serpentine maze to a goal cell; reward only at the goal."
+explain = """
+The point is pushed by a bounded force in x and y and starts at the near end of the first
+of 3 lanes (each 8 cells long, 0.4 m wide); the goal is the far end of the last lane.
+Reward is 1 per step in the goal cell minus a small action cost. Success means staying in
+the goal cell for 0.5 s. Episodes last twice the time needed to walk the shortest path at
+1 m/s. The `lanes` setting makes the maze longer.
+"""
+tests_for = """
+Whether a method can find a sparse reward at the end of a long path, in a space where two
+states close in a straight line can be far apart along the corridor.
+"""
+
+[task.maze_narrow]
+title = "maze_narrow"
+short = "The maze with much narrower corridors: three vertical lanes in an N shape, 0.15 m wide."
+explain = """
+Same point mass, reward and success rule as `maze`, with passages 0.15 m wide instead of
+0.4 m and the lanes running up, down, up. The shortlist adds it as "the harder maze",
+after a narrow-passage maze in the cited paper.
+"""
+tests_for = """
+The maze problem at a harder setting: the same sparse-reward search with narrower
+passages.
+"""
+source = "arXiv:2610.03395 — Bidirectional Voronoi-biased Exploration Curriculum for Reinforcement Learning"
+
+[task.maze_trap]
+title = "maze_trap"
+short = "The maze with a pit in the first lane that the point can enter but never leave."
+explain = """
+Lanes are 5 cells wide, with a square pit in the middle of the first lane that the point
+can steer around. Inside the pit a 6 N pull toward its centre and strong drag overpower
+the 4 N motors, so a point that enters stays. The pit state can be reached and stored, so
+methods that restart from visited states can collect start states inside it, from which
+no episode can succeed. `trap_scale` changes the pit's size. The shortlist takes the
+design, an irreversible region scaled by a parameter with a reversible twin, from the
+cited paper.
+"""
+tests_for = """
+Whether a method wastes resets on states that are reachable but hopeless. Read it against
+`maze_trap_twin`: a gap between the two is the cost of the pit being inescapable.
+"""
+source = "arXiv:2609.17745 — REVERSAL-BENCH: A Reversibility Axis and Reset Oracle for Measuring the Reset-Free RL Cliff"
+
+[task.maze_trap_twin]
+title = "maze_trap_twin"
+short = "The same maze and pit as `maze_trap`, but the pit's pull is weak enough to climb out of."
+explain = """
+Identical walls, pit position and drag; the pull is 2 N instead of 6 N, which the 4 N
+motors beat. A point that enters the pit is slowed but can leave.
+"""
+tests_for = """
+The control for `maze_trap`. A method that does as badly here as on the trap is hurt by
+the layout, not by irreversibility.
+"""
+source = "arXiv:2609.17745 — REVERSAL-BENCH: A Reversibility Axis and Reset Oracle for Measuring the Reset-Free RL Cliff"
+
+[task.maze_infeasible]
+title = "maze_infeasible"
+short = "The maze where about a tenth of the task's own start states are sealed off from the goal."
+explain = """
+The task-start distribution is a mix: 90% of starts lie within 4 cells of the goal (easy),
+0.01% at the normal maze start (hard but possible), and 9.99% in sealed one-cell pockets
+with no path to the goal. Evaluation uses only the normal maze start. So `uniform` and
+every `p_task` share train from this mix, and no policy can succeed from a pocket. The
+shortlist takes the 90 / 0.01 / 9.99 split from the cited paper.
+"""
+tests_for = """
+Whether a method keeps spending resets on start states that can never succeed. The
+shortlist's point: a success-based score reads zero both for impossible states and for
+states not solved yet.
+"""
+source = "arXiv:2602.15817 — Solving Parameter-Robust Avoid Problems with Unknown Feasibility using Reinforcement Learning"
+
+[task.maze_coinflip]
+title = "maze_coinflip"
+short = "The maze with a block of cells where an episode starting there succeeds or fails by coin flip."
+explain = """
+A row of 4 cells in the second lane is the block. An episode that starts inside it
+succeeds or fails by a fair coin drawn at the reset, whatever the policy does; every
+other episode succeeds by reaching the goal. The task's own start is outside the block,
+so only methods that restart from visited or generated states can start there. The
+shortlist proposes the task itself, modelled on test levels in the cited paper where a
+regret score stays high and cannot be reduced.
+"""
+tests_for = """
+Whether a score is drawn to noise: start states in the block show about 50% success for
+ever, which a success-band score rates as most worth training on, though nothing can be
+learned there.
+"""
+source = "arXiv:2402.12284 — Refining Minimax Regret for Unsupervised Environment Design"
+
+[task.maze_dense]
+title = "maze_dense"
+short = "The maze with a shaped reward: minus the remaining path distance to the goal at every step."
+explain = """
+Reward is minus the path distance to the goal, as a fraction of the start-to-goal path,
+minus the action cost. It is the maze family's dense sibling: PPO settings for all maze
+tasks were tuned here with `uniform` and then reused unchanged. It is not one of the
+sweep's ranked tasks.
+"""
+tests_for = """
+Nothing about curricula. It exists so PPO could be tuned on a maze where plain PPO gets a
+learning signal.
+"""
+
+[task.pendulum_sparse]
+title = "pendulum_sparse"
+short = "Swing a weak-motored pendulum upright and hold it there; reward only while upright."
+explain = """
+A single hinged link starts hanging down. The motor's torque is about 41% of what gravity
+exerts at its peak, so the link cannot be pushed up directly and must be swung back and
+forth to gain energy. Reward is 1 per step within 0.2 rad of upright, minus a small
+action cost; success is holding that for 0.5 s within a 5 s episode. The reward form, a
+success indicator plus small penalties, is the one the shortlist takes from the cited
+paper.
+"""
+tests_for = """
+Sparse reward on unstable dynamics: the rewarded state is hard to reach and hard to hold.
+The shortlist singles this kind of system out for `walk`, citing a claim that random
+actions tend to carry an unstable system far from a good state.
+"""
+source = "arXiv:2610.12465 — A Balanced Data Diet: Addressing the Exploration Bottleneck in Mega-Scale RL for Robot Control"
+
+[task.pendulum_dense]
+title = "pendulum_dense"
+short = "The same pendulum with a shaped reward: its height at every step."
+explain = """
+Reward runs from 0 hanging to 1 upright, minus a small action cost; the success rule is
+that of `pendulum_sparse`. It is one of three dense sanity tasks, which only finalists and
+the controls run, in the final round. It is also the dense sibling on which PPO was tuned
+for the pendulum tasks.
+"""
+tests_for = """
+Sanity: a reset curriculum should not hurt on a task plain PPO already learns. The
+shortlist adds that a gain on a dense task may come from easier starts, not from better
+learning.
+"""
+
+[task.cartpole_swingup_sparse]
+title = "cartpole_swingup_sparse"
+short = "Swing a pole up on a cart with a weak motor and hold it near the rail's centre; sparse reward."
+explain = """
+A cart slides on a rail 4 m long with a freely hinged pole that starts hanging down. The
+cart's motor is too weak to lift the pole directly, so the cart must move back and forth
+to pump energy. Reward is 1 per step while the pole is within 0.2 rad of upright and the
+cart within 0.5 m of the centre, minus a small action cost; success is holding that for
+0.5 s within a 7.5 s episode.
+"""
+tests_for = """
+Sparse reward on unstable dynamics with a second requirement, keeping the cart centred,
+on top of the swing-up.
+"""
+source = "arXiv:2610.12465 — A Balanced Data Diet: Addressing the Exploration Bottleneck in Mega-Scale RL for Robot Control"
+
+[task.cartpole_swingup_dense]
+title = "cartpole_swingup_dense"
+short = "The same cart-pole with a shaped reward: pole height minus a penalty for leaving the centre."
+explain = """
+Reward is the pole's height (0 hanging, 1 upright) minus a penalty that grows with the
+cart's distance from the centre, minus a small action cost. It is the dense sibling on
+which PPO was tuned for the cart-pole task, and not one of the sweep's ranked tasks.
+"""
+tests_for = """
+Nothing about curricula. It exists so PPO could be tuned where plain PPO gets a learning
+signal.
+"""
+
+[task.acrobot_swingup_sparse]
+title = "acrobot_swingup_sparse"
+short = "Swing a two-link arm, driven only at the elbow, until its tip is high above the pivot."
+explain = """
+Two links hang from a fixed pivot; only the joint between them has a motor, and it is too
+weak to lift the second link against gravity. The arm must swing to gain energy. Reward
+is 1 per step while the tip is more than 0.75 m above the pivot (the most it can reach is
+1.0 m), minus a small action cost; success is holding that for 0.5 s within a 10 s
+episode.
+"""
+tests_for = """
+Sparse reward on unstable dynamics where the system is under-actuated: one motor for two
+joints.
+"""
+source = "arXiv:2610.12465 — A Balanced Data Diet: Addressing the Exploration Bottleneck in Mega-Scale RL for Robot Control"
+
+[task.acrobot_swingup_dense]
+title = "acrobot_swingup_dense"
+short = "The same two-link arm with a shaped reward: the height of its tip at every step."
+explain = """
+Reward is the tip's height, scaled from 0 hanging to 1 straight up, minus a small action
+cost. It is the dense sibling on which PPO was tuned for the acrobot task, and not one of
+the sweep's ranked tasks.
+"""
+tests_for = """
+Nothing about curricula. It exists so PPO could be tuned where plain PPO gets a learning
+signal.
+"""
+
+[task.arm_sparse]
+title = "arm_sparse"
+short = "A planar three-link arm must push a puck into a small goal disc; reward only when it is there."
+explain = """
+The arm and puck move in a flat plane; the arm can only shove the puck, not grasp it. The
+puck starts between the arm's base and the goal. Reward is 1 per step while the puck's centre is
+within 0.06 m of the goal, minus a small action cost; success is holding that for 0.25 s
+within a 5 s episode. Making it a push task instead of pick-and-place was this project's
+choice, to avoid fragile grasp contacts.
+"""
+tests_for = """
+Sparse reward in a manipulation task with contact: the agent must first reach the puck
+and then move it, with no reward for either step alone.
+"""
+source = "arXiv:2610.12465 — A Balanced Data Diet: Addressing the Exploration Bottleneck in Mega-Scale RL for Robot Control"
+
+[task.arm_dense]
+title = "arm_dense"
+short = "The same push task with a shaped reward: hand-to-puck and puck-to-goal distances at every step."
+explain = """
+Reward is minus the sum of the two distances, plus 1 while the puck is in the goal, minus
+a small action cost. It is one of three dense sanity tasks, which only finalists and the
+controls run, in the final round, and the dense sibling on which PPO was tuned for the arm
+tasks. The `critic_value` score is not run here.
+"""
+tests_for = """
+Sanity: a reset curriculum should not hurt on a task plain PPO already learns.
+"""
+
+[task.claw]
+title = "claw"
+short = "A planar two-finger gripper must turn a hinged disc to a target angle; shaped reward."
+explain = """
+The fingers can turn the disc only through friction, by pressing on its rim and dragging.
+Reward is minus the gripper's distance to the disc and minus twice the disc's angle
+error, plus 1 inside the goal band of 0.15 rad, minus a small action cost. Success is
+holding the goal angle for 0.25 s within a 5 s episode. It is one of three dense sanity
+tasks, which only finalists and the controls run, in the final round. The `critic_value`
+score is not run here.
+"""
+tests_for = """
+Sanity: a reset curriculum should not hurt on a task plain PPO already learns.
+"""
+
+[task.ramp_deceptive]
+title = "ramp_deceptive"
+short = "A weak cart in a valley must first back up the near slope to gain speed for the far, higher one."
+explain = """
+The cart starts at the valley bottom. Its 3 N motor can climb the gentle near slope but
+not the steep far slope, where gravity pulls back with about 4.2 N. The goal is the
+plateau on top of the far slope, so the cart has to drive away from the goal first and
+come back with momentum. Reward is 1 per step on the plateau, with no action cost; success
+is staying there 0.5 s within a 10 s episode. The shortlist models it on the Car-Ramp
+task of the cited paper.
+"""
+tests_for = """
+A task where heading straight for the goal fails. The shortlist's question: whether a
+method that restarts past the deceptive part can solve what plain PPO from the task start
+does not.
+"""
+source = "arXiv:2410.23208 — Kinetix: Investigating the Training of General Agents through Open-Ended Physics-Based Control Tasks"
+
+[task.ramp_dense]
+title = "ramp_dense"
+short = "The same valley with a shaped reward: the cart's height at every step."
+explain = """
+Height rewards climbing the near slope, whose top is lower than the goal plateau, so the
+shaped reward has a local optimum on the wrong side. It is the dense sibling on which PPO
+was tuned for the ramp task, and not one of the sweep's ranked tasks.
+"""
+tests_for = """
+Nothing about curricula. It exists so PPO could be tuned where plain PPO gets a learning
+signal.
+"""
