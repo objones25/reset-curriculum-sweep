@@ -125,6 +125,9 @@ def test_cli_analyse_exits_1_and_prints_a_cross_check_mismatch(
 
     db = tmp_path / "s.sqlite"
     assert cli.main(["ingest", "--db", str(db)]) == 0
+    _mark_authoritative(
+        db
+    )  # a report is only checked against an authoritative analysis
     state = SweepState(
         rung_budgets=(),
         arm_status={},
@@ -138,6 +141,19 @@ def test_cli_analyse_exits_1_and_prints_a_cross_check_mismatch(
     code = cli.main(["analyse", "--db", str(db), "--state-dir", str(tmp_path / "st")])
     assert code == 1
     assert "cross_check" in capsys.readouterr().out
+
+
+def _mark_authoritative(db: Path) -> None:
+    """What applying a state that knows every W&B run leaves in the database."""
+    with closing(connect(db)) as conn:
+        conn.execute(
+            "INSERT INTO state_arms (arm_id, arm_label, status, rung) "
+            "SELECT arm_id, arm_label, 'final', (SELECT MAX(round) FROM runs AS r "
+            "WHERE r.arm_label = runs.arm_label) FROM runs WHERE kind = 'sweep' "
+            "GROUP BY arm_id"
+        )
+        conn.execute("UPDATE snapshot SET statuses_authoritative = 1")
+        conn.commit()
 
 
 # --- fix round 1 ------------------------------------------------------------------------------
@@ -178,6 +194,12 @@ def test_cli_ingest_applies_the_state_dir_and_logs_counts_only(
     assert _authoritative_flag(db)
     assert "runs_updated=" in caplog.text
     assert "examples" not in caplog.text
+    # The fixture's W&B runs are not the state's: every one is reported as unmatched.
+    assert "wandb_runs_without_state_result=3" in caplog.text
+    assert any(
+        r.levelno == logging.WARNING and "keep their inferred status" in r.getMessage()
+        for r in caplog.records
+    )
     assert cli.main(["ingest", "--db", str(db)]) == 0  # no results/state/ here
     assert not _authoritative_flag(db)
 
@@ -342,3 +364,95 @@ def test_report_table_captions_say_which_snapshot_they_come_from(
         assert "sweep finished: no" in caption
         assert "statuses: inferred" in caption
         assert "matches the sweep's own report: not checked" in caption
+
+
+# --- final-review fix wave, theme D -------------------------------------------------------------
+
+
+def test_analyse_refuses_state_files_that_were_not_applied(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db, state_dir = tmp_path / "s.sqlite", _write_state(tmp_path / "st")
+    (state_dir / "report.json").write_text(
+        json.dumps({"rank_rung": 2, "groups": []}), encoding="utf-8"
+    )
+    assert cli.main(["ingest", "--db", str(db)]) == 0  # no state dir: statuses inferred
+    assert not _authoritative_flag(db)
+    capsys.readouterr()
+    assert cli.main(["analyse", "--db", str(db), "--state-dir", str(state_dir)]) == 1
+    out = capsys.readouterr()
+    assert (
+        "state files found but not applied: run `sweep-results ingest` first" in out.err
+    )
+    assert "cross_check" not in out.out  # an inferred analysis is not cross-checked
+    with closing(connect(db)) as conn:
+        assert read_result_tables(conn) == {}
+    # Without the state dir the inferred analysis runs as before.
+    assert cli.main(["analyse", "--db", str(db)]) == 0
+
+
+def test_analyse_refuses_the_default_state_dir_too(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "s.sqlite"
+    assert cli.main(["ingest", "--db", str(db)]) == 0
+    _write_state(tmp_path / "results" / "state")  # copied in after the ingest
+    assert cli.main(["analyse", "--db", str(db)]) == 1
+    assert "state files found but not applied" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("kind", ["comm", "connection", "timeout"])
+def test_a_wandb_outage_is_one_line_and_exit_1(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import requests
+    from wandb.errors import CommError
+
+    errors: dict[str, Exception] = {
+        "comm": CommError(f"HTTP 503 from the server\nkey {SENTINEL} rejected"),
+        "connection": requests.exceptions.ConnectionError(f"refused ({SENTINEL})"),
+        "timeout": TimeoutError(f"read timed out for {SENTINEL}"),
+    }
+
+    def down(*args: Any, **kwargs: Any) -> None:
+        raise errors[kind]
+
+    monkeypatch.setattr(cli, "ingest", down)
+    caplog.set_level(logging.DEBUG)
+    assert cli.main(["ingest", "--db", str(tmp_path / "s.sqlite")]) == 1
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert len(out.err.strip().splitlines()) == 1
+    assert out.err.startswith("sweep-results ingest: W&B could not be reached")
+    assert type(errors[kind]).__name__ in out.err
+    assert "Traceback" not in out.err
+    assert SENTINEL not in out.err + caplog.text
+    assert "***" in out.err
+
+
+def test_an_error_that_is_not_an_outage_still_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise KeyError("a bug, not an outage")
+
+    monkeypatch.setattr(cli, "ingest", broken)
+    with pytest.raises(KeyError):
+        cli.main(["ingest", "--db", str(tmp_path / "s.sqlite")])
+
+
+def test_requests_is_a_declared_pinned_dependency() -> None:
+    """`wandb_source` imports requests itself, so the project must declare it."""
+    import tomllib
+    from importlib.metadata import version
+
+    root = Path(cli.__file__).resolve().parents[3]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    declared = [
+        d for d in project["project"]["dependencies"] if d.startswith("requests")
+    ]
+    assert declared == [f"requests=={version('requests')}"]

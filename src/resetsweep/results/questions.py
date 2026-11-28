@@ -850,7 +850,10 @@ def analyse(
         for r in _ROUNDS
     }
     final = boards[FINAL_ROUND]
-    diagnostic = diagnostics(rows, runs)
+    # The runs behind the statistics: one per seed (`arm_rounds` sets duplicates aside).
+    # Cost below counts every run, duplicates included: they were paid for.
+    counted = {wandb_id for row in rows for wandb_id in row["wandb_ids"]}
+    diagnostic = diagnostics(rows, [r for r in runs if r.wandb_id in counted])
     costs = cost(runs, snapshot, read_progress(conn))
     tag = (
         "statuses "

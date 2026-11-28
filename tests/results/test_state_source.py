@@ -304,3 +304,30 @@ def test_genuinely_torn_last_line_is_still_skipped(
         state = load_state(state_dir)
     assert len(state.run_status) == len(good.splitlines())
     assert "torn" in caplog.text
+
+
+# --- final-review fix wave, theme D -------------------------------------------------------------
+
+
+def test_wandb_runs_without_a_state_result_are_counted(
+    state_dir: Path, tmp_path: Path
+) -> None:
+    """Under authoritative statuses a sweep run the state never reported keeps its inferred
+    status: that is counted, with examples, never passed over."""
+    state = load_state(state_dir)
+    conn = _db_with_runs(tmp_path, state)
+    summary = apply_state(conn, state)
+    # `_db_with_runs` adds three ladder runs (arm ids L0-L2, seed 99) the state does not know.
+    assert summary.wandb_runs_without_state_result == 3
+    assert summary.wandb_runs_without_state_result_examples == (
+        ("L0", 99),
+        ("L1", 99),
+        ("L2", 99),
+    )
+    assert summary.state_runs_without_wandb_run == 0
+    left = {
+        r.status_source
+        for r in read_runs(conn)
+        if (r.arm_id, r.seed) not in state.run_status
+    }
+    assert left == {"inferred"}

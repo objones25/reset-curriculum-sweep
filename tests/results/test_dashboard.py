@@ -1044,3 +1044,46 @@ def test_the_page_never_says_best_arm_where_one_seed_may_decide():
     assert "Best arm" not in headers
     assert headers.count("Leading arm") == 3
     assert "best arm" not in APP.lower().replace("hasbestarm", "")
+
+
+# --- final-review fix wave, theme D -------------------------------------------------------------
+
+
+def test_duplicate_runs_are_counted_exported_and_shown(tmp_path: Path):
+    import dataclasses
+
+    runs = _small_runs()
+    target = next(
+        r
+        for r in runs
+        if r.arm_label == "maze/walk[p_task=0.5]/rnd" and r.round == 2 and r.seed == 0
+    )
+    relaunch = dataclasses.replace(
+        target,
+        wandb_id="relaunched",
+        created_at="2026-11-27T00:00:00Z",
+        auc=0.75,
+        final_success=0.75,
+        summary_json=json.dumps({"ic/sampling_entropy": 9.0}),
+    )
+    conn = _database(tmp_path / "d.sqlite", [*runs, relaunch])
+    export_datasets(conn, tmp_path / "out")
+    docs = {i: _load(tmp_path / "out" / f"{i}.json") for i in DATASET_IDS}
+    arm = one_row(docs["arm_rounds"]["rows"], arm=target.arm_label, round=2)
+    assert arm["duplicate_runs"] == 1
+    assert json.loads(arm["duplicate_wandb_ids"]) == [target.wandb_id]
+    assert json.loads(arm["aucs_ok"])[0] == 0.75  # the later run is the one counted
+    (snapshot,) = docs["snapshot"]["rows"]
+    assert snapshot["duplicate_runs"] == 1
+    assert snapshot["runs_sweep"] == len(runs) + 1  # every run is still listed
+    # The curve is over the runs the statistics use, never both runs of one seed.
+    curve = one_row(docs["curves"]["rows"], arm=target.arm_label, round=2)
+    assert curve["n_seeds"] == arm["seeds_ok"] == 3
+    # Shown: the overview tile carries a mark for the count.
+    assert re.search(r'data-source="snapshot" data-field="duplicate_runs"', INDEX)
+    tile = INDEX.split('id="tile-runs"', 1)[1].split("</div>", 1)[0]
+    assert "duplicate" in _text(tile)
+    without = _database(tmp_path / "n.sqlite", runs)
+    export_datasets(without, tmp_path / "out2")
+    (plain,) = _load(tmp_path / "out2" / "snapshot.json")["rows"]
+    assert plain["duplicate_runs"] == 0

@@ -9,7 +9,9 @@ Rules every table follows: seed counts sit next to the IQM they belong to, the e
 reader's words (`common.evidence_words`, empty for a final-round row without a verdict) and
 the arm-status basis are columns, the caption names the snapshot, rounds read as `common.ROUND_NAMES`, numbers have three
 decimals, p values three significant figures, a missing value is an em dash, and a table is cut
-at `ROWS_MAX` rows with a closing line saying how many more the dashboard holds.
+at `ROWS_MAX` rows with a closing line saying how many more the dashboard holds. A table with
+verdicts lists claims first, then the other decided verdicts, then by group and label, so a
+cut never hides a finding; every caption gives the totals over all rows.
 """
 
 import math
@@ -24,6 +26,7 @@ from resetsweep.results.analysis import (
     MIN_COMMON_SEEDS,
 )
 from resetsweep.results.common import (
+    DECIDED_VERDICTS,
     ROUND_NAMES,
     evidence_words,
     is_claim,
@@ -170,6 +173,17 @@ def _provenance_note(tables: Tables) -> str:
     )
 
 
+def _verdict_order(row: Row) -> tuple[bool, bool, str, str, str]:
+    label = row.get("contrast") or row.get("config") or ""
+    return (
+        not row["claim"],
+        row["verdict"] not in DECIDED_VERDICTS,
+        str(row["group"]),
+        str(row.get("method") or ""),
+        str(label),
+    )
+
+
 def _render(
     tables: Tables,
     caption: str,
@@ -179,7 +193,21 @@ def _render(
     *,
     verdicts: bool = False,
 ) -> str:
-    note = f" At most {ROWS_MAX} rows are shown."
+    n = len(rows)
+    note = f" {n} row{'' if n == 1 else 's'}"
+    if verdicts:
+        # A cut table must not hide its findings: claims first, then the other decided
+        # verdicts, then by group and label. The totals cover every row, shown or not.
+        rows = sorted(rows, key=_verdict_order)
+        claims = sum(bool(r["claim"]) for r in rows)
+        decided = sum(r["verdict"] in DECIDED_VERDICTS for r in rows)
+        note += (
+            f", {claims} claim{'' if claims == 1 else 's'}, "
+            f"{decided} decided verdict{'' if decided == 1 else 's'}"
+        )
+    if n > ROWS_MAX:
+        note += f"; showing the first {ROWS_MAX}"
+    note += "."
     if verdicts:
         note += " A verdict is a finding only where Claim is yes."
     note += _provenance_note(tables)

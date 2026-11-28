@@ -268,11 +268,59 @@ def test_ok_run_without_auc_raises():
         arm_rounds([broken], None)
 
 
-def test_two_runs_of_one_seed_raise():
+def test_two_ok_runs_of_one_seed_use_the_later_one_and_count_a_duplicate(
+    caplog: pytest.LogCaptureFixture,
+):
+    """A relaunch can run an (arm_id, seed) twice. The latest-created ok run is the one in
+    the statistics; the other is counted, never silently dropped."""
+    import dataclasses
+    import logging
+
+    first = _run(seed=0, auc=0.2)
+    later = dataclasses.replace(
+        _run(seed=0, auc=0.8), wandb_id="relaunched", created_at="2026-11-27T00:00:00Z"
+    )
+    for runs in (
+        [first, later, _run(seed=1, auc=0.4)],
+        [later, _run(seed=1, auc=0.4), first],
+    ):
+        with caplog.at_level(logging.WARNING):
+            (row,) = arm_rounds(runs, None)
+        assert row["duplicate_runs"] == 1
+        assert row["duplicate_wandb_ids"] == [first.wandb_id]
+        assert (row["seeds"], row["seeds_total"], row["seeds_ok"]) == ([0, 1], 2, 2)
+        assert row["aucs_ok"] == [0.8, 0.4]
+        assert row["wandb_ids"] == ["relaunched", _run(seed=1).wandb_id]
+        assert "1 duplicate run" in caplog.text and first.wandb_id in caplog.text
+    (plain,) = arm_rounds([first, _run(seed=1)], None)
+    assert (plain["duplicate_runs"], plain["duplicate_wandb_ids"]) == (0, [])
+
+
+def test_a_later_failed_duplicate_does_not_replace_an_ok_run():
     import dataclasses
 
-    twin = dataclasses.replace(_run(seed=0), wandb_id="twin")
-    with pytest.raises(ValueError, match="more than one run"):
+    ok = _run(seed=0, auc=0.3)
+    failed = dataclasses.replace(
+        _run(seed=0, status="not_ok"),
+        wandb_id="crashed-later",
+        created_at="2026-11-28T00:00:00Z",
+    )
+    (row,) = arm_rounds([ok, failed], None)
+    assert (row["seeds_ok"], row["seeds_not_ok"], row["duplicate_runs"]) == (1, 0, 1)
+    assert row["aucs_ok"] == [0.3]
+    # With no ok run of the seed, the latest run stands for it.
+    older = dataclasses.replace(
+        failed, wandb_id="crashed-first", created_at="2026-11-25T00:00:00Z"
+    )
+    (row,) = arm_rounds([older, failed], None)
+    assert (row["seeds_not_ok"], row["wandb_ids"]) == (1, ["crashed-later"])
+
+
+def test_one_seed_under_two_arm_ids_at_a_round_still_raises():
+    import dataclasses
+
+    twin = dataclasses.replace(_run(seed=0), wandb_id="twin", arm_id="another-arm-id")
+    with pytest.raises(ValueError, match="more than one arm id"):
         arm_rounds([_run(seed=0), twin], None)
 
 

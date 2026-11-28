@@ -251,7 +251,9 @@ def _snapshot_rows(inputs: _Inputs) -> list[Row]:
     `matches_report` (whether the analysis was checked against the sweep's own report:
     "yes" or "not checked"; a mismatch is never exported), and
     counts over the sweep runs: per round (`runs_<round>`, and `arms_<round>`: distinct arms
-    with any run there), by status, the task groups, and the tuning runs. Money is the last
+    with any run there), by status, the task groups, the tuning runs, and
+    `duplicate_runs`: runs of a seed that was run again, set aside by `arm_rounds` and in
+    no statistic (the run counts here include them). Money is the last
     `spent_usd` the sweep logged, the part of it spent on tuning (`calibration_usd`), and
     their difference; None when the sweep-level history is not in the database."""
     snapshot = inputs.snapshot
@@ -276,6 +278,7 @@ def _snapshot_rows(inputs: _Inputs) -> list[Row]:
         "runs_not_ok": status["not_ok"],
         "runs_running": status["running"],
         "task_groups": len({r.group_label for r in sweep}),
+        "duplicate_runs": sum(r["duplicate_runs"] for r in inputs.tables["arm_rounds"]),
     }
     for round in sorted(ROUND_NAMES):
         at_round = [r for r in sweep if r.round == round]
@@ -362,11 +365,16 @@ def _curve_rows(inputs: _Inputs) -> list[Row]:
     with at least two seeds `ci_low`/`ci_high`, the 95% percentile bootstrap of that IQM
     (2,000 resamples of the seeds, seed 0: the same resamples as `stats.bootstrap_ci`).
     The four are aligned JSON lists, rounded to 6 decimals (env steps to 1). `n_seeds` is the
-    number of ok runs with a curve; only the checkpoints every one of them has are used, and
+    number of ok runs with a curve (one per seed: a duplicate run that `arm_rounds` set
+    aside is left out); only the checkpoints every one of them has are used, and
     `n_points_dropped` counts the later ones left out."""
+    # One run per seed, as in every statistic: `arm_rounds` set the duplicates aside.
+    counted = {i for row in inputs.tables["arm_rounds"] for i in row["wandb_ids"]}
     cells: dict[tuple[str, int], list[RunRecord]] = {}
     for r in inputs.runs:
         if r.kind != "sweep" or r.status != "ok" or not inputs.curves.get(r.wandb_id):
+            continue
+        if r.wandb_id not in counted:
             continue
         if r.arm_label is None or r.round is None or r.group_label is None:
             raise ValueError(f"sweep run {r.wandb_id} has no labels or round")

@@ -43,7 +43,7 @@ CODE_COMMIT = "827bf3e79a45faae0716135d93482f817b963e83"
 _LIST_PAGE_SIZE = 500
 # wandb 0.31.2 turns requests.HTTPError and wandb-core failures into CommError
 # (wandb/apis/normalize.py:21-60); requests errors and TimeoutError are the raw transport faults.
-_TRANSIENT = (CommError, requests.exceptions.RequestException, TimeoutError)
+TRANSIENT_ERRORS = (CommError, requests.exceptions.RequestException, TimeoutError)
 
 
 class RunsClient(Protocol):
@@ -182,7 +182,7 @@ def _with_retries[T](
     for attempt in range(retries + 1):
         try:
             return call()
-        except _TRANSIENT:
+        except TRANSIENT_ERRORS:
             if attempt == retries:
                 raise
             sleep(backoff_s * 2**attempt * (0.5 + rng.random()))

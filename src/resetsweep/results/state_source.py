@@ -52,6 +52,10 @@ class ApplySummary:
     state_runs_without_wandb_run: int
     state_runs_without_wandb_run_examples: tuple[RunKey, ...]
     duplicate_result_lines: int
+    # Sweep runs in the database with no line in results.jsonl: their status stays inferred
+    # although the snapshot is marked authoritative.
+    wandb_runs_without_state_result: int
+    wandb_runs_without_state_result_examples: tuple[RunKey, ...]
 
 
 def _read_json_object(path: Path) -> dict[str, Any]:
@@ -149,7 +153,11 @@ def load_state(dir: Path) -> SweepState:
 
 def apply_state(conn: sqlite3.Connection, state: SweepState) -> ApplySummary:
     """Write the state into the store. Raises ValueError, before any write, when the state's
-    rung budgets differ from the database's ladder or when the snapshot row is missing."""
+    rung budgets differ from the database's ladder or when the snapshot row is missing.
+
+    The summary counts both kinds of unmatched run: state results with no W&B run, and
+    sweep runs in the database that results.jsonl never reported (a run still going, or one
+    of another launch), which keep the status inferred at ingest."""
     runs = read_runs(conn)
     ladder = infer_ladder(r.step_budget for r in runs if r.step_budget is not None)
     if tuple(state.rung_budgets) != ladder:
@@ -159,6 +167,16 @@ def apply_state(conn: sqlite3.Connection, state: SweepState) -> ApplySummary:
         )
     known = {(r.arm_id, r.seed) for r in runs}
     missing = sorted(k for k in state.run_status if k not in known)
+    unreported = sorted(
+        {
+            (r.arm_id, r.seed)
+            for r in runs
+            if r.arm_id is not None
+            and r.seed is not None
+            and (r.arm_id, r.seed) not in state.run_status
+        }
+    )
+    n_unreported = sum((r.arm_id, r.seed) not in state.run_status for r in runs)
     updated = apply_state_tables(
         conn,
         [
@@ -174,4 +192,6 @@ def apply_state(conn: sqlite3.Connection, state: SweepState) -> ApplySummary:
         state_runs_without_wandb_run=len(missing),
         state_runs_without_wandb_run_examples=tuple(missing[:_EXAMPLE_KEYS_MAX]),
         duplicate_result_lines=state.duplicate_result_lines,
+        wandb_runs_without_state_result=n_unreported,
+        wandb_runs_without_state_result_examples=tuple(unreported[:_EXAMPLE_KEYS_MAX]),
     )

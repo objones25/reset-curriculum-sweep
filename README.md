@@ -257,9 +257,17 @@ rerun `ingest` and `analyse` to make them authoritative. `dashboard` leaves the 
 in `store_batch.json` as `/_blob/<upload:ID>` placeholders to be replaced when the files are
 uploaded. A report marks each table with `<!-- table:NAME -->` ... `<!-- /table -->`; NAME is one
 of `headline`, `overall`, `controls`, `p_task`, `dense`, `pruning`, `cost`, `funnel`.
-A verdict in a table is a finding only where its Claim column says yes. `report-tables` exits 1
-when the report has no markers or a malformed one, and the read commands exit 1 when the
-database does not exist yet.
+A verdict in a table is a finding only where its Claim column says yes, which needs the final
+round, authoritative statuses and a finished sweep (no sweep-level W&B run still running and at
+least one finished). `report-tables` exits 1 when the report has no markers or a malformed one,
+and the read commands exit 1 when the database does not exist yet.
+
+`analyse` rewrites every `res_*` table in one transaction and records the snapshot it used in
+`res_analysis_meta`. `dashboard` and `report-tables` exit 1 when that table is missing, when it
+does not match the current snapshot (rerun `analyse` after every `ingest`), or when the analysis
+disagrees with the sweep's `report.json`. `analyse` exits 1 when state files are present but the
+last `ingest` did not apply them. `ingest` exits 1 with one line when W&B stays unreachable.
+A database written before schema version 2 is refused: delete it and ingest again.
 
 ## Known limits
 

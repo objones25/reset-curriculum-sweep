@@ -9,6 +9,7 @@ dependencies = [
     "mujoco-warp==4.0.1",
     "numpy==2.5.5",
     "python-dotenv==1.2.4",
+    "requests==2.34.2",
     "torch==2.15.0",
     "wandb==0.31.2",
     "warp-lang==1.19.0",

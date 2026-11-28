@@ -200,6 +200,10 @@ def test_contrast_with_a_non_live_arm_is_not_a_claim_and_shows_both_statuses(
 ) -> None:
     text = REPORT_TABLES["controls"](_authoritative(tmp_path, pruned=True))
     assert "yes" not in _column(text, "Claim")
+    # The verdict is still shown: it is the claim that is withheld.
+    assert ("better", "no") in zip(
+        _column(text, "Verdict"), _column(text, "Claim"), strict=True
+    )
     head, _ = _parse(text)
     assert "A status" in head and "B status" in head
     assert "pruned" in _column(text, "A status")
@@ -339,3 +343,73 @@ def test_headline_caption_says_leading_and_shows_the_compared_seeds(
     text = REPORT_TABLES["headline"](tables)
     assert "best arm" not in text.lower()
     assert "Seeds compared (k)" in _parse(text)[0]
+
+
+# --- final-review fix wave, theme D -------------------------------------------------------------
+
+
+def _contrast(i: int, verdict: str, *, claim: bool) -> dict[str, Any]:
+    return {
+        "family": "p_task",
+        "group": f"g{i:02d}",
+        "method": "walk",
+        "contrast": "p_task=0.2 v p_task=0.5",
+        "round": 2,
+        "a_iqm": 0.5,
+        "a_n_iqm": 3,
+        "b_iqm": 0.4,
+        "b_n_iqm": 3,
+        "mean_diff": 0.1,
+        "p_bh": 0.1,
+        "verdict": verdict,
+        "claim": claim,
+        "evidence": "claim",
+        "statuses": "authoritative",
+        "k": 3,
+        "a_status": "final",
+        "b_status": "final",
+    }
+
+
+_META = {
+    "taken_at": "2026-11-27T10:00:00Z",
+    "statuses_authoritative": 1,
+    "sweep_finished": 1,
+    "code_commit": "abc1234",
+    "cross_check": "match",
+    "mismatches": 0,
+}
+
+
+def test_a_capped_table_shows_claims_first_then_decided_verdicts() -> None:
+    rows = [_contrast(i, "no clear difference", claim=False) for i in range(50)]
+    rows[47] = _contrast(47, "worse", claim=True)
+    rows[44] = _contrast(44, "better", claim=True)
+    rows[49] = _contrast(49, "better", claim=False)  # decided, an arm not live
+    rows[45] = _contrast(45, "worse", claim=False)
+    text = REPORT_TABLES["p_task"]({"contrasts": rows[::-1], "analysis_meta": [_META]})
+    groups, verdicts = _column(text, "Group"), _column(text, "Verdict")
+    assert len(groups) == 40
+    assert groups[:4] == ["g44", "g47", "g45", "g49"]
+    assert list(zip(verdicts[:4], _column(text, "Claim")[:4], strict=True)) == [
+        ("better", "yes"),
+        ("worse", "yes"),
+        ("worse", "no"),
+        ("better", "no"),
+    ]
+    assert groups[4:] == [f"g{i:02d}" for i in range(36)]  # then by group
+    caption = text.splitlines()[0]
+    assert "50 rows, 2 claims, 4 decided verdicts; showing the first 40." in caption
+    assert text.splitlines()[-1] == "… 10 more rows in the dashboard"
+
+
+def test_captions_give_the_row_totals(tables: dict[str, list[dict[str, Any]]]) -> None:
+    for name, build in REPORT_TABLES.items():
+        text = build(tables)
+        caption, body = text.splitlines()[0], _parse(text)[1]
+        assert f" {len(body)} row" in caption, name
+        assert "showing the first" not in caption, name  # nothing was cut
+        assert "At most" not in caption, name
+    controls = REPORT_TABLES["controls"](tables).splitlines()[0]
+    assert "0 claims, 1 decided verdict." in controls
+    assert "claims" not in REPORT_TABLES["funnel"](tables).splitlines()[0]

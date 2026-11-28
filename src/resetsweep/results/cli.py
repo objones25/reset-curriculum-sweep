@@ -27,7 +27,12 @@ from resetsweep.results.store import (
     read_result_tables,
     read_snapshot,
 )
-from resetsweep.results.wandb_source import RunsClient, WandbClient, ingest
+from resetsweep.results.wandb_source import (
+    TRANSIENT_ERRORS,
+    RunsClient,
+    WandbClient,
+    ingest,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -41,6 +46,10 @@ ENV_FILE_DEFAULT: Final = Path(".env")
 STORE_BATCH_FILE: Final = "store_batch.json"
 # Each address passes `store_batch`'s "/_blob/" check; the controller swaps in the upload's.
 _PLACEHOLDER: Final = "/_blob/<upload:{id}>"
+
+
+class WandbUnreachable(Exception):
+    """W&B kept failing with a transient error; the message is one line with no key in it."""
 
 
 def _make_client(api_key: str, base_url: str) -> RunsClient:
@@ -124,13 +133,22 @@ def _ingest(args: argparse.Namespace) -> int:
     client = _make_client(secrets.wandb_api_key, args.base_url)
     args.db.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(args.db)) as conn:
-        summary = ingest(
-            conn,
-            client,
-            project=args.project,
-            group=args.group,
-            now=lambda: datetime.now(UTC).isoformat(timespec="seconds"),
-        )
+        try:
+            summary = ingest(
+                conn,
+                client,
+                project=args.project,
+                group=args.group,
+                now=lambda: datetime.now(UTC).isoformat(timespec="seconds"),
+            )
+        except TRANSIENT_ERRORS as e:
+            # After the retries. One line, and the key scrubbed here too: the client scrubs
+            # what it raises, but this is the last place the key is known.
+            text = " ".join(str(e).replace(secrets.wandb_api_key, "***").split())
+            raise WandbUnreachable(
+                f"W&B could not be reached ({type(e).__name__}: {text}); "
+                "nothing after the failed request was read, run the ingest again"
+            ) from None
         _log.info("ingest: %s", summary)
         state_dir = _state_dir(args.state_dir)
         if state_dir is None:
@@ -139,21 +157,40 @@ def _ingest(args: argparse.Namespace) -> int:
             applied = apply_state(conn, load_state(state_dir))
             _log.info(
                 "state applied from %s: runs_updated=%d arms_written=%d "
-                "state_runs_without_wandb_run=%d duplicate_result_lines=%d",
+                "state_runs_without_wandb_run=%d wandb_runs_without_state_result=%d "
+                "duplicate_result_lines=%d",
                 state_dir,
                 applied.runs_updated,
                 applied.arms_written,
                 applied.state_runs_without_wandb_run,
+                applied.wandb_runs_without_state_result,
                 applied.duplicate_result_lines,
             )
+            if applied.wandb_runs_without_state_result:
+                _log.warning(
+                    "%d sweep runs have no result in the state files and keep their "
+                    "inferred status",
+                    applied.wandb_runs_without_state_result,
+                )
     return 0
 
 
 def _analyse(args: argparse.Namespace) -> int:
     _require_db(args.db)
     state_dir = _state_dir(args.state_dir)
-    report = load_state(state_dir).report if state_dir is not None else None
     with closing(connect(args.db)) as conn:
+        report = None
+        if state_dir is not None:
+            snapshot = read_snapshot(conn)
+            if snapshot is not None and not snapshot["statuses_authoritative"]:
+                # The sweep's report ranks live arms on the state's statuses: an analysis
+                # on inferred statuses is not comparable with it, and must not stand in
+                # for the one the state files would give.
+                raise ValueError(
+                    "state files found but not applied: run `sweep-results ingest` "
+                    f"first (state dir {state_dir})"
+                )
+            report = load_state(state_dir).report
         names = analyse(conn, report=report)
         _log.info("analysed: %d result tables", len(names))
         mismatches = read_result_tables(conn).get("cross_check", [])
@@ -203,14 +240,20 @@ _COMMANDS: Final = {
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """`sweep-results`. Exit 0 on success; 1 for a failed run: a missing .env or key, bad
-    state or database, a missing result table, result tables that were not computed from the
+    """`sweep-results`. Exit 0 on success; 1 for a failed run: a missing .env or key, W&B
+    unreachable after the retries, state files present but not applied, bad state or database, a missing result table, result tables that were not computed from the
     current snapshot, or an analysis that disagrees with the sweep's own report."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     args = _parser().parse_args(argv)
     try:
         return _COMMANDS[args.command](args)
-    except (ValueError, StoreError, FileNotFoundError, MissingSecret) as e:
+    except (
+        ValueError,
+        StoreError,
+        FileNotFoundError,
+        MissingSecret,
+        WandbUnreachable,
+    ) as e:
         print(f"sweep-results {args.command}: {e}", file=sys.stderr)
         return 1
 

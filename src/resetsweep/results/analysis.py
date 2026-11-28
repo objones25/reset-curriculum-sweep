@@ -21,6 +21,7 @@ Pure functions over `RunRecord`s and plain rows; no I/O. Rules (design spec sect
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
@@ -38,6 +39,8 @@ from resetsweep.sweep.report import MIN_COMMON_SEEDS, group_label
 from resetsweep.sweep.scheduler import ANCHOR_METHOD, LIVE_STATUSES
 from resetsweep.sweep.stats import bootstrap_ci, iqm, normalise, rung0_group_keys
 from resetsweep.train import RunResult
+
+_log = logging.getLogger(__name__)
 
 FINAL_ROUND: Final = 2
 BH_Q: Final = 0.10
@@ -108,6 +111,45 @@ def _ok_values(runs: Sequence[RunRecord], field: str) -> list[float]:
     return out
 
 
+def _one_run_per_seed(
+    label: str, round: int, runs: Sequence[tuple[int, RunRecord]]
+) -> tuple[list[tuple[int, RunRecord]], list[str]]:
+    """(one run per seed in seed order, the W&B ids of the runs set aside). A relaunch can
+    run an (arm_id, seed) again: the latest-created ok run stands for the seed, or the
+    latest-created run when none is ok. Raises ValueError when one seed has runs under more
+    than one arm id (that is not a relaunch but two different arms)."""
+    by_seed: dict[int, list[RunRecord]] = {}
+    for seed, run in runs:
+        by_seed.setdefault(seed, []).append(run)
+    kept: list[tuple[int, RunRecord]] = []
+    set_aside: list[str] = []
+    for seed in sorted(by_seed):
+        candidates = by_seed[seed]
+        arm_ids = sorted({str(r.arm_id) for r in candidates})
+        if len(arm_ids) > 1:
+            raise ValueError(
+                f"arm {label} round {round}: seed {seed} has runs under more than one "
+                f"arm id: {arm_ids}"
+            )
+        ok = [r for r in candidates if r.status == "ok"]
+        chosen = max(ok or candidates, key=lambda r: (r.created_at, r.wandb_id))
+        kept.append((seed, chosen))
+        set_aside.extend(
+            sorted(r.wandb_id for r in candidates if r.wandb_id != chosen.wandb_id)
+        )
+    if set_aside:
+        _log.warning(
+            "arm %s round %d: %d duplicate run%s of a seed set aside (the latest-created "
+            "ok run is used): %s",
+            label,
+            round,
+            len(set_aside),
+            "" if len(set_aside) == 1 else "s",
+            ", ".join(set_aside),
+        )
+    return kept, set_aside
+
+
 def _arm_round_row(
     label: str,
     round: int,
@@ -116,12 +158,8 @@ def _arm_round_row(
     max_round: int,
     state: tuple[str, int] | None,
 ) -> Row:
-    ordered = sorted(runs, key=lambda pair: pair[0])
+    ordered, set_aside = _one_run_per_seed(label, round, runs)
     seeds = [seed for seed, _ in ordered]
-    if len(set(seeds)) != len(seeds):
-        raise ValueError(
-            f"arm {label} round {round}: more than one run for a seed in {seeds}"
-        )
     first = ordered[0][1]
     ok = [(seed, r) for seed, r in ordered if r.status == "ok"]
     ok_runs = [r for _, r in ok]
@@ -170,6 +208,8 @@ def _arm_round_row(
         "status": status,
         "state_rung": None if state is None else state[1],
         "wandb_ids": [r.wandb_id for _, r in ordered],
+        "duplicate_runs": len(set_aside),
+        "duplicate_wandb_ids": set_aside,
     }
 
 
@@ -182,7 +222,12 @@ def arm_rounds(
     before the state files were applied; the row's `status` is then
     ``"inferred:advanced"`` / ``"inferred:ended_here"`` and `state_rung` is None.
 
-    Counts cover every run of the arm at the round (`seeds_total` = ok + not ok + running).
+    One run stands for each seed. When a seed was run more than once at a round (a
+    relaunch), the latest-created ok run is used, or the latest-created run when none is ok;
+    the others are counted in `duplicate_runs`, listed in `duplicate_wandb_ids` and logged
+    as a warning, and are in no count or statistic of the row.
+
+    Counts cover that one run per seed (`seeds_total` = ok + not ok + running).
     Statistics use the ok runs only, in seed order (so a retry, seed >= 1000, comes last):
     `aucs_ok`, `finals_ok`, `ok_seeds`, `reached_ok`, `steps_to_first_reward_ok` and
     `ever_succeeded_share_ok` are aligned lists; `seeds` and `wandb_ids` list every run.
@@ -190,8 +235,8 @@ def arm_rounds(
     `max_round_reached` is the highest round at which the arm has any run.
 
     Raises ValueError for a sweep run without labels, round or seed, an ok run without an AUC,
-    final success or reached flag, two runs of one seed at one round, and an arm whose ids
-    disagree in, or are all missing from, `arm_status`.
+    final success or reached flag, one seed run under two arm ids at one round, and an arm
+    whose ids disagree in, or are all missing from, `arm_status`.
     """
     by_arm: dict[str, list[tuple[int, int, RunRecord]]] = {}
     for r in runs:
