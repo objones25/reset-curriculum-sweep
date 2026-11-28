@@ -1,0 +1,253 @@
+"""The promotion rule (spec 4.3): pure, no I/O, no arm index.
+
+- **Score.** `mean_score` is `math.fsum` over an arm's ok AUCs sorted by seed, divided by their
+  count, so it is the same float whatever order the results arrived in.
+- **Buckets.** `bucket = floor(score / tie_tol)`; two arms tie when their buckets are equal.
+- **Priority.** Each candidate gets one uniform draw from its own generator,
+  `decision_rng(tie_seed, *decision_id, key)`, seeded from `tie_seed` and the sha256 of that
+  identity. It depends on nothing else: not on the other candidates, their order, or Python's
+  `hash`. Candidates are ordered by (bucket desc, priority desc); the key only breaks an exact
+  tie of two float priorities.
+- **The four outcomes** (`select`), with `above` the arms in buckets above the one at the
+  quota-th place and `tied` that bucket:
+  - `no_selection`: candidates <= quota; all are promoted.
+  - `evidence`: the tied bucket fits exactly into the places left; above + tied are promoted.
+  - `tie_draw`: the tied bucket straddles the cut, the group has arms outside it, and it has at
+    most `tie_share * quota` arms; above + the tied arms by priority are promoted.
+  - `no_evidence`: otherwise. Above is promoted, then the places left are filled from the tied
+    bucket in priority order: one arm per method not yet covered, then one per score family not
+    yet covered, then by priority. Coverage stays within the quota (ruling R-A); the tied
+    bucket's methods and families left with no promoted arm are recorded as uncovered.
+- **Duplicates.** Arms of one exact-duplicate class count once for coverage: picking a member
+  covers the methods and families of every member, and the two coverage passes pick no second
+  member of a class.
+- **Monotone.** The rule reads only (bucket, priority, method, score family, duplicate class),
+  so raising an arm's score can only keep a promoted arm promoted, and lowering it can only
+  keep a cut arm cut.
+"""
+
+import hashlib
+import json
+import math
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+
+Reason = Literal["evidence", "tie_draw", "no_evidence", "no_selection"]
+
+
+@dataclass(frozen=True)
+class Candidate:
+    key: str  # canonical arm key, unique within a call
+    method: str
+    score_family: str  # arm.score or "none"
+    score: float  # mean ok AUC at the rung; finite
+    n_ok: int  # >= 1
+    # Id of its exact-duplicate class (task 8 fills it); a class counts once for coverage.
+    dup_class: str | None = None
+
+
+@dataclass(frozen=True)
+class Selection:
+    reason: Reason
+    promoted: tuple[str, ...]  # keys, sorted
+    cut: tuple[str, ...]  # keys, sorted
+    tied: tuple[str, ...]  # the bucket at the cut when it straddles the cut, else ()
+    # len(promoted) == min(quota, len(candidates)): coverage never adds places.
+    quota: int
+    # Methods of the tied bucket left with no promoted arm, sorted.
+    uncovered_methods: tuple[str, ...] = ()
+    uncovered_families: tuple[str, ...] = ()  # the same for score families
+
+
+def decision_rng(tie_seed: int, *identity: str | int) -> np.random.Generator:
+    """A generator for one decision about one identity, from `tie_seed` and the sha256 of the
+    identity's JSON. No running state, and no use of Python's `hash`."""
+    if isinstance(tie_seed, bool) or not isinstance(tie_seed, int) or tie_seed < 0:
+        raise ValueError(f"tie_seed must be a non-negative int, got {tie_seed!r}")
+    digest = hashlib.sha256(json.dumps(list(identity)).encode()).digest()
+    words = [int.from_bytes(digest[i : i + 4], "little") for i in range(0, 16, 4)]
+    return np.random.default_rng([tie_seed, *words])
+
+
+def priority(tie_seed: int, *identity: str | int) -> float:
+    return float(decision_rng(tie_seed, *identity).random())
+
+
+def bucket_of(score: float, *, tie_tol: float) -> int:
+    if not math.isfinite(score):
+        raise ValueError(f"score must be finite, got {score!r}")
+    if not (math.isfinite(tie_tol) and tie_tol > 0):
+        raise ValueError(f"tie_tol must be finite and > 0, got {tie_tol!r}")
+    return math.floor(score / tie_tol)
+
+
+def mean_score(aucs_by_seed: Mapping[int, float]) -> float:
+    """Mean of the AUCs, summed with `math.fsum` in seed order, so arrival order cannot move it."""
+    if not aucs_by_seed:
+        raise ValueError("mean_score needs at least one AUC")
+    values = [aucs_by_seed[s] for s in sorted(aucs_by_seed)]
+    bad = [v for v in values if not math.isfinite(v)]
+    if bad:
+        raise ValueError(f"AUCs must be finite, got {bad}")
+    return math.fsum(values) / len(values)
+
+
+def select(
+    candidates: Sequence[Candidate],
+    *,
+    quota: int,
+    tie_tol: float,
+    tie_share: float,
+    tie_seed: int,
+    decision_id: tuple[str | int, ...],
+) -> Selection:
+    """Promote `min(quota, len(candidates))` candidates (module docstring). Candidate c's
+    priority is `priority(tie_seed, *decision_id, c.key)`: it does not depend on the others."""
+    _check(candidates, quota=quota, tie_share=tie_share)
+    keys = sorted(c.key for c in candidates)
+    if len(candidates) <= quota:
+        return Selection("no_selection", tuple(keys), (), (), quota)
+
+    prio = {c.key: priority(tie_seed, *decision_id, c.key) for c in candidates}
+    bucket = {c.key: bucket_of(c.score, tie_tol=tie_tol) for c in candidates}
+    order = sorted(candidates, key=lambda c: (-bucket[c.key], -prio[c.key], c.key))
+    cut_bucket = bucket[order[quota - 1].key]
+    above = [c for c in order if bucket[c.key] > cut_bucket]
+    tied = [c for c in order if bucket[c.key] == cut_bucket]  # in priority order
+    places = quota - len(above)
+
+    if len(tied) == places:
+        return _result("evidence", keys, [*above, *tied], (), quota)
+    tied_keys = tuple(sorted(c.key for c in tied))
+    # A group all in one bucket never draws: there len(tied) = n > quota >= tie_share * quota.
+    if len(tied) <= tie_share * quota:
+        return _result("tie_draw", keys, [*above, *tied[:places]], tied_keys, quota)
+
+    picks, covered_methods, covered_families = _stratify(
+        candidates, above, tied, places
+    )
+    uncovered_methods = sorted({c.method for c in tied} - covered_methods)
+    uncovered_families = sorted({c.score_family for c in tied} - covered_families)
+    return _result(
+        "no_evidence",
+        keys,
+        [*above, *picks],
+        tied_keys,
+        quota,
+        uncovered_methods=tuple(uncovered_methods),
+        uncovered_families=tuple(uncovered_families),
+    )
+
+
+def _check(candidates: Sequence[Candidate], *, quota: int, tie_share: float) -> None:
+    if quota < 0:
+        raise ValueError(f"quota must be >= 0, got {quota}")
+    if quota == 0 and candidates:
+        # quota is ceil(n / eta) over the arms that entered the rung, a superset of these.
+        raise ValueError(f"quota 0 with {len(candidates)} candidates")
+    if not (0.0 <= tie_share <= 1.0):
+        raise ValueError(f"tie_share must be in [0, 1], got {tie_share!r}")
+    repeated = _repeated_keys(candidates)
+    if repeated:
+        raise ValueError(f"candidate keys must be unique; repeated: {repeated}")
+    for c in candidates:
+        if not math.isfinite(c.score):
+            raise ValueError(f"candidate {c.key!r} has a non-finite score {c.score!r}")
+        if c.n_ok < 1:
+            raise ValueError(
+                f"candidate {c.key!r} has n_ok {c.n_ok}; it needs an ok seed"
+            )
+
+
+def _repeated_keys(candidates: Sequence[Candidate]) -> list[str]:
+    seen: set[str] = set()
+    repeated: set[str] = set()
+    for c in candidates:
+        (repeated if c.key in seen else seen).add(c.key)
+    return sorted(repeated)
+
+
+def _stratify(
+    candidates: Sequence[Candidate],
+    above: Sequence[Candidate],
+    tied: Sequence[Candidate],
+    places: int,
+) -> tuple[list[Candidate], set[str], set[str]]:
+    """Fill `places` from `tied` (in priority order): one per uncovered method, then one per
+    uncovered score family, then by priority. Returns the picks and what is covered."""
+    classes: dict[str, list[Candidate]] = {}
+    for c in candidates:
+        if c.dup_class is not None:
+            classes.setdefault(c.dup_class, []).append(c)
+
+    def members(c: Candidate) -> list[Candidate]:
+        return [c] if c.dup_class is None else classes[c.dup_class]
+
+    covered_methods: set[str] = set()
+    covered_families: set[str] = set()
+
+    def cover(arms: Iterable[Candidate]) -> None:
+        for a in arms:
+            for m in members(a):
+                covered_methods.add(m.method)
+                covered_families.add(m.score_family)
+
+    cover(above)
+    picks: list[Candidate] = []
+    picked: set[str] = set()
+
+    def take(c: Candidate) -> None:
+        picks.append(c)
+        picked.add(c.key)
+        cover([c])
+
+    # Picking a class member covers every member's methods and families, so the coverage passes
+    # can never pick a second member of a class.
+    for wants in (
+        lambda c: c.method not in covered_methods,
+        lambda c: c.score_family not in covered_families,
+    ):
+        for c in tied:
+            if len(picks) == places:
+                break
+            if c.key not in picked and wants(c):
+                take(c)
+    for c in tied:
+        if len(picks) == places:
+            break
+        if c.key not in picked:
+            take(c)
+    if len(picks) != places:
+        raise AssertionError(
+            f"filled {len(picks)} of {places} places from {len(tied)} tied"
+        )
+    return picks, covered_methods, covered_families
+
+
+def _result(
+    reason: Reason,
+    keys: Sequence[str],
+    promoted: Sequence[Candidate],
+    tied: tuple[str, ...],
+    quota: int,
+    *,
+    uncovered_methods: tuple[str, ...] = (),
+    uncovered_families: tuple[str, ...] = (),
+) -> Selection:
+    up = {c.key for c in promoted}
+    if len(up) != min(quota, len(keys)):
+        raise AssertionError(
+            f"promoted {len(up)} for quota {quota} of {len(keys)} candidates"
+        )
+    return Selection(
+        reason=reason,
+        promoted=tuple(k for k in keys if k in up),
+        cut=tuple(k for k in keys if k not in up),
+        tied=tied,
+        quota=quota,
+        uncovered_methods=uncovered_methods,
+        uncovered_families=uncovered_families,
+    )
