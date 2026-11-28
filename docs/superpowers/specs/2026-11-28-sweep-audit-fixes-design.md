@@ -1,6 +1,6 @@
 # Sweep audit fixes: design
 
-Date: 2026-11-28. Status: draft for the owner's review. Branch `fix/sweep-audit`.
+Date: 2026-11-28. Status: decisions approved by the owner (§12), revised to resolve independent review 1 (`docs/superpowers/plans/2026-11-28-sweep-audit-fixes-review-1.md`). Branch `fix/sweep-audit`.
 
 Plan: `docs/superpowers/plans/2026-11-28-sweep-audit-fixes.md`.
 
@@ -82,16 +82,16 @@ All settings sit in one frozen `SchedulerConfig`. The state file moves to versio
 
 ### 4.3 Promotion (R1–R5, R8, R11)
 
-**Score.** An arm's score at a rung is the mean of its ok AUCs at that rung, at every rung.
+**Score.** An arm's score at a rung is the mean of its ok AUCs at that rung, at every rung. It is computed as `math.fsum` over the values sorted by base seed (`seed % 1000`), so the value, and hence the bucket, does not depend on the order in which results arrived (review 1, worst case 3: a naive sum in arrival order can move a mean that lies near a multiple of `tie_tol` across a bucket boundary).
 - *Decision: the mean, not the IQM, because it is monotone in every seed, it counts a collapsed seed against the arm (defect 3), and promotions happen at 2 and 3 seeds, where the IQM as coded keeps every run anyway (`sweep/stats.py:6-11`, `:43-48`).*
 - *Decision: the reward keys and `ever_succeeded_share` leave the key and leave `RunResult`. They decided no cut in the sweep (defect 7), and the fourth is not comparable between methods.*
 
 **Buckets and ties (R2).** Scores are bucketed: `bucket = floor(score / tie_tol)`. Two arms tie when their buckets are equal.
 - *Decision: `tie_tol = 0.005` AUC, because one successful eval episode moves the AUC by about 1e-4 (512 episodes, 20 evals), the smallest within-arm sd the audit measured is 0.024 (claw, W5 §4), and the cartpole cut that the audit calls noise was decided by 0.00004 (W2 §3.1). Fixed buckets, not a band around the cut, because the rule then depends only on (bucket, priority), which makes promotion provably monotone. The cost is an edge effect at bucket boundaries, which is accepted.*
 
-**Random priority (R1).** Each decision draws one uniform priority per candidate from `numpy.random.default_rng` seeded with `(tie_seed, sha256 of the group, rung)`, after sorting the candidates by a canonical key (the arm's JSON). `tie_seed` is in the scheduler state.
-- *Decision: one generator per decision, derived from the stored seed and the decision's identity, and no running generator state. A save and load is then exact, and a decision does not depend on the order in which other groups closed. This is still "a generator whose seed is stored in the scheduler state" (D1).*
-- The arm's position, name order and insertion time appear nowhere. Sorting by the canonical key only fixes which draw an arm gets, so renaming changes single outcomes and not their distribution.
+**Random priority (R1).** Each candidate's priority at a decision is one uniform draw from its own generator, `decision_rng(tie_seed, group, rung, arm_key)`: `numpy.random.default_rng` seeded with `tie_seed` and the sha256 of that identity, where `arm_key` is the arm's canonical JSON. `tie_seed` is in the scheduler state.
+- *Decision: one generator per arm and decision, derived from the stored seed and the identity, and no running generator state. A save and load is then exact, a decision does not depend on the order in which other groups closed, and an arm's priority does not depend on which other arms are candidates: when one candidate fails or is pruned, the others keep their relative order (review 1, worst case 4: a priority taken from a position in the sorted candidate list reshuffled every draw when one arm dropped out). This is still "a generator whose seed is stored in the scheduler state" (D1).*
+- The arm's position, name order and insertion time appear nowhere. The key only fixes which draw an arm gets, so renaming changes single outcomes and not their distribution.
 
 **Quota (R8).** `quota = ceil(n / eta)`, where `n` is the number of non-protected arms that entered the rung in the group, whatever happened to them since.
 
@@ -106,17 +106,22 @@ All settings sit in one frozen `SchedulerConfig`. The state file moves to versio
 
 - *Decision: `tie_share = 0.5`. When more than half of the quota would be filled by a draw, the round has not ranked the group. In maze_narrow's Round 1 (9 arms above zero, 53 tied at zero, quota 21: W2 §3.1) the arms above the zero bucket go through on evidence and the remaining places are stratified.*
 
-**Stratified promotion (D1, R3, R4).** Within the tied bucket, in priority order: first one arm for each method that has no promoted arm yet, then one arm for each score family that has none, then the remaining places by priority. The score family is `arm.score`, or `none`.
-- *Decision: when coverage needs more places than are left, the quota is extended and the record says by how much (`extended_by`). D1 makes coverage binding, and the extension is bounded by the number of methods plus score families. This happens in small groups (a variant group of 21 arms has quota 7 and 12 score families).*
+**Stratified promotion (D1, R3, R4).** Within the tied bucket, in priority order: first one arm for each method that has no promoted arm yet, then one arm for each score family that has none, then the remaining places by priority. The score family is `arm.score`, or `none`. Under that definition a group has at most 10 score families: `success_band`, `slope`, `critic_loss`, `critic_value`, `success_classifier`, `rnd`, `random`, `visit_count`, `steps_to_reward` and `none` (counted from `arm_space("rung0")` for `maze`; `inverted` appears only at the final rung, where no cut follows). A rung-0 group has 8 non-protected methods.
+- **Duplicates count once (review 1, worst case 6).** Arms of one exact-duplicate class (§5.8) are one candidate for coverage: picking a member covers the methods and score families of every member of its class, and no second member of the class is picked in the two coverage passes. Under a flat score, the score arms of one method train identically, so without this rule coverage of the score families would spend places on replicates of one experiment. The duplicate detector supplies the classes.
+- **The extension and its cap.** When coverage needs more places than are left, the quota is extended and the record says by how much (`extended_by`). The extension is capped at `min(n_methods + n_score_families, ceil(0.5 × quota))`, counted over the candidates. When the cap stops the coverage passes, the record lists each method and score family left uncovered (`uncovered_methods`, `uncovered_families`).
+  - *Decision (changed by review 1, worst case 5): the cap. Without it, coverage in a small group could promote up to 18 extra arms (8 methods + 10 families), and the ladder that sizes the rung budgets assumed `ceil(n / eta)` winners (`sweep/ladder.py:55`); more winners also mean more `final_expand` dense copies. Half the quota bounds the overspend of a rung at 1.5× its quota. The cost is that D1's "at least one arm per method and per score family" holds only when the cap allows it. In a 62-arm rung-0 group (quota 21, cap 11) coverage needs at most 18 places and always fits; in a group of 9 non-protected arms (quota 3, cap 2) it may not, and then the record says which method or family left the group by this rule (R4 permits a method to leave "by an explicit recorded rule").*
+  - *The ladder plans with the extension counted:* `ladder._promote` projects `min(n, ceil(n / eta) + cap)` winners per group, so the budget sizing in `main._plan_rungs` (through `_arm_counts` and `project_ladder`) assumes the largest extension the cap allows. A rung with evidence therefore costs less than planned, never more.
 - Arms in buckets below the tied one are cut on evidence. A method therefore leaves a group only below a non-zero cut, or by this recorded rule (R4).
 - Expansions (R11) are candidates like any other: a `p_task` variant shares its original's method and score family, so the two are exchangeable in the draw.
 
-**Monotone (R5).** The rule reads only (bucket, priority, method, score family). Raising a seed's AUC can only raise the arm's bucket, so a promoted arm stays promoted; lowering one can only lower it.
+**Monotone (R5).** The rule reads only (bucket, priority, method, score family, duplicate class) and the counts that set the cap, none of which an arm's own AUC changes except its bucket. Raising a seed's AUC can only raise the arm's bucket, so a promoted arm stays promoted; lowering one can only lower it.
 
 ### 4.4 Pruning within a rung (R6, R7)
 
-An arm is pruned when its upper bound is below the best lower bound in its group and rung, as now, with three changes.
+An arm is pruned when its upper bound is below the best lower bound in its group and rung, as now, with four changes.
 
+0. **Only at rung checkpoints, on common seeds (review 1, worst case 1).** Now `_prune` runs after every result on whatever has arrived (`scheduler.py:635-636`), so which arm is pruned depends on arrival order, and methods heavy on side models finish later. Instead, checkpoint `k` of a (group, rung), for `min_seeds_prune <= k <= seeds_per_rung[rung]`, is reached once every live protected arm of the group at that rung has finished all its seed slots there, and every other live arm has finished its slots `0 .. k-1` (each slot ok, or out of attempts). The anchors therefore have their full seed count before any arm is compared against them (R10). The domination check runs once per checkpoint, over the live arms that have an ok result in every one of those `k` slots, and compares them on those `k` base seeds (`100 r + 0 .. 100 r + k - 1`), which they then all share, so the comparison is paired on the seed block. An arm with a failed slot below `k` takes no part at that checkpoint: it is neither pruned nor the leader there, and it is still ranked at the promotion. The checkpoints done are saved in the state, so a resume does not run one twice.
+   - *Decision: "finished", not "has its k-th ok slot", so that one arm whose slot ran out of attempts does not block pruning for its whole group. The data a checkpoint reads are then fixed when it is reached, whatever order the results came in.*
 1. **Minimum seeds.** Only arms with at least `min_seeds_prune` ok seeds can be pruned, and only such arms can be the leader.
    - *Decision: 2, the audit's floor, because both sides then have their own data, and the full count would make pruning save nothing.*
 2. **The interval's sd** is a shrinkage estimate with a fixed prior: `sd² = (prior_dof × prior_sd² + (n − 1) × s²) / (prior_dof + n − 1)`, and the bounds are `mean ∓ beta × sd / √n`. It uses no other arm's data, so adding arms can never narrow an interval (R7).
@@ -134,7 +139,8 @@ An arm is pruned when its upper bound is below the best lower bound in its group
   - *Decision: 1 retry, because first retries failed 61 of 62 times on acrobot (W2 §3.5), so more retries buy nothing, and an anchor is protected by the halt rule below instead of by extra retries. No retry after `non_finite`, because the guard's diagnosis is the output and a fresh seed did not clear the failure.*
 - **An arm with ok seeds is ranked on them** and flagged `seed_failures`. An arm becomes `failed` only when its rung is finished for it with no ok seed.
 - **Failure storm.** Among a group's arms that have a result at a rung: the group halts when at least `storm_min_results` arms have one and the share of them with at least one `training` or `non_finite` failure reaches `storm_share`. It counts arms, not results, so one arm that fails every attempt is that arm's failure and not a storm. Every live arm of the group becomes `halted`: a declared state, not a prune and not a failure. Its in-flight jobs stop being live.
-  - *Decision: `storm_share = 0.25` of at least `storm_min_results = 8` arms. The sweep had one failed arm outside acrobot in about 3,900 runs, and 39% of first attempts failed on acrobot (W2 §3.5). With 2 seeds per arm and a 1% failure rate per run, the chance that 2 of the first 8 arms have a failure is 1%; at 39% it is over 99%. The check repeats on every such failure.*
+  - *Decision: `storm_share = 0.25` of at least `storm_min_results = 8` arms. The sweep had one failed arm outside acrobot in about 3,900 runs, and 39% of first attempts failed on acrobot (W2 §3.5). With 2 seeds per arm and a 1% failure rate per run, the chance that 2 of the first 8 arms have a failure is 1%; at 39% it is over 99%.*
+  - *Decision (changed by review 1, for the global invariants of §4.11): the check runs at each seed-level checkpoint of the (group, rung), `k = 1 .. seeds_per_rung[rung]` (every live arm has finished its slots `0 .. k-1`), over the results of those slots, and not on every failure. A check on every failure halts or not depending on whether the failures arrived before the ok results. The cost is that a storming group finishes one seed level before it halts: at least 8 runs on acrobot.*
   - *Decision: a halted group stays halted for the sweep. A fix changes the run settings and so the arm ids, so resuming it is a new sweep.*
 - **Anchor failure.** A group whose `uniform` arm ends a rung with no ok seed is halted with the cause `anchor_failed`. This replaces the anchorless-group path (`scheduler.py:428-443`).
 
@@ -142,15 +148,16 @@ An arm is pruned when its upper bound is below the best lower bound in its group
 
 No AUC enters the choice of the next job. Jobs are ordered by:
 
-1. resubmitted in-flight jobs;
+1. resubmitted in-flight jobs (jobs that were running when the sweep stopped), always first, as now (`scheduler.py:351-360`);
 2. rung, lowest first (it gates promotions);
-3. seed level: every arm gets its `k`-th seed before any arm gets its `k+1`-th;
-4. protected arms before the others at each level;
+3. protected arms first: every seed slot of every live protected arm at the rung is issued before any slot of a non-protected arm at that rung (R10: "controls get their full seed count before any arm in their group is compared against them");
+4. seed level: every arm gets its `k`-th seed before any arm gets its `k+1`-th;
 5. the group with the fewest jobs issued at that rung;
-6. a random priority from `tie_seed`.
+6. a random priority, `decision_rng(tie_seed, "allocation", group, rung, arm_key)`.
 
 - *Decision: a round-robin over groups by seed level, not a normalised UCB. A sweep that is stopped early then has every arm of every group at the same seed count, which is the state a paired analysis needs, and the anchors are never behind (defects 4, 19, 24). The cost is that no arm is explored ahead of another; the audit found the exploration bonus did harm and no good.*
-- Invariant, in issued seed slots: a non-protected arm at a rung never has more than any live protected arm of its group.
+- *Decision (changed by review 1, R10): every anchor slot of a rung is issued before any other slot of that rung, not merely first within each seed level. R10 asks for the controls' full seed count before any arm is compared against them; with anchors first only per level, `uniform` could lead a pruning comparison with 2 of its 3 seeds. Issuing the anchors' slots first costs no jobs in total and delays the rung's other arms by those few jobs. Pruning checkpoints (§4.4) wait for the anchors' last slot as well.*
+- Invariants: (a) in issued slots, no non-protected arm at a rung has a slot issued while a live protected arm of its group at that rung has a slot not yet issued; (b) no arm is compared against an anchor with fewer finished seed slots than itself: a checkpoint waits for every anchor slot of the rung, and a promotion waits for the whole rung.
 
 ### 4.7 Group states (R13)
 
@@ -158,7 +165,7 @@ No AUC enters the choice of the next job. Jobs are ordered by:
 
 ### 4.8 The decision log (R12)
 
-Every promotion, prune, arm failure and halt appends one record to `decisions` in `scheduler.json`: group, rung, reason, quota and its base, each candidate's score, ok seeds and seed failures, the tied set, who was promoted and who was stopped, `extended_by`, the duplicate classes found (§5.8), `tie_seed` and the result count at that moment. Each stopped arm also carries its `stop_reason`.
+Every promotion, prune, arm failure and halt appends one record to `decisions` in `scheduler.json`: group, rung, reason, quota and its base, each candidate's score, ok seeds and seed failures, the tied set, who was promoted and who was stopped, `extended_by`, the methods and score families the cap left uncovered (§4.3), the duplicate classes found (§5.8), `tie_seed` and the result count at that moment. Each stopped arm also carries its `stop_reason`. Records name arms by `Arm.label()`, the name the report and the analysis use; the selection works on `arm_key` (canonical JSON) and the scheduler maps keys to labels when it writes the record.
 
 - *Decision: the log lives in `scheduler.json`, not in a second file, because the state file is already written atomically with every change, so the log can never disagree with the statuses.*
 - Reason classes: `evidence`, `tie_draw`, `no_evidence`, `no_selection`, `dominated`, `failure`, `halt`.
@@ -167,14 +174,30 @@ Every promotion, prune, arm failure and halt appends one record to `decisions` i
 
 `state_dir=None` keeps a scheduler in memory, for simulations and property tests (the W2 replay had to patch the writes out). With a directory, behaviour is as now: append the result, then save the state.
 
+**The tie seed on resume (review 1, worst case 8).** `SWEEP_TIE_SEED` set to a value other than the saved `tie_seed` refuses to start (exit code 2), with a message naming both values. Unset, the saved value is used. A silent change would draw every later decision from another generator, and the log would no longer reproduce from the state.
+
 ### 4.10 Tests (W2 §8)
 
-All from the audit's list, with Hypothesis where it says "property": permutation invariance, rename invariance, all-zero group, all-zero rung 1 with expansions, tie-break determinism, lucky seed, leader regression, minimum seeds, prior does not shrink, promotion ignores variance, monotone, allocation scale invariance, anchors first, retry parity, failure storm, failed seed with ok seeds, quota base, key stability, decision-log completeness, replay equals state, and the fairness simulation.
+All from the audit's list, with Hypothesis where it says "property": permutation invariance, rename invariance (on `select` and on the whole scheduler), all-zero group, all-zero rung 1 with expansions, tie-break determinism, lucky seed, leader regression, minimum seeds, prior does not shrink, promotion ignores variance, monotone, allocation scale invariance, anchors first, retry parity, failure storm, failed seed with ok seeds, quota base, key stability, decision-log completeness, replay equals state (by a hand replay and through `Scheduler.load`), and the fairness simulation. Added by review 1: pruning independent of arrival order, means independent of summation order, priorities independent of the other candidates, the coverage cap and the planned budget, duplicates counting once for coverage, and the tie seed refused on resume.
 
-**The fairness simulation** runs synthetic sweeps in memory: 4 methods × 6 arms in one group, each method with the same six score settings, AUC = quality × rung gain + seed block + noise.
+**The fairness simulation** runs synthetic sweeps in memory: 4 methods × 6 arms in one group, each method with the same six score settings, AUC = quality × rung gain + seed block + noise, and exactly 0 when quality × rung gain is 0 (so an all-zero rung is all zero, and reaches the `no_evidence` rule). Results arrive one at a time from a pool of jobs in flight, in an order the test can permute, and the simulation can inject failures (an isolated training failure, a failure storm, infrastructure failures).
 - With equal qualities, each method's share of finalists is within 0.10 of one quarter, for the arm list and for the list reversed.
 - With an all-zero first rung, every method reaches rung 1 in every sweep.
 - The best arm (true quality 0.9 against 0.2–0.6) reaches the final round in at least 85% of sweeps. *Decision: 85%. A throwaway simulation of the promotion and pruning rules (48 arms, no expansions) gave 94% over 2,000 sweeps; the margin allows for the test's smaller sample and its different arm set. If the test measures less, the plan says to stop and report, not to lower the bar.*
+
+### 4.11 Global invariants
+
+These hold for the whole scheduler, not for one function, so each is tested at the scheduler level (a `Scheduler` or a simulated sweep), besides any unit test. The plan names the tests; its Review Focus repeats this list.
+
+| # | Invariant | Pinned by (plan task) |
+|---|---|---|
+| G1 | No decision (promotion, prune, failure, halt, the order of jobs aside) depends on arm order, arm names, result arrival order, dict or set iteration order, or float summation order. | arm order: `test_survivors_do_not_depend_on_the_order_of_the_arm_list` (4). Names: `test_renaming_methods_leaves_each_methods_share_of_finalists_unchanged` (7). Arrival: `test_pruned_set_does_not_depend_on_arrival_order_within_a_rung` and its property form `test_pruned_set_is_the_same_for_any_arrival_order` (5); `test_no_decision_depends_on_result_arrival_order` (27). Hash order: `test_no_decision_depends_on_the_hash_seed` (27). Summation: `test_mean_score_does_not_depend_on_summation_order` (1) and `test_a_bucket_does_not_flip_with_arrival_order` (27). |
+| G2 | Every decision is reproducible from (state, `tie_seed`). | `test_tie_seed_and_decisions_survive_save_and_load`, `test_a_resumed_sweep_does_not_draw_again`, `test_a_changed_tie_seed_on_resume_is_refused` (4); `test_resume_through_load_equals_an_uninterrupted_run` (7); `test_every_promotion_is_recomputed_from_its_record` (27). |
+| G3 | Every stopped arm has exactly one logged reason, and it is consistent with its decision: `cut_evidence`, `cut_tie_draw`, `cut_no_evidence`, `dominated`, `failure` and `halted` belong to decisions of reason `evidence`, `tie_draw`, `no_evidence`, `dominated`, `failure` and `halt`. | `test_every_stopped_arm_has_exactly_one_logged_reason` (7), with isolated failures and a failure storm injected. |
+| G4 | Coverage never takes a sweep over its planned budget: the extension is capped (§4.3) and the ladder plans with the cap. | `test_coverage_extension_is_capped_and_records_what_it_left_out` (1); `test_ladder_counts_the_coverage_extension` (4); `test_an_all_zero_sweep_stays_within_the_planned_budget` (7); `test_no_sweep_exceeds_its_planned_budget` (27). |
+| G5 | Anchors are never behind (§4.6 invariants a and b). | `test_anchors_are_never_behind`, `test_no_arm_is_compared_against_an_anchor_with_fewer_seeds` (6); `test_anchors_are_never_behind_in_a_whole_sweep` (27). |
+
+G4 counts jobs without retries: the ladder has never priced retries, and the budget guard's `can_start` (`sweep/budget.py`) refuses any job, a retry included, whose spend would pass the cap.
 
 ## 5. The methods (W4 §11)
 
@@ -190,7 +213,8 @@ Now: promotion runs every update (`methods/_slots.py:141`, `methods/buffer_score
 
 - **Interval in episodes.** Promotion runs when `promote_every_episodes × task.max_steps` vector steps have passed since the last one, read from the step counter.
   - *Decision: 2.0 episodes, for the slot table and for the population plan (§5.3). An episode in flight at a replacement is stale; the next one from that slot is fresh and lasts at most `max_steps`; so two episode lengths are the shortest interval that gives every env one full, fresh episode. It applies to `visited_count` too, which shares the table and lost up to 32% of its outcomes (W4 §5).*
-- **What is replaced.** Only slots that are trusted (3 fresh outcomes, `buffer_scored.py:133-135`), lowest score probability first, ties at random. The staleness term no longer chooses. If fewer are eligible than the 10%, fewer are replaced. A slot therefore lives for at least 3 of its own episodes.
+- **What is replaced.** A slot is eligible once it has 3 fresh outcomes since it was filled (`min_count`, the count `buffer_scored.py:133-135` already keeps), whatever its trust. When the score is informative (§5.3: at least 2 trusted slots and the spread test passes), the eligible slots go lowest score probability first, ties at random. When it is flat or untrusted, §5.3's exploratory replacement applies: a random choice of the eligible slots, by `ctx.gen`. Either way the number replaced is `min(ceil(promote_frac × ic_capacity), eligible)`, the 10% of today; the staleness term no longer chooses. A slot therefore lives for at least 3 of its own episodes.
+  - *Decision (changed by review 1, worst case 2): eligibility by outcome count, not by trust. Only trusted slots being replaceable would freeze the table after the first fill under a score that never trusts, which is the freeze of defect 10 moved into `buffer_scored`.*
 - **New slots** get the current episode count as their stamp.
 - Logged: mean slot lifetime in episodes.
 
@@ -206,9 +230,13 @@ Now: `ball` and `genetic` do nothing when the spread test fails (`methods/propos
 - *with no information, the only justified move is a neutral one that keeps most of the population measurable while still moving starts, so that a first success can appear;*
 - *10% is the fraction the slot table already replaces per promotion.*
 
-Targets are chosen by outcome count, not by trust, so a flat score and an untrusted score behave identically. Each plan logs its kind (`score`, `explore`, `skipped`) and, when skipped, the reason.
+Targets are chosen by outcome count, not by trust, so a flat score and an untrusted score behave identically. Each plan is counted by its kind (`score`, `explore`, `skipped`), with one counter per cause (W4 §11, instrument 3: "plans attempted against plans executed, and the reason a plan was skipped"):
+- `explore`, because fewer than 2 slots are trusted (`untrusted`) or because the spread test failed (`flat`);
+- `skipped`, because fewer than 2 slots have a fresh outcome (`too_few_measured`) or because the score plan returned no targets (`score_plan_empty`).
 
-For `buffer_scored`, a flat or untrusted score gives a uniform draw over the table (it already does for softmax scores; §5.1 makes it true for rank scores).
+The three methods also report `trusted_share`, trusted slots over K (W4 §11, instrument 2). Their draw is uniform over the population, so they report no draw concentration (§6).
+
+For `buffer_scored`, a flat or untrusted score gives a uniform draw over the table (it already does for softmax scores; §5.1 makes it true for rank scores), and its replacement follows §5.2.
 
 **Plan interval.** `update_every = 20` iterations (`_population.py:47`, `:164`) becomes `plan_every_episodes = 2.0` (§5.2).
 
@@ -233,7 +261,7 @@ Now: the switch is permanent on the first reward of any env (`methods/phased.py:
 
 - **Trust.** `SuccessClassifier` reads trust from a table that `forget` zeroes (`scores/side_models.py:174-175`, `:214`). Fix: a flag set at the first recorded success and never cleared.
 - **Features.** The module asks for scaled features (`side_models.py:5-7`) and gets raw ones (`train.py:638`). Fix: the side-model base standardises with a running mean and variance (`ppo/normalizer.py`), for the classifier and RND.
-- Logged: each side model's loss.
+- Logged: each side model's loss, NaN before its first training step: the classifier, RND and `step_distance` (W4 §11, instrument 6). `step_distance` is trained by `observe_transitions` (`side_models.py:379-401`) inside `visited_count` with `count="embedding"`, which reports it as `side/loss` next to the `side/wall_ms_per_update` it already reports (`methods/visited_count.py:153-161`).
 
 ### 5.7 The contact check (W4 §11.7)
 
@@ -247,7 +275,7 @@ The regression test counts full checks per offer (zero), not seconds.
 
 - **Fingerprint.** `train.run` hashes the per-iteration policy loss, value loss and curriculum return into `RunResult.train_fingerprint`.
 - **Before every cut** the scheduler groups the rung's ok results by (seed, fingerprint). Arms that share a fingerprint on every seed they have in common form a duplicate class, written into the decision record and the report.
-  - *Decision: flag, do not act. Duplicates tie exactly, so the draw treats them equally, and removing arms at this point would be a second selection rule.*
+  - *Decision: flag, do not remove. Duplicates tie exactly, so the draw treats them equally, and removing arms at this point would be a second selection rule. One use is made of the classes (review 1, worst case 6): in stratified coverage a class counts as one candidate (§4.3), so coverage is not spent on replicates. Outside the coverage passes, members are ordinary candidates.*
 - **Before analysis**, the same function fills `res_duplicate_training`, and the analysis prints the count.
 - **Inertness tests.** For every method that takes a score: an informative score gives a different start distribution from a flat one, and two different scores give different starts.
 
@@ -287,10 +315,12 @@ The report's arm rows carry `arm_id`. `cross_check` matches on it, and a report 
 ### 8.3 Paired statistics and power (defects 24–26)
 
 - **The leaderboard** scores each arm on its own ok seeds and compares it with `uniform` on the seeds they share (`analysis.py:428` now truncates the whole group).
+- **Pairs (review 1, worst case 7).** Two arms are paired on base seed (`seed % 1000`). A retried slot (seed ≥ 1000) lies outside the seed block of the other arm's first attempt, so a pair is kept only when both sides ran the same seed: both first attempts, or both retried on the same base with the same attempt. Every other pair on a base is left out and counted (`n_excluded_retries` on the row).
 - **The test** is an exact paired sign-flip test on the per-seed differences.
 - **Power is stated with every verdict:** the smallest two-sided p the seed count can reach (2 / 2ⁿ) and the simulated power.
   - With 5 paired seeds the smallest p is 0.0625, so at 0.05 the test cannot reject. **The sweep's own final round therefore gives no "better" or "worse" verdict.** It reports the paired difference and says so.
   - *Decision: a verdict needs at least 8 paired fresh seeds (confirmation, I7). A throwaway simulation of the test gave power 0.94 at 8 seeds for an effect of 1.5 sd of the differences, 0.65 for 1.0 sd, and a false-positive rate of 0.043.*
+- **The dashboard keeps working unchanged (D3).** A row below 8 paired seeds gets the existing verdict `not tested` (`results/common.py:19`), one of the verdicts the dashboard already knows (`dashboard/app.js:26-28`), with the reason in a new column `verdict_reason` ("k paired seeds, 8 needed"). The leaderboard keeps every column the dashboard reads (`dashboard/datasets.py:1153-1178`: `rank`, `k`, `normalised`, `raw_diff_vs_uniform`, `prob_improvement`, `p_bh`, `verdict`, `evidence`, `statuses`, and `iqm_k`). Where a dashboard dataset test pins a verdict or a value that this section legitimately changes, the test's value is re-pinned and the change is listed; nothing under `results/dashboard/` changes.
 
 ## 9. The learnability gate and the pilot (D1)
 
@@ -310,7 +340,7 @@ A sweep that is not a smoke run reads `learnability.json` (`SWEEP_LEARNABILITY_F
 A pilot is a fixed list of jobs with no selection: groups × arms × variants × seeds, at one budget. It is a mode of `sweep-run` (`SWEEP_PILOT=<spec file>`), so it reuses calibration, the worker pool, the budget guard and the ledger. `sweep-launch --pilot <spec file>` passes it to the pod.
 
 - *Decision: a mode of the existing entry point and a TOML spec, not a new runner, because the budget cap must hold for a pilot exactly as for a sweep.*
-- The pilot arm set is `uniform`, `point`, and one arm of each other method (the population methods and `buffer_scored` with the `random` score, which is always trusted).
+- The pilot arm set is `uniform`, `point`, and one arm of each other method (the population methods and `buffer_scored` with the `random` score, which is always trusted). The arms are built directly from (task, task settings, method, score), not taken from `arm_space("rung0")`, which holds sparse tasks only (`sweep/arms.py:245-246`): the dense groups of I1, I4 and I5 need pilot arms too.
 - The same mechanism runs every investigation below: a variant overrides PPO settings or task settings.
 
 ## 10. GPU investigations (D2: protocols, not tasks)
@@ -337,26 +367,32 @@ Each runs with `uv run sweep-launch --pilot pilots/<name>.toml --cap <USD>` once
 
 ## 12. Decisions for the owner to check
 
-| Decision | Value | Section |
-|---|---|---|
-| Promotion score | mean AUC, alone | 4.3 |
-| Tie tolerance | buckets of 0.005 AUC | 4.3 |
-| No-evidence threshold | tied set > 0.5 × quota, or all tied | 4.3 |
-| Stratified coverage over the quota | quota extended, recorded | 4.3 |
-| Tie generator | per decision, from the stored `tie_seed` | 4.3 |
-| Minimum seeds to prune | 2, both sides | 4.4 |
-| Prior | sd 0.20, 2 degrees of freedom | 4.4 |
-| Seeds per rung | (2, 3, 5), each rung on its own seed range | 4.4 |
-| Retries | 1 for every arm; none after a non-finite failure | 4.5 |
-| Failure storm | 25% of at least 8 arms have a failure; the group halts for the sweep | 4.5 |
-| Cross-group allocation | round-robin by seed level, anchors first | 4.6 |
-| Decision log | in `scheduler.json` | 4.8 |
-| Rank temperature | beta 1.0 | 5.1 |
-| Plan and promotion interval | 2.0 episode lengths | 5.2 |
-| Flat or untrusted score | exploratory replacement of 10% | 5.3 |
-| `phased` switch | 4 stored successes and 2.0 episode lengths | 5.5 |
-| Duplicates | flagged, not removed; both `visited_count` variants kept | 3, 5.8 |
-| Wasted-reset measure | episode-level, by start source | 6 |
-| Verdicts | none from the sweep's 5 seeds; 8 paired fresh seeds | 8.3 |
-| Gate threshold | success 0.02, and 0.02 above step 0 | 9.1 |
-| Pilot | a mode of `sweep-run`, TOML spec | 9.3 |
+The owner approved these values; the last column marks each one review 1 changed, with the reason; the review's items are in `docs/superpowers/plans/2026-11-28-sweep-audit-fixes-review-1.md`.
+
+| Decision | Value | Section | Changed by review 1 |
+|---|---|---|---|
+| Promotion score | mean AUC, alone, as `math.fsum` over values sorted by seed | 4.3 | The summation rule is new (worst case 3): a mean near a bucket boundary could flip bucket with arrival order. |
+| Tie tolerance | buckets of 0.005 AUC | 4.3 | — |
+| No-evidence threshold | tied set > 0.5 × quota, or all tied | 4.3 | — |
+| Stratified coverage over the quota | quota extended, recorded, **capped at `min(n_methods + n_score_families, ceil(0.5 × quota))`**; what the cap leaves uncovered is recorded by method and family; a duplicate class counts as one candidate | 4.3 | Was uncapped (worst cases 5 and 6). The cap bounds a rung's overspend and the ladder plans with it; as a consequence D1's per-method and per-family coverage holds only within the cap, and a method that leaves by the cap is recorded (R4). |
+| Tie generator | one per arm and decision, from the stored `tie_seed` | 4.3 | Was one per decision, drawn over the sorted candidates (worst case 4): one arm's failure reshuffled every other arm's draw. |
+| Minimum seeds to prune | 2, both sides | 4.4 | — |
+| When pruning runs | at rung checkpoints, on common base seeds, after the anchors' full count | 4.4 | Was after every result (worst case 1, R10): the pruned set depended on arrival order. |
+| Prior | sd 0.20, 2 degrees of freedom | 4.4 | — |
+| Seeds per rung | (2, 3, 5), each rung on its own seed range | 4.4 | — |
+| Retries | 1 for every arm; none after a non-finite failure | 4.5 | — |
+| Failure storm | 25% of at least 8 arms have a failure; the group halts for the sweep; **checked at seed-level checkpoints** | 4.5 | Was checked on every failure, which made the halt depend on arrival order (global invariant G1). |
+| Cross-group allocation | round-robin by seed level; **every anchor slot of a rung first**; resubmitted jobs before everything | 4.6 | Anchors were first only within each seed level (coverage gap 4, R10). |
+| Tie seed on resume | a different `SWEEP_TIE_SEED` refuses to start | 4.9 | New (worst case 8). |
+| Decision log | in `scheduler.json`, arms named by label | 4.8 | — |
+| Rank temperature | beta 1.0 | 5.1 | — |
+| Plan and promotion interval | 2.0 episode lengths | 5.2 | — |
+| `buffer_scored` replacement | slots with 3 fresh outcomes are eligible whatever their trust | 5.2 | Was trusted slots only (worst case 2): an untrusted score froze the table. |
+| Flat or untrusted score | exploratory replacement of 10%, in `ball`, `genetic`, `walk` and `buffer_scored` | 5.2, 5.3 | `buffer_scored` added (worst case 2). |
+| `phased` switch | 4 stored successes and 2.0 episode lengths | 5.5 | — |
+| Duplicates | flagged, not removed; one candidate for coverage; both `visited_count` variants kept | 3, 5.8 | The coverage use is new (worst case 6). |
+| Wasted-reset measure | episode-level, by start source | 6 | — |
+| Pairing | on base seed; a retried slot pairs only with the same seed | 8.3 | New (worst case 7). |
+| Verdicts | none from the sweep's 5 seeds; 8 paired fresh seeds; below 8 the verdict is `not tested` with a reason column | 8.3 | The wording is new, so the dashboard, which is out of scope, still reads it. |
+| Gate threshold | success 0.02, and 0.02 above step 0 | 9.1 | — |
+| Pilot | a mode of `sweep-run`, TOML spec; arms built from (task, method, score) | 9.3 | The arm construction is new (feasibility 3): dense pilot groups had no arms. |

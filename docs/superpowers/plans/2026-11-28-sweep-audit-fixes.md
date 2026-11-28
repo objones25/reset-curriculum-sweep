@@ -15,7 +15,7 @@
 - **Branch:** `fix/sweep-audit`. Do not push.
 - **Test-first.** Write the test, run it, see it fail for the stated reason, then write the code. A test that passes before the code exists is reported, not kept as is.
 - **Per-task gate, all four, before the commit:**
-  - `uv run pytest -q -m "not slow"`: all pass. **Never run the slow tests** in this plan.
+  - `uv run pytest -q -m "not slow"`: all pass. **Never run the slow tests** in this plan, except in Task 28, which runs each `slow`-marked test once to time it.
   - `uv run ruff check src tests` and `uv run ruff format --check src tests`: clean.
   - `uv run pyright src tests`: **17 errors, the known pre-existing ones. Add none.**
 - **No network and no GPU.** No W&B calls, no RunPod calls, no `sweep-launch` without `--dry-run`, no CUDA. Nothing in this plan spends money.
@@ -26,11 +26,12 @@
 - **Exact values from the spec:**
   - `seeds_per_rung = (2, 3, 5)`; rung `r` runs seeds `100 r + k`; a retry adds `1000 j`.
   - `eta = 3`, `beta = 2.0`, `prior_sd = 0.20`, `prior_dof = 2.0`, `min_seeds_prune = 2`.
-  - `tie_tol = 0.005`, `tie_share = 0.5`.
+  - `tie_tol = 0.005`, `tie_share = 0.5`. Coverage extension cap `min(n_methods + n_score_families, ceil(0.5 × quota))`. A group has at most 8 non-protected methods and 10 score families (family = `arm.score` or `"none"`).
+  - Pruning runs only at rung checkpoints (spec §4.4); the storm check runs at seed-level checkpoints (spec §4.5).
   - `RETRIES = 1`, `INFRA_RETRIES = 2`, `storm_share = 0.25`, `storm_min_results = 8`.
-  - Rank `beta = 1.0`. Plan, promotion and refresh interval `2.0` episode lengths. Exploratory replacement `0.1`.
+  - Rank `beta = 1.0`. Plan, promotion and refresh interval `2.0` episode lengths. Exploratory replacement `0.1`. A `buffer_scored` slot is eligible for replacement after 3 fresh outcomes, whatever its trust.
   - `phased`: 4 trajectories. Gate: success `0.02`, rise `0.02`. Confirmation: 8 paired seeds.
-- **Randomness.** Every draw comes from a seeded generator, and the seed is stored with the result it produced. No decision may read an arm's index, its position in a list, or the order of its name.
+- **Randomness.** Every draw comes from a seeded generator, and the seed is stored with the result it produced. No decision may read an arm's index, its position in a list, or the order of its name. A tie priority is drawn per arm, `decision_rng(tie_seed, group, rung, arm_key)`, never from a position among the other candidates. Means are `math.fsum` over values sorted by base seed.
 - **Style.** Type every signature. Raise a specific exception on bad input; never continue with a default. Bound every loop. Update the module docstring in the same task when a rule in it changes.
 - **Scope.** Do not touch `src/resetsweep/results/dashboard/`, the launcher's pod logic beyond task 11, or the audit files under `docs/audit/`.
 
@@ -44,6 +45,14 @@ Inputs the spec implies and that are most likely to bite. Each has its test in t
 4. **A stale gate file.** A verdict measured at another budget, env count or PPO setting stops the sweep with a message that names the task; it is never silently accepted. Test in task 11.
 5. **A training series with NaN in it** (a rollout in which no episode ended has a NaN curriculum return). The fingerprint treats NaN as a value, so two such runs match only when every other number matches. Test in task 8.
 
+**Global invariants** (spec §4.11). Each must hold for the whole scheduler and is pinned by a scheduler-level test, named here and written in the task given:
+
+- **G1. No decision depends on arm order, arm names, arrival order, dict or set iteration order, or float summation order.** `test_survivors_do_not_depend_on_the_order_of_the_arm_list` (task 4); `test_renaming_methods_leaves_each_methods_share_of_finalists_unchanged` (task 7); `test_pruned_set_does_not_depend_on_arrival_order_within_a_rung` and `test_pruned_set_is_the_same_for_any_arrival_order` (task 5); `test_mean_score_does_not_depend_on_summation_order` (task 1); `test_no_decision_depends_on_result_arrival_order`, `test_no_decision_depends_on_the_hash_seed` and `test_a_bucket_does_not_flip_with_arrival_order` (task 27).
+- **G2. Every decision is reproducible from (state, tie_seed).** `test_tie_seed_and_decisions_survive_save_and_load`, `test_a_resumed_sweep_does_not_draw_again`, `test_a_changed_tie_seed_on_resume_is_refused` (task 4); `test_resume_through_load_equals_an_uninterrupted_run` (task 7); `test_every_promotion_is_recomputed_from_its_record` (task 27).
+- **G3. Every stopped arm has exactly one logged reason, consistent with its decision.** `test_every_stopped_arm_has_exactly_one_logged_reason` (task 7), with isolated failures and a failure storm injected.
+- **G4. Coverage never exceeds the budget.** `test_coverage_extension_is_capped_and_records_what_it_left_out` (task 1); `test_ladder_counts_the_coverage_extension` (task 4); `test_an_all_zero_sweep_stays_within_the_planned_budget` (task 7); `test_no_sweep_exceeds_its_planned_budget` (task 27).
+- **G5. Anchors are never behind.** `test_anchors_are_never_behind` and `test_no_arm_is_compared_against_an_anchor_with_fewer_seeds` (task 6); `test_anchors_are_never_behind_in_a_whole_sweep` (task 27).
+
 ---
 
 ## File Structure
@@ -54,7 +63,7 @@ src/resetsweep/
   fingerprint.py           NEW  hash of a run's training series
   train.py                 RunResult v3; first success; wall split; guard; optimizer steps; ledger metrics
   ppo/update.py            kl_policy; finite check before each step; steps planned
-  sweep/selection.py       NEW  pure: buckets, priorities, promotion, intervals, domination
+  sweep/selection.py       NEW  pure: buckets, priorities, promotion, coverage cap, intervals, domination
   sweep/decisions.py       NEW  Decision record, reason classes, JSON codec
   sweep/duplicates.py      NEW  pure: duplicate classes from (arm, seed, fingerprint)
   sweep/scheduler.py       SchedulerConfig, state v3, calls the three modules
@@ -63,6 +72,7 @@ src/resetsweep/
   sweep/pilot.py           NEW  PilotSpec (TOML), PilotScheduler
   sweep/learnability.py    NEW  pure: gate verdicts, the gate file
   sweep/arms.py            group_label; arm_space(tasks=, variants=); own_success frontier arm
+  sweep/ladder.py          projects the coverage extension
   sweep/main.py            SchedulerConfig from settings; pilot mode; gate enforcement
   sweep/pool.py            failure kinds
   launch/launcher.py       --pilot
@@ -78,13 +88,16 @@ src/resetsweep/
   results/paired.py        NEW  sign-flip test, attainable p, power
 pilots/*.toml              NEW  the pilot specs of spec §10
 tests/                     one test file per new module; existing files extended
+  conftest.py              make_result; make_outcomes (moved from tests/scores/conftest.py)
+  sweep/sweep_sim.py       synthetic sweeps (task 7)
+  sweep/test_invariants.py the global invariants at scheduler level (task 27)
 ```
 
 ---
 
 ### Task 1: Selection: the promotion rule
 
-Spec §4.3.
+Spec §4.3, §4.11 (G1, G4).
 
 **Files:**
 - Create: `src/resetsweep/sweep/selection.py`
@@ -103,6 +116,7 @@ Spec §4.3.
       score_family: str   # arm.score or "none"
       score: float        # mean ok AUC at the rung; finite
       n_ok: int           # >= 1
+      dup_class: str | None = None   # id of its exact-duplicate class (task 8 fills it); a class counts once for coverage
 
   @dataclass(frozen=True)
   class Selection:
@@ -111,16 +125,21 @@ Spec §4.3.
       cut: tuple[str, ...]        # keys, sorted
       tied: tuple[str, ...]       # the bucket at the cut when it straddles the cut, else ()
       quota: int
-      extended_by: int            # places added for coverage; 0 unless no_evidence
+      extended_by: int            # places added for coverage; 0 unless no_evidence; <= coverage_cap(...)
+      uncovered_methods: tuple[str, ...] = ()    # methods of the tied bucket the cap left with no promoted arm, sorted
+      uncovered_families: tuple[str, ...] = ()   # the same for score families
 
   def decision_rng(tie_seed: int, *identity: str | int) -> np.random.Generator
+  def priority(tie_seed: int, *identity: str | int) -> float      # decision_rng(tie_seed, *identity).random()
   def bucket_of(score: float, *, tie_tol: float) -> int
-  def mean_score(aucs: Sequence[float]) -> float
-  def select(candidates: Sequence[Candidate], *, quota: int, tie_tol: float,
-             tie_share: float, rng: np.random.Generator) -> Selection
+  def mean_score(aucs_by_seed: Mapping[int, float]) -> float      # math.fsum of the values sorted by seed, / n
+  def coverage_cap(*, n_methods: int, n_families: int, quota: int) -> int   # min(n_methods + n_families, ceil(0.5 * quota))
+  def select(candidates: Sequence[Candidate], *, quota: int, tie_tol: float, tie_share: float,
+             tie_seed: int, decision_id: tuple[str | int, ...]) -> Selection
+      # candidate c's priority is priority(tie_seed, *decision_id, c.key): it does not depend on the other candidates
   ```
 
-- [ ] **Step 1: Write the failing tests.** Helpers in the test file: `_c(key, score, method="m", fam="f", n_ok=2) -> Candidate`; `_sel(cands, quota, seed=0)` calling `select(..., tie_tol=0.005, tie_share=0.5, rng=decision_rng(seed, "g", 0))`; `_zero_group()` building every non-protected rung-0 arm of `maze` from `arm_space("rung0")` (62 today: 8 methods) as candidates at score 0.0 with `key=arm.label()`; `_q(cands) = math.ceil(len(cands) / 3)`.
+- [ ] **Step 1: Write the failing tests.** Helpers in the test file: `_c(key, score, method="m", fam="f", n_ok=2, dup_class=None) -> Candidate`; `_sel(cands, quota, seed=0)` calling `select(..., tie_tol=0.005, tie_share=0.5, tie_seed=seed, decision_id=("g", 0))`; `_zero_group()` building every non-protected rung-0 arm of `maze` from `arm_space("rung0")` (62 today: 8 methods, 10 score families) as candidates at score 0.0 with `key=arm.label()` and `score_family=arm.score or "none"`; `_q(cands) = math.ceil(len(cands) / 3)`.
   ```python
   def test_distinct_scores_promote_the_top_quota():
       s = _sel([_c("a", 0.5), _c("b", 0.4), _c("c", 0.3), _c("d", 0.2)], quota=2)
@@ -148,8 +167,10 @@ Spec §4.3.
       by_key = {c.key: c for c in cands}
       assert s.reason == "no_evidence" and len(s.tied) == len(cands)
       assert {by_key[k].method for k in s.promoted} == {c.method for c in cands}       # 8 methods
-      assert {by_key[k].score_family for k in s.promoted} == {c.score_family for c in cands}
-      assert len(s.promoted) == _q(cands) + s.extended_by
+      assert {by_key[k].score_family for k in s.promoted} == {c.score_family for c in cands}   # 10 families
+      assert len({c.score_family for c in cands}) == 10
+      assert (len(s.promoted), s.extended_by, s.uncovered_methods, s.uncovered_families) == (_q(cands), 0, (), ())
+      # quota 21 >= 8 + 10, so coverage fits without an extension
 
   def test_large_tie_keeps_the_arms_above_it_and_stratifies_the_rest():
       zero = _zero_group()
@@ -157,11 +178,53 @@ Spec §4.3.
       s = _sel(top + zero[9:], quota=_q(zero))
       assert s.reason == "no_evidence" and {c.key for c in top} <= set(s.promoted)
 
-  def test_coverage_extends_the_quota_and_says_by_how_much():
-      # 2 methods with disjoint score families: 7 + 5 = 12 strata to cover, 7 places.
+  def test_coverage_extension_is_capped_and_records_what_it_left_out():       # G4
+      assert coverage_cap(n_methods=2, n_families=12, quota=7) == 4               # min(14, ceil(3.5))
+      assert coverage_cap(n_methods=8, n_families=10, quota=21) == 11
+      assert coverage_cap(n_methods=1, n_families=1, quota=21) == 2
+      # 2 methods with disjoint score families: 2 + 12 strata, 7 places, cap 4: 11 promoted, one family left out.
       cands = [_c(f"ball/f{i}", 0.0, "ball", f"f{i}") for i in range(7)] + [_c(f"buf/g{i}", 0.0, "buf", f"g{i}") for i in range(5)]
       s = _sel(cands, quota=7)
-      assert (s.reason, len(s.promoted), s.extended_by) == ("no_evidence", 12, 5)
+      fams = {c.key: c.score_family for c in cands}
+      assert (s.reason, len(s.promoted), s.extended_by, s.uncovered_methods) == ("no_evidence", 11, 4, ())
+      assert len(s.uncovered_families) == 1 and s.uncovered_families[0] not in {fams[k] for k in s.promoted}
+
+  def test_a_duplicate_class_counts_once_for_coverage():                     # spec 4.3, review 1 worst case 6
+      # 6 ball arms that are one duplicate class (families f0..f5) and 6 distinct buf arms (g0..g5); all zero.
+      # quota 4, cap min(2 + 12, 2) = 2: 6 places. The class covers f0..f5 with one pick, so the rest go to buf.
+      cands = [_c(f"b{i}", 0.0, "ball", f"f{i}", dup_class="B") for i in range(6)] + [_c(f"u{i}", 0.0, "buf", f"g{i}") for i in range(6)]
+      for seed in range(20):
+          s = _sel(cands, quota=4, seed=seed)
+          assert len(s.promoted) == 6 and sum(k.startswith("b") for k in s.promoted) == 1
+          assert len(s.uncovered_families) == 1 and s.uncovered_families[0].startswith("g")
+
+  def test_mean_score_does_not_depend_on_summation_order():                  # G1, review 1 worst case 3
+      naive_a, naive_b = (0.1 + 0.2) + 0.3, (0.3 + 0.2) + 0.1
+      assert naive_a != naive_b and bucket_of(naive_a / 3, tie_tol=0.005) != bucket_of(naive_b / 3, tie_tol=0.005)   # guard: 40 vs 39
+      assert mean_score({0: 0.1, 1: 0.2, 2: 0.3}) == mean_score({2: 0.3, 1: 0.2, 0: 0.1}) == math.fsum([0.1, 0.2, 0.3]) / 3
+
+  @given(st.dictionaries(st.integers(0, 2999), st.floats(0.0, 1.0), min_size=1, max_size=8), st.randoms(use_true_random=False))
+  def test_mean_score_is_the_same_float_for_any_insertion_order(values, rnd):
+      items = list(values.items()); rnd.shuffle(items)
+      assert mean_score(dict(items)) == mean_score(values)                       # exact equality, not approx
+
+  def test_dropping_a_cut_candidate_leaves_the_tie_draw_winners():           # review 1 worst case 4
+      cands = [_c(f"hi{i}", 0.9) for i in range(4)] + [_c(f"mid{i}", 0.5) for i in range(3)] \
+            + [_c(f"lo{i}", 0.1) for i in range(5)]
+      for seed in range(20):
+          before = _sel(cands, 6, seed)
+          after = _sel([c for c in cands if c.key != "lo0"], 6, seed)
+          assert before.reason == after.reason == "tie_draw" and after.promoted == before.promoted
+
+  @given(st.integers(0, 2**31 - 1), st.integers(0, 19))
+  def test_one_candidate_dropping_out_moves_at_most_one_place(seed, gone):     # review 1 worst case 4
+      # 20 tied arms of one method and one family: after coverage, places go by priority alone.
+      cands = [_c(f"k{i}", 0.0) for i in range(20)]
+      before = _sel(cands, 7, seed); after = _sel([c for c in cands if c.key != f"k{gone}"], 7, seed)
+      if f"k{gone}" in before.promoted:
+          assert set(before.promoted) - {f"k{gone}"} <= set(after.promoted) and len(set(after.promoted) - set(before.promoted)) == 1
+      else:
+          assert after.promoted == before.promoted
 
   def test_same_seed_same_draw_and_seeds_differ():
       cands = _zero_group()
@@ -217,14 +280,15 @@ Spec §4.3.
       for bad in ([_c("a", 0.1), _c("a", 0.2)], [_c("a", math.nan)]):
           with pytest.raises(ValueError): _sel(bad, 1)
       with pytest.raises(ValueError): _sel([_c("a", 0.1)], -1)
+      for bad_mean in ({}, {0: math.nan}):
+          with pytest.raises(ValueError): mean_score(bad_mean)
   ```
 - [ ] **Step 2: Run.** `uv run pytest tests/sweep/test_selection.py -q`. Expected: FAIL, `ModuleNotFoundError: resetsweep.sweep.selection`.
 - [ ] **Step 3: Implement `selection.py`.** The algorithm of `select`, which the tests do not fully determine:
   ```
-  sort candidates by key                         # the only use of the key: it fixes which draw an arm gets
-  prio[i] = rng.random(n)[i]                     # one draw per candidate, independent of scores
+  prio[c] = priority(tie_seed, *decision_id, c.key)   # one draw per arm, independent of scores and of the other candidates
   if n <= quota: return no_selection, all promoted
-  order = candidates by (bucket desc, prio desc)
+  order = candidates by (bucket desc, prio desc, key asc)   # the key only breaks an exact tie of two float priorities
   cut_bucket = bucket of order[quota - 1]
   above = buckets > cut_bucket; tied = bucket == cut_bucket; below = the rest
   places = quota - len(above)
@@ -233,15 +297,20 @@ Spec §4.3.
   if not all_one_bucket and len(tied) <= tie_share * quota:
       return tie_draw: above + the first `places` of tied in prio order
   # no_evidence: walk tied in prio order, three passes, never picking an arm twice
-  covered_methods, covered_families = those of `above`
-  pass 1: pick an arm whose method is not covered; mark its method and its family covered
-  pass 2: pick an arm whose score family is not covered; mark both
-  pass 3: pick in prio order until len(picks) == places   (skipped when len(picks) >= places)
+  limit = places + coverage_cap(n_methods=#distinct methods of the candidates,
+                                n_families=#distinct families of the candidates, quota=quota)
+  members(c) = every candidate with c's dup_class, or [c] when dup_class is None
+  covered_methods, covered_families = the methods and families of members(a) for every a in `above`
+  pass 1: while len(picks) < limit: pick the next arm whose method is not covered and whose dup_class has no pick;
+          mark the methods and families of members(arm) covered
+  pass 2: the same, for an arm whose score family is not covered
+  pass 3: pick in prio order until len(picks) >= places
+  uncovered_methods / uncovered_families = those of `tied` still not covered, sorted
   extended_by = max(0, len(picks) - places)
   ```
-  `decision_rng` seeds `np.random.default_rng` with `[tie_seed, *four 32-bit words of sha256(json.dumps(identity))]`, so it does not use Python's `hash`. `mean_score` raises `ValueError` on an empty or non-finite list.
+  `decision_rng` seeds `np.random.default_rng` with `[tie_seed, *four 32-bit words of sha256(json.dumps(identity))]`, so it does not use Python's `hash`. `mean_score` raises `ValueError` on an empty mapping or a non-finite value. `coverage_cap` raises `ValueError` on a negative count or `quota < 0`.
 - [ ] **Step 4: Run.** Same command. Expected: PASS. Then the per-task gate.
-- [ ] **Step 5: Commit.** `feat(sweep): position-free promotion with seeded ties and stratified coverage`
+- [ ] **Step 5: Commit.** `feat(sweep): position-free promotion with per-arm seeded ties and capped stratified coverage`
 
 ---
 
@@ -258,12 +327,14 @@ Spec §4.4.
   ```python
   def shrunk_sd(values: Sequence[float], *, prior_sd: float, prior_dof: float) -> float
   def interval(values: Sequence[float], *, beta: float, prior_sd: float, prior_dof: float) -> tuple[float, float]   # (lcb, ucb)
-  def dominated(values_by_key: Mapping[str, Sequence[float]], *, protected: Collection[str],
+  def dominated(values_by_key: Mapping[str, Mapping[int, float]], *, protected: Collection[str],
                 min_seeds: int, beta: float, prior_sd: float, prior_dof: float) -> tuple[frozenset[str], str | None]
-      # (keys to prune, the leader's key or None). Keys with no values are ignored.
+      # (keys to prune, the leader's key or None). Values are keyed by base seed, and every key must have the
+      # same seed set (the participants of one checkpoint, spec 4.4): ValueError otherwise. Each key's values
+      # are taken in seed order, so the means are summed in one order whatever the mapping's insertion order.
   ```
 
-- [ ] **Step 1: Write the failing tests.** `_dom(values, protected=())` calls `dominated(..., min_seeds=2, beta=2.0, prior_sd=0.20, prior_dof=2.0)`.
+- [ ] **Step 1: Write the failing tests.** `_dom(values, protected=())` turns each list into `{seed: value}` by position and calls `dominated(..., min_seeds=2, beta=2.0, prior_sd=0.20, prior_dof=2.0)`. `_equal_lengths(max_keys)` is the strategy `st.integers(1, 5).flatmap(lambda n: st.dictionaries(st.text("abcdef", min_size=1, max_size=3), st.lists(st.floats(0.0, 1.0), min_size=n, max_size=n), min_size=2, max_size=max_keys))`.
   ```python
   def test_shrunk_sd_hand_computed():
       assert shrunk_sd([0.0, 0.0], prior_sd=0.20, prior_dof=2.0) == pytest.approx(0.1632993, abs=1e-6)   # sqrt(2*0.04/3)
@@ -285,26 +356,38 @@ Spec §4.4.
       values = {"lead": [x], **{f"z{i}": [0.0] for i in range(m - 1)}}
       assert _dom(values) == (frozenset(), None)
 
-  @given(st.dictionaries(st.text("abcdef", min_size=1, max_size=3),
-                         st.lists(st.floats(0.0, 1.0), min_size=1, max_size=5), min_size=2, max_size=12))
+  @given(_equal_lengths(12))
   def test_pruned_arms_and_their_leader_have_the_minimum_seeds(values):
       pruned, leader = _dom(values)
-      assert all(len(values[k]) >= 2 for k in pruned)
-      assert not pruned or (leader is not None and len(values[leader]) >= 2)
+      n = len(next(iter(values.values())))
+      if n < 2:
+          assert (pruned, leader) == (frozenset(), None)          # nobody has the minimum seeds
+      else:
+          assert not pruned or (leader is not None and leader not in pruned)
 
-  @given(st.dictionaries(st.text("abcdef", min_size=1, max_size=3),
-                         st.lists(st.floats(0.0, 1.0), min_size=1, max_size=5), min_size=2, max_size=8),
-         st.integers(1, 40))
+  @given(_equal_lengths(8), st.integers(1, 40))
   def test_adding_zero_arms_never_prunes_more_of_the_others(values, extra):   # the prior does not shrink
-      more = {**values, **{f"zero{i}": [0.0, 0.0] for i in range(extra)}}
+      n = len(next(iter(values.values())))
+      more = {**values, **{f"zero{i}": [0.0] * n for i in range(extra)}}
       assert _dom(more)[0] & set(values) == _dom(values)[0]
+
+  def test_keys_with_different_seed_sets_are_an_error():                     # comparisons are on common seeds
+      with pytest.raises(ValueError, match="common"): _dom({"a": [0.1, 0.2], "b": [0.3]})
+      with pytest.raises(ValueError, match="common"):
+          dominated({"a": {0: 0.1, 1: 0.2}, "b": {0: 0.3, 7: 0.4}}, protected=(), min_seeds=2, beta=2.0, prior_sd=0.20, prior_dof=2.0)
+
+  def test_insertion_order_of_the_seeds_changes_nothing():                   # G1
+      kw = dict(protected=(), min_seeds=2, beta=2.0, prior_sd=0.20, prior_dof=2.0)
+      a = dominated({"lead": {0: 0.1, 1: 0.2, 2: 0.3}, "z": {0: 0.0, 1: 0.0, 2: 0.0}}, **kw)
+      b = dominated({"lead": {2: 0.3, 1: 0.2, 0: 0.1}, "z": {2: 0.0, 1: 0.0, 0: 0.0}}, **kw)
+      assert a == b
 
   def test_protected_arms_can_lead_and_are_never_pruned():
       assert _dom({"uniform": [0.0, 0.0], "a": [0.9, 0.9]}, protected={"uniform"})[0] == frozenset()
       assert _dom({"uniform": [0.9, 0.9], "a": [0.0, 0.0]}, protected={"uniform"}) == (frozenset({"a"}), "uniform")
   ```
 - [ ] **Step 2: Run.** `uv run pytest tests/sweep/test_selection.py -q`. Expected: the new tests FAIL with `ImportError`.
-- [ ] **Step 3: Implement.** `sd² = (prior_dof·prior_sd² + (n−1)·s²) / (prior_dof + n − 1)`, with `s² = 0` for `n = 1`; bounds `mean ∓ beta·sd/√n`. The leader is the key with the highest lower bound among keys with at least `min_seeds` values (ties: the smallest key, which changes nothing, since the bound is what prunes). A key is pruned when it is not protected, has at least `min_seeds` values and its upper bound is below the leader's lower bound.
+- [ ] **Step 3: Implement.** `sd² = (prior_dof·prior_sd² + (n−1)·s²) / (prior_dof + n − 1)`, with `s² = 0` for `n = 1`; bounds `mean ∓ beta·sd/√n`, the mean by `math.fsum`. The leader is the key with the highest lower bound among keys with at least `min_seeds` values (ties: the smallest key, which changes nothing, since the bound is what prunes). A key is pruned when it is not protected, has at least `min_seeds` values and its upper bound is below the leader's lower bound.
 - [ ] **Step 4: Run.** Expected: PASS. Then the gate.
 - [ ] **Step 5: Commit.** `feat(sweep): pruning intervals with a fixed prior and a minimum seed count`
 
@@ -316,14 +399,18 @@ Spec §4.3 (key), §4.5 (kinds), §6 (first success).
 
 **Files:**
 - Modify: `src/resetsweep/types.py`, `src/resetsweep/train.py:141-160, 729-748, 814-845`, `src/resetsweep/sweep/pool.py:167-184` and its callers, `src/resetsweep/sweep/main.py:808-865`, `src/resetsweep/sweep/stats.py:112-157` (delete), `src/resetsweep/sweep/scheduler.py:114, 135, 615-624, 904-919`, `src/resetsweep/sweep/report.py:409-415, 428-434`, `src/resetsweep/results/analysis.py:289-320`
-- Test: `tests/conftest.py`, `tests/test_train.py`, `tests/sweep/test_pool.py`, `tests/sweep/test_main.py`, `tests/sweep/test_stats.py`, `tests/sweep/test_scheduler.py`, `tests/sweep/test_report.py`, `tests/results/test_analysis_core.py`
+- Test: `tests/conftest.py`, `tests/test_types.py` (new), `tests/test_train.py`, `tests/sweep/test_pool.py`, `tests/sweep/test_main.py`, `tests/sweep/test_stats.py`, `tests/sweep/test_scheduler.py`, `tests/sweep/test_report.py`, `tests/results/test_analysis_core.py`
 
 **Interfaces:**
 - Produces:
   ```python
   # types.py
   FailureKind = Literal["training", "non_finite", "timeout", "hang", "worker_died", "killed"]
-  class NonFiniteError(RuntimeError): ...        # raised by the guard in task 22; mapped here
+  class NonFiniteError(RuntimeError):            # final signature; the guard of task 22 raises it, unchanged
+      diagnosis: Mapping[str, float | int | str]
+      def __init__(self, diagnosis: Mapping[str, float | int | str]) -> None
+      # "what", "iteration" and "env_steps" are required (ValueError otherwise). str(e) is one line:
+      # "non-finite <what> at iteration <iteration> (env step <env_steps>)", then the other keys sorted, as "key=value"
 
   # train.py
   @dataclass(frozen=True)
@@ -378,7 +465,8 @@ Spec §4.3 (key), §4.5 (kinds), §6 (first success).
         with pytest.raises(ValueError): make_result(status="ok", failure_kind="training")
         with pytest.raises(ValueError): make_result(status="failed", failure_kind=None, error="x")
     ```
-  - `tests/sweep/test_pool.py`, with the file's existing fake runners: a runner that raises `ValueError("boom")` gives `failure_kind == "training"`; one that raises `NonFiniteError("nan in obs")` gives `"non_finite"`; a job past `timeout_s` gives `"timeout"`; a stale heartbeat gives `"hang"`; a worker that exits without a result gives `"worker_died"`.
+  - `tests/sweep/test_pool.py`, with the file's existing fake runners: a runner that raises `ValueError("boom")` gives `failure_kind == "training"`; one that raises `NonFiniteError({"what": "obs", "iteration": 7, "env_steps": 100})` gives `"non_finite"` and an `error` containing `"non-finite obs at iteration 7 (env step 100)"`; a job past `timeout_s` gives `"timeout"`; a stale heartbeat gives `"hang"`; a worker that exits without a result gives `"worker_died"`.
+  - `tests/test_types.py` (new): `str(NonFiniteError({"what": "reward", "iteration": 2, "env_steps": 64, "max_abs_obs": 3.5}))` `== "non-finite reward at iteration 2 (env step 64) max_abs_obs=3.5"`; `NonFiniteError({"what": "obs"})` raises `ValueError`.
   - `tests/sweep/test_main.py`: the result reported for a job killed because its arm is no longer live has `failure_kind == "killed"`; an ok result with a non-finite AUC is reported with `failure_kind == "training"`.
   - `tests/sweep/test_scheduler.py` (define `BALL_A` and `GEN_A` with the file's `_arm` helper if it lacks them):
     ```python
@@ -409,15 +497,15 @@ Spec §4.3 (key), §4.5 (kinds), §6 (first success).
 
 ### Task 4: Scheduler: config, state v3, decision log, promotion
 
-Spec §4.2, §4.3, §4.8, §4.9.
+Spec §4.2, §4.3, §4.8, §4.9, §4.11 (G2, G4).
 
 **Files:**
 - Create: `src/resetsweep/sweep/decisions.py`
-- Modify: `src/resetsweep/sweep/scheduler.py` (module docstring; `:119-134`; `:150-156`; `:269-336`; `:615-624` deleted; `:675-714`; `:728-813`), `src/resetsweep/sweep/arms.py` (gains `group_label`, moved from `report.py:257-261`; update its importers), `src/resetsweep/sweep/main.py:190, 285-306, 349-413, 1414-1424`
-- Test: `tests/sweep/test_decisions.py`, `tests/sweep/test_scheduler.py`, `tests/sweep/test_main.py`
+- Modify: `src/resetsweep/sweep/scheduler.py` (module docstring; `:119-134`; `:150-156`; `:269-336`; `:615-624` deleted; `:675-714`; `:728-813`), `src/resetsweep/sweep/arms.py` (gains `group_label`, moved from `report.py:257-261`; update its importers), `src/resetsweep/sweep/main.py:190, 285-306, 349-413, 1414-1424`, `src/resetsweep/sweep/ladder.py` (docstring `:1-16`; `_promote` `:44-69`)
+- Test: `tests/sweep/test_decisions.py`, `tests/sweep/test_scheduler.py`, `tests/sweep/test_main.py`, `tests/sweep/test_ladder.py`
 
 **Interfaces:**
-- Consumes: `selection.Candidate`, `select`, `decision_rng`, `mean_score` (task 1).
+- Consumes: `selection.Candidate`, `select`, `priority`, `mean_score`, `coverage_cap` (task 1).
 - Produces:
   ```python
   # decisions.py
@@ -433,6 +521,7 @@ Spec §4.2, §4.3, §4.8, §4.9.
       kind: Literal["promotion", "prune", "fail", "halt"]
       group: str; rung: int; reason: ReasonClass
       quota: int | None = None; quota_base: int | None = None; extended_by: int = 0
+      uncovered_methods: tuple[str, ...] = (); uncovered_families: tuple[str, ...] = ()
       candidates: tuple[CandidateRecord, ...] = ()
       tied: tuple[str, ...] = (); promoted: tuple[str, ...] = (); stopped: tuple[str, ...] = ()
       duplicates: tuple[tuple[str, ...], ...] = ()     # filled by task 8
@@ -442,6 +531,9 @@ Spec §4.2, §4.3, §4.8, §4.9.
 
   def decision_to_json(d: Decision) -> dict[str, Any]
   def decision_from_json(row: Mapping[str, Any]) -> Decision
+  # Every arm in a Decision (CandidateRecord.arm, tied, promoted, stopped, leader, duplicates) is an
+  # Arm.label(), never an arm_key: Selection returns keys, and _promote maps them to labels when it
+  # builds the record (the report and the analysis read labels).
 
   # scheduler.py
   Status = Literal["active", "promoted", "pruned", "final", "failed", "halted"]
@@ -482,8 +574,13 @@ Spec §4.2, §4.3, §4.8, §4.9.
   def group_label(group: tuple[str, Kw]) -> str
 
   # main.py
-  Settings.tie_seed: int | None       # SWEEP_TIE_SEED; None draws secrets.randbits(32) at first start
+  Settings.tie_seed: int | None       # SWEEP_TIE_SEED; None draws secrets.randbits(32) at first start;
+                                      # on resume, a value other than the saved tie_seed refuses to start (exit 2)
   SEEDS_PER_RUNG = (2, 3, 5)
+
+  # ladder.py
+  # _promote projects min(n, ceil(n / eta) + coverage_cap(n_methods=, n_families=, quota=ceil(n / eta))) winners
+  # per group, counting the group's non-protected methods and score families with presence > 0
   ```
   `_check_config` moves to `SchedulerConfig.__post_init__` and adds: `2 <= seeds <= 100` for every rung but the last, `1 <= seeds <= 100` for the last, at most 10 rungs, `0 < tie_tol`, `0 < tie_share <= 1`, `prior_sd > 0`, `prior_dof > 0`, `min_seeds_prune >= 2`. `_STATE_VERSION = 3`.
 
@@ -555,6 +652,20 @@ Spec §4.2, §4.3, §4.8, §4.9.
 
   def test_config_rejects_one_seed_before_a_cut():
       with pytest.raises(ValueError): SchedulerConfig(rung_budgets=(1, 3, 9), seeds_per_rung=(1, 3, 5), tie_seed=0)
+
+  def test_decision_records_name_arms_by_label():                # review 1 feasibility 6
+      s = _new(None, _maze()); _step(s, 1000, _by_label({})); s.promotions()
+      labels = {st.arm.label() for st in s.states()}
+      for d in s.decisions():
+          named = {c.arm for c in d.candidates} | set(d.tied) | set(d.promoted) | set(d.stopped)
+          assert named and named <= labels
+  ```
+  `tests/sweep/test_ladder.py`:
+  ```python
+  def test_ladder_counts_the_coverage_extension():               # G4
+      # uniform, point and the 5 visited arms of pendulum_sparse: n = 5, quota 2, cap min(1 + 1, ceil(1.0)) = 1.
+      arms = [a for a in arm_space("rung0") if a.task == "pendulum_sparse" and a.method in ("uniform", "point", "visited")]
+      assert project_ladder(arms, eta=3).per_rung[1]["pendulum_sparse"] == pytest.approx(2 + 3)   # was 2 + 2
   ```
   Helpers these tests name:
   - `_three_arms_at_rung1()` starts from `[UNIFORM_A, POINT_A, WALK_A]`, finishes rung 0 (WALK_A goes up, `no_selection`) and returns the scheduler with WALK_A and its two `p_task` variants.
@@ -563,10 +674,24 @@ Spec §4.2, §4.3, §4.8, §4.9.
   - `_survivors(s)` runs an all-zero rung 0 and returns the arms at rung 1.
 
   `tests/sweep/test_decisions.py`: `decision_from_json(json.loads(json.dumps(decision_to_json(d)))) == d` for a decision with every field set, and for one with the defaults.
-  `tests/sweep/test_main.py`: with `SWEEP_TIE_SEED=11` the saved `scheduler.json` has `config.tie_seed == 11`; without it the value is an int and a restart keeps it; `SWEEP_TIE_SEED=x` gives exit code 2.
-- [ ] **Step 2: Run.** `uv run pytest tests/sweep/test_scheduler.py tests/sweep/test_decisions.py -q`. Expected: FAIL (`ImportError: SchedulerConfig`).
+  `tests/sweep/test_main.py`: with `SWEEP_TIE_SEED=11` the saved `scheduler.json` has `config.tie_seed == 11`; without it the value is an int and a restart keeps it; `SWEEP_TIE_SEED=x` gives exit code 2. And:
+  ```python
+  def test_a_changed_tie_seed_on_resume_is_refused(tmp_path, clock, pool_factory, world, caplog):   # G2, worst case 8
+      # modelled on test_main_refuses_to_resume_on_a_different_repo_ref_naming_both (test_main.py:927)
+      _run(_env(tmp_path, SWEEP_SMOKE="1", SWEEP_TIE_SEED="11"), clock, pool_factory)
+      n_before = len(world.submissions)
+      code = _run(_env(tmp_path, SWEEP_SMOKE="1", SWEEP_TIE_SEED="12"), clock, pool_factory)
+      errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+      assert code == 2 and any("SWEEP_TIE_SEED=12" in m and "saved tie_seed 11" in m for m in errors)
+      assert len(world.submissions) == n_before                                   # nothing was issued
+      assert json.loads((tmp_path / "sweep" / "scheduler.json").read_text())["config"]["tie_seed"] == 11
+      assert _run(_env(tmp_path, SWEEP_SMOKE="1"), clock, pool_factory) == 0      # unset: the saved seed is used
+  ```
+- [ ] **Step 2: Run.** `uv run pytest tests/sweep/test_scheduler.py tests/sweep/test_decisions.py tests/sweep/test_ladder.py tests/sweep/test_main.py -q`. Expected: FAIL (`ImportError: SchedulerConfig`; the ladder test gets 4.0, not 5.0).
 - [ ] **Step 3: Implement.**
-  - `_promote`: candidates are the group's live non-protected arms at the rung with an ok result, as `Candidate(arm_key(arm), arm.method, score_family(arm), mean_score(ok aucs), n_ok)`. `quota = ceil(entered / eta)`, where `entered` counts every non-protected arm of the group whose results or state put it at this rung. Call `select(..., rng=decision_rng(tie_seed, group_label(group), rung))`. Losers get status `pruned` and the stop reason of the selection's reason. Append one `Decision`. The rest of `_promote` (protected arms, expansions) is unchanged.
+  - `_promote`: candidates are the group's live non-protected arms at the rung with an ok result, as `Candidate(arm_key(arm), arm.method, score_family(arm), mean_score({r.seed % 1000: r.auc for the ok results}), n_ok)`. `quota = ceil(entered / eta)`, where `entered` counts every non-protected arm of the group whose results or state put it at this rung. Call `select(..., tie_seed=config.tie_seed, decision_id=(group_label(group), rung))`. Losers get status `pruned` and the stop reason of the selection's reason. Append one `Decision`, with every key mapped to its arm's label and `uncovered_methods` / `uncovered_families` copied from the selection. The rest of `_promote` (protected arms, expansions) is unchanged.
+  - `main.py`, on resume: compare `Settings.tie_seed` with the loaded `config.tie_seed` right after `Scheduler.load` (`main.py:1415`); on a difference log `SWEEP_TIE_SEED=<new> differs from the saved tie_seed <old>; unset it to resume, or start a new state dir` and return 2 before any job is issued.
+  - `ladder.py`: the projection above; update its docstring, which says the quota is `ceil(n / eta)`.
   - Persistence: every write goes through one method that returns at once when `state_dir is None`. `save` adds `decisions` and each arm's `stop_reason`; `load` reads them and refuses any version but 3, naming the version it found.
   - `main.py`: build `SchedulerConfig(rung_budgets=rungs, seeds_per_rung=SEEDS_PER_RUNG, tie_seed=...)`; log the tie seed and put it in `sweep_meta.json`.
   - Delete the tests of the index tie-break, of UCB promotion, of `_rung0_ranks` and of 1-seed rung-0 job counts. List them in the commit body (spec §4.3, §4.4).
@@ -577,7 +702,7 @@ Spec §4.2, §4.3, §4.8, §4.9.
 
 ### Task 5: Scheduler: pruning, failures, storm halt
 
-Spec §4.4, §4.5.
+Spec §4.4, §4.5, §4.11 (G1).
 
 **Files:**
 - Modify: `src/resetsweep/sweep/scheduler.py` (docstring; `:126-128`; `:198-235` deleted; `:265-266` deleted; `:428-443` deleted; `:514-531`; `:546-574` deleted; `:628-647`; `:661-673`), `src/resetsweep/sweep/report.py` (the `bounds` and `anchorless_groups` members of `ReportSource` at `:95-107`, and their uses)
@@ -596,10 +721,11 @@ Spec §4.4, §4.5.
       def bounds(self, arm: Arm) -> tuple[float, float] | None    # None without an ok result or for a stopped arm
       def seed_failures(self, arm: Arm) -> int                    # seed slots at the current rung that ended with no ok result
       def halted_groups(self) -> list[GroupKey]
+  # state v3 also saves "checkpoints": every (group, rung, k) whose pruning and storm checks have run
   ```
   Removed: `ucb_bounds`, `_mean_sd`, `_spread`, `_spreads`, `sd_floor`, `PROTECTED_RETRIES`, `anchorless_groups`.
 
-- [ ] **Step 1: Write the failing tests.** Helpers: `_fail(job, kind="training")` builds a failed result; `_rung1_many()` returns an in-memory scheduler whose `maze` group is at rung 1 after an all-zero rung 0 (at least 21 non-protected arms plus their expansions).
+- [ ] **Step 1: Write the failing tests.** Helpers: `_fail(job, kind="training")` builds a failed result; `_rung1_many()` returns an in-memory scheduler whose `maze` group is at rung 1 after an all-zero rung 0 (at least 21 non-protected arms plus their expansions); `_run_seeds(s, aucs, rest=0.6)` reports the named arms' AUCs slot by slot and `rest` for every other live arm of the group, until checkpoint 2 of the rung is reached (0.6 keeps the others above the leader's lower bound, so only the named arm is dominated); `_rung1_jobs_in_order(s, auc_of, order_seed)` issues every rung-1 job of `maze` (all 3 slots, anchors included) and reports them in the order of a permutation drawn from `random.Random(order_seed)`, without calling `promotions()`; `_slot(job) = job.seed % 1000 % 100`, the slot index, which is the same before and after task 6 moves rung `r` to seeds `100 r + k`.
   ```python
   def test_one_lucky_seed_prunes_nobody():                       # W2 section 3.2, maze
       s = _rung1_many(); jobs = s.next_jobs(10_000)
@@ -615,6 +741,39 @@ Spec §4.4, §4.5.
           return 0.3 if job.arm == LEAD and seen[LEAD] == 1 else 0.0
       _run_rung(s, auc_of)
       assert not any(d.kind == "prune" for d in s.decisions())
+
+  def test_nothing_is_pruned_before_the_checkpoint():              # spec 4.4: pruning waits for every live arm
+      s = _rung1_many()
+      jobs = [j for j in s.next_jobs(10_000) if j.arm.method in PROTECTED_METHODS or _slot(j) in (0, 1)]
+      jobs.sort(key=lambda j: j.arm.method not in PROTECTED_METHODS)        # anchors' slots first, so the last is not one
+      for job in jobs[:-1]: s.report(_result(job, 0.9 if job.arm == LEAD else 0.0))
+      assert not any(d.kind == "prune" for d in s.decisions())          # one slot of one arm is still out
+      s.report(_result(jobs[-1], 0.9 if jobs[-1].arm == LEAD else 0.0))
+      assert any(d.kind == "prune" for d in s.decisions())
+
+  def test_pruned_set_does_not_depend_on_arrival_order_within_a_rung():   # G1, review 1 worst case 1
+      # OTHER is (0.0, 0.0, 0.9): dominated on slots 0-1, not when its slot 2 arrives first. Others at 0.6.
+      def auc_of(job):
+          if job.arm == OTHER: return 0.9 if _slot(job) == 2 else 0.0
+          return 0.9 if job.arm == LEAD else 0.6
+      pruned = set()
+      for order_seed in range(5):
+          s = _rung1_many(); _rung1_jobs_in_order(s, auc_of, order_seed)
+          pruned.add(frozenset(st.arm for st in s.states() if st.status == "pruned" and st.rung == 1))
+      assert len(pruned) == 1 and OTHER in next(iter(pruned))
+
+  @given(st.randoms(use_true_random=False), st.lists(st.floats(0.0, 1.0), min_size=64, max_size=64))
+  @settings(max_examples=25, deadline=None)
+  def test_pruned_set_is_the_same_for_any_arrival_order(rnd, aucs):        # G1, property form
+      table = {}                                                          # (arm, seed) -> AUC, fixed before any order
+      def auc_of(job): return table.setdefault((job.arm, job.seed), aucs[len(table) % 64])
+      def pruned(shuffle):
+          s = copy.deepcopy(_RUNG1_MANY); jobs = s.next_jobs(10_000)
+          for j in sorted(jobs, key=lambda j: (j.arm.label(), j.seed)): auc_of(j)   # fill the table in one fixed order
+          if shuffle: rnd.shuffle(jobs)
+          for j in jobs: s.report(_result(j, table[(j.arm, j.seed)]))
+          return {st.arm for st in s.states() if st.status == "pruned"}, [d.stopped for d in s.decisions() if d.kind == "prune"]
+      assert pruned(True) == pruned(False)
 
   def test_dominated_arm_is_pruned_with_two_seeds_each_and_logged():
       s = _rung1_many(); _run_seeds(s, {LEAD: [0.9, 0.9], OTHER: [0.0, 0.0]})
@@ -713,12 +872,12 @@ Spec §4.4, §4.5.
 - [ ] **Step 2: Run.** `uv run pytest tests/sweep/test_scheduler.py -q`. Expected: the new tests FAIL (the old rule prunes on one seed; `halted_groups` is missing).
 - [ ] **Step 3: Implement.**
   - **Seed slots.** A slot is finished when it has an ok result, or `RETRIES + 1` evidence failures, or one `non_finite` failure, or `INFRA_RETRIES + 1` infrastructure failures. Otherwise its next attempt is `seed + 1000 × (attempts so far)`. `killed` results are stored and never counted.
-  - **After each result for a live arm at its current rung,** in this order: (a) after an evidence failure, the storm check on the group and rung; (b) if the arm has no slot pending or running and no ok result, it becomes `failed` with a `fail` decision; (c) at rung ≥ 1, `dominated(...)` over the group's live arms with ok results, one `prune` decision per call that prunes anything. A result for an arm that is not live is stored and nothing else happens.
-  - **Storm.** Among the group's arms that have a result at the rung: halt when at least `storm_min_results` arms have one and the share of them with at least one evidence failure reaches `storm_share`.
+  - **After each result for a live arm at its current rung:** if the arm has no slot pending or running and no ok result, it becomes `failed` with a `fail` decision. Then, for each checkpoint `k = 1 .. seeds_per_rung[rung]` of the (group, rung) not yet done whose condition now holds (every live protected arm of the group at the rung has finished all its slots; every other live arm has finished slots `0 .. k-1`; a slot is finished when it has an ok result or no attempt left), in increasing `k`: (a) the storm check over the results of slots `0 .. k-1`; (b) at rung ≥ 1 and `k >= min_seeds_prune`, `dominated(...)` over the live arms that have an ok result in each of slots `0 .. k-1`, with `{seed % 1000: auc}` of those slots only, and one `prune` decision if it prunes anything, whose candidates are the checkpoint's participants with `n_ok = k` and `score` the mean on those `k` slots (what was compared, not what has arrived since); then mark `(group, rung, k)` done. A result for an arm that is not live is stored and nothing else happens. Nothing else calls `dominated`: the data a checkpoint reads are complete when it runs, so the pruned set does not depend on arrival order (spec §4.4).
+  - **Storm.** At a checkpoint, among the group's arms that have a result in slots `0 .. k-1` at the rung: halt when at least `storm_min_results` arms have one and the share of them with at least one evidence failure there reaches `storm_share`.
   - **Halt.** Every live arm of the group becomes `halted`; one `halt` decision lists them. An arm that had already failed keeps `failed` and its own record, so each stopped arm has one reason. `_ready_promotions` treats a halted group as closed at every rung. `_is_live` is false for halted arms.
   - **Anchor.** When a rung finishes for a group and its `uniform` arm has no ok result there, halt with cause `anchor_failed`, instead of promoting.
   - `report.py` stops calling `anchorless_groups`; a group without a `uniform` row cannot be ranked now, so the `anchored` branch (`:417-427`, `:448`) goes.
-  - Delete the tests of `ucb_bounds`, of the spread, of the sd floor, of three protected retries and of anchorless groups. List them in the commit body (spec §4.4, §4.5).
+  - Delete the tests of `ucb_bounds`, of the spread, of the sd floor, of three protected retries, of anchorless groups and of pruning after every result. List them in the commit body (spec §4.4, §4.5).
 - [ ] **Step 4: Run.** `uv run pytest -q -m "not slow"`. Expected: PASS. Then the gate.
 - [ ] **Step 5: Commit.** `feat(sweep)!: prune on own data only; failures by kind; a failure storm halts the group`
 
@@ -726,7 +885,7 @@ Spec §4.4, §4.5.
 
 ### Task 6: Scheduler: allocation, seed ranges, group states
 
-Spec §4.4 (seed ranges), §4.6, §4.7.
+Spec §4.4 (seed ranges), §4.6, §4.7, §4.11 (G5).
 
 **Files:**
 - Modify: `src/resetsweep/sweep/scheduler.py` (docstring; `:340-369`; `:514-531`; `:576-613` replaced), `src/resetsweep/sweep/ladder.py` (docstring only, if it still describes UCB)
@@ -757,18 +916,43 @@ Spec §4.4 (seed ranges), §4.6, §4.7.
           assert {r.seed for st in s.states() for r in s.rung_results(st.arm, rung) if r.status == "ok"} == want
 
   @given(st.lists(st.integers(1, 9), min_size=40, max_size=40), st.integers(0, 2**31 - 1))
-  def test_anchors_are_never_behind(batch_sizes, tie_seed):
+  def test_anchors_are_never_behind(batch_sizes, tie_seed):                 # G5, spec 4.6 invariant (a)
       s = _new(None, _arms("pendulum_sparse") + _arms("ramp_deceptive"), tie_seed=tie_seed)
       for k in batch_sizes:
           for job in s.next_jobs(k): s.report(_result(job, 0.4))
           for group, rung, issued in _slots_issued(s):                 # {arm: seed slots issued at its rung}
+              planned = s.config.seeds_per_rung[rung]
               anchors = [n for a, n in issued.items() if a.method in PROTECTED_METHODS]
               others = [n for a, n in issued.items() if a.method not in PROTECTED_METHODS]
-              assert not others or min(anchors) >= max(others)
+              assert not any(others) or all(n == planned for n in anchors)   # every anchor slot of the rung first
+
+  def test_no_arm_is_compared_against_an_anchor_with_fewer_seeds():         # G5, spec 4.6 invariant (b), R10
+      # pendulum_sparse with uniform leading at rung 1: every prune happens after uniform's 3 slots are finished.
+      s = _new(None, _arms("pendulum_sparse")); _run_to_rung1(s)
+      uniform = next(st.arm for st in s.states() if st.arm.method == "uniform")
+      seen, prunes = len(s.decisions()), []
+      while not s.done():
+          for job in s.next_jobs(3):
+              s.report(_result(job, 0.9 if job.arm == uniform else 0.0))
+              new = [d for d in s.decisions()[seen:] if d.kind == "prune"]; seen = len(s.decisions())
+              if new:                                                  # at the moment of the prune
+                  assert sum(r.status == "ok" for r in s.rung_results(uniform, 1)) == 3
+                  prunes += new
+      assert prunes and all(d.leader == uniform.label() for d in prunes)   # guard: uniform did lead a prune
+      assert all(c.n_ok == 2 for d in prunes for c in d.candidates if c.arm in d.stopped)   # checkpoint 2, anchor at 3
+
+  def test_resubmitted_jobs_come_before_every_other_job(tmp_path):        # spec 4.6, item 1; passes today, pins it
+      s = _new(tmp_path, _arms("pendulum_sparse")); _run_to_rung1(s)
+      in_flight = s.next_jobs(5)                                           # issued, never reported: a stop
+      loaded = Scheduler.load(tmp_path, arm_id_of=_arm_id)
+      assert set(loaded.next_jobs(len(in_flight))) == set(in_flight)
 
   def test_every_arm_gets_seed_k_before_any_gets_seed_k_plus_one():
-      s = _new(None, _arms("pendulum_sparse")); seeds = [j.seed for j in s.next_jobs(10_000)]
-      assert seeds == sorted(seeds)
+      s = _new(None, _arms("pendulum_sparse")); jobs = s.next_jobs(10_000)
+      protected = [j.arm.method in PROTECTED_METHODS for j in jobs]
+      assert protected == sorted(protected, reverse=True)                  # the anchors' slots come first
+      others = [j.seed for j in jobs if j.arm.method not in PROTECTED_METHODS]
+      assert others == sorted(others)
 
   def test_allocation_does_not_read_the_auc_scale():
       # Two groups at rung 1, equal AUCs within each group, so nothing is pruned. Group A at 0.9, then at 0.09.
@@ -798,117 +982,200 @@ Spec §4.4 (seed ranges), §4.6, §4.7.
   def test_a_halted_group_reports_halted():
       s, _ = _halt_with_a_job_in_flight(); assert [g.state for g in s.group_states().values()] == ["halted"]
   ```
-- [ ] **Step 2: Run.** `uv run pytest tests/sweep/test_scheduler.py -q`. Expected: the new tests FAIL (seeds are `0..n-1`; UCB order).
-- [ ] **Step 3: Implement.** Replace `_ucb_batch` and the rung-0 loop in `next_jobs` with one ordering over every live arm's pending seed slots:
+  Helpers these tests name: `_run_to_rung1(s)` reports 0.9 for `uniform` and 0.0 for every other arm through rung 0 and calls `promotions()`; `_slots_issued(s)` yields `(group, rung, {arm: slots issued at that rung})` for every (group, rung) with a live arm; `_two_groups_at_rung1()`, `_two_groups_at_final()`, `_finish_group`, `_report_n`, `_first_ordinary_job` and `_run_to_final` do what their names say, through `next_jobs` and `report` only.
+- [ ] **Step 2: Run.** `uv run pytest tests/sweep/test_scheduler.py -q`. Expected: the new tests FAIL (seeds are `0..n-1`; UCB order; anchors are not issued their whole rung first), except `test_resubmitted_jobs_come_before_every_other_job`, which passes today and must keep passing.
+- [ ] **Step 3: Implement.** Keep the resubmit loop of `next_jobs` (`scheduler.py:351-360`) first, unchanged: resubmitted in-flight jobs are always issued before any other job (spec §4.6, item 1). Replace `_ucb_batch` and the rung-0 loop after it with one ordering over every live arm's pending seed slots:
   ```
-  key = (rung, slot index k, 0 if protected else 1, jobs issued so far for (group, rung), priority(arm, rung))
+  key = (rung, 0 if protected else 1, slot index k, jobs issued so far for (group, rung),
+         priority(tie_seed, "allocation", group_label(group), rung, arm_key(arm)))
   ```
-  `priority` is one draw from `decision_rng(tie_seed, "allocation", arm_key(arm), rung)`. Pick one job at a time and update the issued count, so groups alternate. `max_rung` still caps the rung. A group is `complete` when it has arms on the last rung, none of them has a slot pending or running, and it is not halted.
+  `priority` is task 1's. Protected before the slot index means every anchor slot of a rung goes before any other slot of that rung (spec §4.6, item 3). Pick one job at a time and update the issued count, so groups alternate. `max_rung` still caps the rung. A group is `complete` when it has arms on the last rung, none of them has a slot pending or running, and it is not halted.
 - [ ] **Step 4: Run.** `uv run pytest -q -m "not slow"`. Expected: PASS. Then the gate.
 - [ ] **Step 5: Commit.** `feat(sweep)!: allocate by seed level with anchors first; fresh seeds per rung; group states`
 
 ---
 
-### Task 7: Scheduler: replay fixture, log completeness, fairness simulation
+### Task 7: Scheduler: replay and resume, log completeness, budget, fairness simulation
 
-Spec §4.8, §4.10. This task is tests over tasks 1–6. A failure here is a bug in those tasks: fix the code there, in this task's commit.
+Spec §4.3, §4.8, §4.9, §4.10, §4.11 (G1–G4). This task is tests over tasks 1–6. A failure here is a bug in those tasks: fix the code there, in this task's commit.
 
 **Files:**
-- Create: `tests/sweep/sim.py` (synthetic sweeps), `tests/sweep/fixtures/replay_small/results.jsonl`, `tests/sweep/fixtures/replay_small/scheduler.json`, `tests/sweep/fixtures/make_replay_fixture.py`
+- Create: `tests/sweep/sweep_sim.py` (synthetic sweeps), `tests/sweep/fixtures/replay_small/results.jsonl`, `tests/sweep/fixtures/replay_small/scheduler.json`, `tests/sweep/fixtures/replay_small/arms.json`, `tests/sweep/fixtures/make_replay_fixture.py`
 - Test: `tests/sweep/test_scheduler_e2e.py`
 
 **Interfaces:**
-- Consumes: `Scheduler`, `SchedulerConfig`, `Decision` (tasks 4–6).
+- Consumes: `Scheduler`, `SchedulerConfig`, `Decision` (tasks 4–6); `selection.decision_rng` (task 1); `ladder.project_ladder` (task 4).
 - Produces (test support only):
   ```python
-  # tests/sweep/sim.py
+  # tests/sweep/sweep_sim.py
   SIM_METHODS: Final = ("ball", "buffer_scored", "genetic", "walk")
-  def synthetic_arms() -> list[Arm]
+  BUDGETS: Final = (100, 300, 900)
+  FailFn = Callable[[Arm, int], FailureKind | None]      # (arm, seed) -> a failure for that attempt, or None
+  def synthetic_arms(*, rename: Mapping[str, str] | None = None) -> list[Arm]
       # the rung-0 arms of pendulum_sparse for SIM_METHODS with the scores success_band (both forms), slope
-      # (3 forms) and random: 4 methods x 6 arms, the same 6 score settings in each, plus uniform and point
-  def run_sweep(arms: list[Arm], *, quality: Callable[[Arm], float], gains: tuple[float, float, float],
-                tie_seed: int, noise_seed: int, k: int = 16, state_dir: Path | None = None) -> Scheduler
-      # AUC of (arm, rung, seed) = clip(quality(arm) * gains[rung] + block[rung, seed] + eps, 0, 1),
-      # block ~ N(0, 0.1) per (rung, seed), eps ~ N(0, 0.1), all from np.random.default_rng(noise_seed).
-      # Loop: next_jobs(k); a job whose arm is no longer live is reported as failed with kind "killed",
-      # as the sweep loop does; every other job gets its AUC. Until done().
+      # (3 forms) and random: 4 methods x 6 arms, the same 6 score settings in each, plus uniform and point.
+      # `rename` maps a method name to another of SIM_METHODS (a permutation): the arm keeps its settings
+      # and takes the other name, so the arm keys and labels change and nothing else does.
+  @dataclass(frozen=True, kw_only=True)
+  class World:
+      quality: Callable[[Arm], float]; gains: tuple[float, float, float]; noise_seed: int
+      fail: FailFn = lambda arm, seed: None
+      def auc(self, arm: Arm, rung: int, seed: int) -> float
+          # exactly 0.0 when quality(arm) * gains[rung] == 0; else
+          # clip(quality(arm) * gains[rung] + block + eps, 0, 1), with block ~ N(0, 0.1) from
+          # decision_rng(noise_seed, "block", rung, seed) and eps ~ N(0, 0.1) from
+          # decision_rng(noise_seed, "eps", arm_key(arm), rung, seed): a pure function of (arm, rung, seed),
+          # so the AUC of a job does not depend on when it runs
+  def sim_arm_id(arm: Arm, step_budget: int) -> str           # sha256 of f"{arm.label()}@{step_budget}", 16 hex chars
+  def new_scheduler(arms: list[Arm], *, tie_seed: int, state_dir: Path | None = None) -> Scheduler
+      # SchedulerConfig(rung_budgets=BUDGETS, tie_seed=tie_seed) and sim_arm_id
+  def result_of(world: World, s: Scheduler, job: Job) -> RunResult
+      # "killed" when s.is_live(job) is False; else the failure world.fail gives, or an ok result with world.auc
+  def drive(s: Scheduler, world: World, *, k: int = 16, arrival_seed: int | None = None,
+            stop_after: int | None = None, max_results: int = 100_000,
+            on_report: Callable[[Scheduler, Sequence[Job]], None] | None = None) -> list[Job]
+      # on_report(s, jobs still in flight) runs after every report (task 27 checks invariants there)
+      # Keeps up to k jobs in flight (next_jobs(k - in flight)); then reports one of them: the oldest, or with
+      # arrival_seed a uniform pick from random.Random(arrival_seed). A job whose arm is no longer live is
+      # reported failed with kind "killed", as the sweep loop does; else fail(arm, seed) or the AUC.
+      # Stops when s.done(), or after `stop_after` reports, and returns the jobs still in flight (empty when done);
+      # raises RuntimeError past max_results. The first next_jobs call of a loaded scheduler hands back its
+      # resubmitted jobs, so driving a loaded scheduler resumes it.
+  def run_sweep(arms: list[Arm], world: World, *, tie_seed: int, state_dir: Path | None = None,
+                **drive_kw: Any) -> Scheduler            # new_scheduler, then drive; returns the scheduler
   def base_quality(q: Mapping[tuple[str, str | None, Kw], float]) -> Callable[[Arm], float]
       # quality by (method, score, score_kw), so an expansion (a p_task variant, a dense copy) has its original's
       # quality; inverted controls and protected arms get 0.3
+  def isolated_failures(rate: float, seed: int, *, kind: FailureKind = "training") -> FailFn
+      # `kind` on each attempt independently with probability `rate`, drawn from decision_rng(seed, arm_key, seed_of_attempt)
+  def failure_storm(share: float, seed: int) -> FailFn         # "training" on every attempt of a `share` of the arms
+  def jobs_and_steps(s: Scheduler) -> tuple[int, int]          # results not "killed", and the sum of their budgets
+  def planned_jobs_and_steps(arms: list[Arm]) -> tuple[float, float]
+      # from project_ladder(arms, eta=3, n_rungs=3): sum over rungs of totals()[r] * seeds_per_rung[r] (* BUDGETS[r])
+  REASON_OF_STOP: Final = {"cut_evidence": "evidence", "cut_tie_draw": "tie_draw", "cut_no_evidence": "no_evidence",
+                           "dominated": "dominated", "failure": "failure", "halted": "halt"}
   ```
-  The four methods are exchangeable here: each has the same six score settings.
+  The module is `sweep_sim.py`, not `sim.py`: `tests/sim/` exists, and with pytest's default import mode (no `__init__.py`; `tests/sweep/test_main.py:1250` imports `from conftest import ...` the same way) a top-level `sim` would be ambiguous. Tests import it as `from sweep_sim import ...`.
+  The four methods are exchangeable here: each has the same six score settings. `drive` reports results one at a time from a pool of jobs in flight, as the sweep loop receives them, so arrival order is something the tests can vary.
 
 - [ ] **Step 1: Write the tests.**
   ```python
   def test_replay_of_the_results_reproduces_the_state(tmp_path):
-      arms = synthetic_arms(); s = run_sweep(arms, quality=_qualities(arms, seed=1)[0], gains=(0.3, 0.6, 1.0),
-                                             tie_seed=5, noise_seed=9, state_dir=tmp_path / "a")
-      fresh = Scheduler(arms=arms, config=s.config, state_dir=None, arm_id_of=_arm_id)
+      arms = synthetic_arms(); s = run_sweep(arms, _world(arms, seed=1, gains=(0.3, 0.6, 1.0)), tie_seed=5, state_dir=tmp_path / "a")
+      fresh = new_scheduler(arms, tie_seed=5)
       for line in (tmp_path / "a" / "results.jsonl").read_text().splitlines():
           _issue_all(fresh); fresh.report(_result_from_json(json.loads(line)))
       assert _snapshot(fresh) == _snapshot(s)          # arms in order, rung, status, stop_reason, decisions
 
+  def test_resume_through_load_equals_an_uninterrupted_run(tmp_path):     # G2, review 1 weak test 3
+      arms = synthetic_arms(); world = _world(arms, seed=2, gains=(0.3, 0.6, 1.0))
+      whole = run_sweep(arms, world, tie_seed=5)
+      cut = tmp_path / "cut"; s = new_scheduler(arms, tie_seed=5, state_dir=cut)
+      in_flight = drive(s, world, stop_after=120); assert in_flight              # stopped with jobs still out
+      earlier = (cut / "scheduler.json").read_text()   # the state after 120 results
+      s.report(result_of(world, s, in_flight[0]))       # result 121 is appended and saved ...
+      (cut / "scheduler.json").write_text(earlier)      # ... then the save is lost: a crash between the two writes
+      loaded = Scheduler.load(cut, arm_id_of=sim_arm_id)                     # the real path: _replay_results applies line 121
+      assert json.loads((cut / "scheduler.json").read_text())["n_results"] == 121
+      assert drive(loaded, world) == [] and _snapshot_unordered(loaded) == _snapshot_unordered(whole)
+      # _snapshot_unordered: per arm (rung, status, stop_reason), and the decisions as a sorted list with n_results
+      # removed, since a resume reorders arrivals and G1 says the decisions themselves must not change
+
   def test_committed_fixture_still_replays_to_its_saved_state():
       d = Path(__file__).parent / "fixtures" / "replay_small"
       saved = json.loads((d / "scheduler.json").read_text())
-      fresh = _fresh_from(saved)                         # same arms and config, in memory
+      fresh = _fresh_from(saved, rung0_arms=_arms_from_json(json.loads((d / "arms.json").read_text())))
+      # _fresh_from: new_scheduler(rung0_arms, tie_seed=saved["config"]["tie_seed"]); the original rung-0 arms,
+      # not the saved arm list, which also holds the expansions the sweep added
       for line in (d / "results.jsonl").read_text().splitlines():
           _issue_all(fresh); fresh.report(_result_from_json(json.loads(line)))
       assert _snapshot_json(fresh) == _snapshot_json_of(saved)
 
-  @given(st.integers(0, 10_000), st.integers(0, 10_000))
+  @given(st.integers(0, 10_000), st.integers(0, 10_000), st.sampled_from(["none", "isolated", "doomed", "storm", "infra"]))
   @settings(max_examples=25, deadline=None)
-  def test_every_stopped_arm_has_exactly_one_logged_reason(tie_seed, noise_seed):
-      arms = synthetic_arms(); s = run_sweep(arms, quality=_qualities(arms, seed=noise_seed)[0],
-                                             gains=(0.0, 0.6, 1.0), tie_seed=tie_seed, noise_seed=noise_seed)
-      stopped = [st for st in s.states() if st.status in ("pruned", "failed", "halted")]
+  def test_every_stopped_arm_has_exactly_one_logged_reason(tie_seed, noise_seed, failures):   # G3
+      arms = synthetic_arms()
+      doomed = next(a for a in arms if a.method == "walk")
+      fail = {"none": lambda a, s: None, "isolated": isolated_failures(0.05, noise_seed),
+              "doomed": lambda a, s: "training" if a == doomed else None,
+              "storm": failure_storm(0.4, noise_seed), "infra": _timeouts(0.1, noise_seed)}[failures]
+      s = run_sweep(arms, _world(arms, seed=noise_seed, gains=(0.0, 0.6, 1.0), fail=fail), tie_seed=tie_seed)
+      stopped = {st.arm.label(): st for st in s.states() if st.status in ("pruned", "failed", "halted")}
       listed = Counter(a for d in s.decisions() for a in d.stopped)
-      assert all(listed[st.arm.label()] == 1 for st in stopped) and sum(listed.values()) == len(stopped)
-      assert all(st.stop_reason is not None for st in stopped)
-      by_reason = Counter(st.stop_reason for st in stopped); assert sum(by_reason.values()) == len(stopped)
+      assert set(listed) == set(stopped) and all(n == 1 for n in listed.values())
+      for d in s.decisions():
+          for a in d.stopped:
+              assert REASON_OF_STOP[stopped[a].stop_reason] == d.reason          # the arm's reason is its decision's
+      if failures == "storm":
+          assert any(d.kind == "halt" for d in s.decisions())                   # guard: the storm did halt the group
+      if failures == "doomed":
+          assert stopped[doomed.label()].stop_reason == "failure"               # guard: the failure path was taken
+
+  def test_an_all_zero_first_round_is_all_zero_and_takes_the_no_evidence_rule():   # review 1 weak test 1
+      arms = synthetic_arms()
+      s = run_sweep(arms, _world(arms, seed=3, gains=(0.0, 0.6, 1.0)), tie_seed=3)
+      rung0 = [r.auc for st in s.states() for r in s.rung_results(st.arm, 0) if r.status == "ok"]
+      assert rung0 and all(x == 0.0 for x in rung0)                              # guard: the round really is all zero
+      assert any(d.kind == "promotion" and d.rung == 0 and d.reason == "no_evidence" for d in s.decisions())
 
   def _finalists(s):      # ordinary finalists of the simulated group, controls and inverted arms left out
       return [st.arm for st in s.states() if st.status == "final" and st.arm.task == "pendulum_sparse"
               and st.arm.method in SIM_METHODS and st.arm.score != "inverted"]
 
+  def _shares(arms, n, back=lambda m: m):
+      hits = Counter()
+      for i in range(n):
+          s = run_sweep(arms, World(quality=lambda arm: 0.4, gains=(0.3, 0.6, 1.0), noise_seed=1000 + i), tie_seed=i)
+          hits.update(back(a.method) for a in _finalists(s))
+      total = sum(hits.values()); return {m: hits[m] / total for m in SIM_METHODS}
+
   def test_a_methods_chance_of_the_final_round_does_not_depend_on_its_position():
       arms = synthetic_arms()
-      def shares(order):
-          hits = Counter()
-          for i in range(150):
-              s = run_sweep(order, quality=lambda arm: 0.4, gains=(0.3, 0.6, 1.0), tie_seed=i, noise_seed=1000 + i)
-              hits.update(a.method for a in _finalists(s))
-          total = sum(hits.values()); return {m: hits[m] / total for m in SIM_METHODS}
       for order in (arms, arms[::-1]):                           # the list, and the list reversed
-          assert all(abs(v - 0.25) < 0.10 for v in shares(order).values())
+          assert all(abs(v - 0.25) < 0.10 for v in _shares(order, 150).values())
       # 0.10: about 8 finalists per sweep give a standard error of 0.0125 for a share of 0.25 over 150 sweeps;
       # finalists of one sweep are correlated, so the bound is 4 standard errors, doubled.
+
+  def test_renaming_methods_leaves_each_methods_share_of_finalists_unchanged():    # G1, review 1 coverage gap 5
+      # reverse the alphabetical order of the four names; map each finalist back to its original method
+      rename = {"ball": "walk", "buffer_scored": "genetic", "genetic": "buffer_scored", "walk": "ball"}
+      a = _shares(synthetic_arms(), 150)
+      b = _shares(synthetic_arms(rename=rename), 150, back=lambda m: rename[m])   # rename is its own inverse
+      assert all(abs(a[m] - b[m]) < 0.10 for m in SIM_METHODS)
 
   def test_an_all_zero_first_round_keeps_every_method():
       arms = synthetic_arms()
       for i in range(30):
-          s = run_sweep(arms, quality=lambda arm: 0.4, gains=(0.0, 0.6, 1.0), tie_seed=i, noise_seed=i)
+          s = run_sweep(arms, World(quality=lambda arm: 0.4, gains=(0.0, 0.6, 1.0), noise_seed=i), tie_seed=i)
           assert {st.arm.method for st in s.states() if st.rung >= 1 and st.arm.task == "pendulum_sparse"} >= set(SIM_METHODS)
+
+  def test_an_all_zero_sweep_stays_within_the_planned_budget():           # G4, review 1 worst case 5
+      arms = synthetic_arms(); planned_jobs, planned_steps = planned_jobs_and_steps(arms)
+      for i in range(10):
+          s = run_sweep(arms, World(quality=lambda arm: 0.0, gains=(0.0, 0.0, 0.0), noise_seed=i), tie_seed=i)
+          assert all(d.reason in ("no_evidence", "no_selection") for d in s.decisions() if d.kind == "promotion")
+          jobs, steps = jobs_and_steps(s)
+          assert jobs <= planned_jobs + 1e-9 and steps <= planned_steps + 1e-9
 
   def test_the_best_arm_reaches_the_final_round_most_of_the_time():
       arms = synthetic_arms(); reached = 0
       for i in range(200):
           quality, best = _qualities(arms, seed=i)        # base_quality over U(0.2, 0.6), one rung-0 arm at 0.9
-          s = run_sweep(arms, quality=quality, gains=(0.3, 0.6, 1.0), tie_seed=i, noise_seed=5000 + i)
+          s = run_sweep(arms, World(quality=quality, gains=(0.3, 0.6, 1.0), noise_seed=5000 + i), tie_seed=i)
           reached += s.state(best).status == "final"
       assert reached / 200 >= 0.85
   ```
-  These run about 560 in-memory sweeps of a few hundred results each. If the file takes more than 60 s, lower the sweep counts in proportion and report the new counts; do not mark the tests slow.
+  Helpers: `_world(arms, seed, gains, fail=...)` is `World(quality=_qualities(arms, seed=seed)[0], gains=gains, noise_seed=seed, fail=fail)`; `_timeouts(rate, seed)` is `isolated_failures(rate, seed, kind="timeout")`. These run about 860 in-memory sweeps of a few hundred results each. If the file takes more than 60 s, lower the sweep counts in proportion and report the new counts; do not mark the tests slow.
 - [ ] **Step 2: Run.** `uv run pytest tests/sweep/test_scheduler_e2e.py -q`. Expected: the fixture test FAILS (no fixture yet); the others pass or expose a bug.
-- [ ] **Step 3: Generate the fixture.** `make_replay_fixture.py` runs one `run_sweep` on the first 2 score settings of 3 of the methods (6 arms and the controls), `tie_seed=1`, `noise_seed=1`, `gains=(0.0, 0.6, 1.0)`, into the fixture directory, with one arm forced to fail every attempt. Run it once: `uv run python tests/sweep/fixtures/make_replay_fixture.py`. Commit the two files it writes. The script's docstring says: regenerate only when a spec change alters the rules, and say so in that commit.
-- [ ] **Step 4: Run.** Expected: PASS. If the 0.85 or the position assertions fail, stop and report the measured values: do not change the thresholds. Then the gate.
-- [ ] **Step 5: Commit.** `test(sweep): replay fixture, decision-log completeness and an end-to-end fairness simulation`
+- [ ] **Step 3: Generate the fixture.** `make_replay_fixture.py` runs one `run_sweep` on the first 2 score settings of 3 of the methods (6 arms and the controls), `tie_seed=1`, `noise_seed=1`, `gains=(0.0, 0.6, 1.0)`, into the fixture directory, with one arm forced to fail every attempt (`fail=lambda arm, seed: "training" if arm == that_arm else None`), and writes those rung-0 arms to `arms.json` with the scheduler's arm codec. The script puts `Path(__file__).parents[1]` (`tests/sweep`) first on `sys.path` before `import sweep_sim`, since a script's own directory is what Python adds. Run it once: `uv run python tests/sweep/fixtures/make_replay_fixture.py`. Commit the three files it writes. The script's docstring says: regenerate only when a spec change alters the rules, and say so in that commit.
+- [ ] **Step 4: Run.** Expected: PASS. If the 0.85, the position or the rename assertions fail, stop and report the measured values: do not change the thresholds. Then the gate.
+- [ ] **Step 5: Commit.** `test(sweep): replay and resume, decision-log completeness, the planned budget and an end-to-end fairness simulation`
 
 ---
 
 ### Task 8: Duplicate-training detector
 
-Spec §5.8.
+Spec §5.8, §4.3 (a duplicate class counts once for coverage).
 
 **Files:**
 - Create: `src/resetsweep/fingerprint.py`, `src/resetsweep/sweep/duplicates.py`
@@ -980,10 +1247,25 @@ Spec §5.8.
       _step(s, 100, _by_label({}), fingerprint_of=lambda job: "same" if job.arm in (WALK_A, BALL_A) else job.arm.label())
       s.promotions(); d = next(d for d in s.decisions() if d.kind == "promotion")
       assert d.duplicates == ((BALL_A.label(), WALK_A.label()),)
+
+  def test_a_duplicate_class_counts_once_for_coverage_in_the_scheduler():   # review 1 worst case 6
+      # pendulum_sparse: uniform, point, 3 ball arms (success_band sgs, slope signed, critic_loss pos_value_loss)
+      # that train identically, and 3 walk arms (rnd, random, success_classifier). All AUCs 0.
+      # quota ceil(6 / 3) = 2, cap min(2 + 6, ceil(1.0)) = 1: 3 places. One ball pick covers all three ball
+      # families, so the other two places go to walk, and one walk family is left uncovered.
+      arms = _dup_group()                                                  # the 8 arms above
+      ball = {a for a in arms if a.method == "ball"}
+      for tie_seed in range(10):
+          s = _new(None, arms, tie_seed=tie_seed)
+          _step(s, 100, _by_label({}), fingerprint_of=lambda job: "same" if job.arm in ball else job.arm.label())
+          s.promotions(); d = next(d for d in s.decisions() if d.kind == "promotion")
+          assert d.duplicates == (tuple(sorted(a.label() for a in ball)),)
+          assert sorted(a.split("/")[1].split("[")[0] for a in d.promoted) == ["ball", "walk", "walk"]
+          assert len(d.uncovered_families) == 1 and d.uncovered_families[0] in {"rnd", "random", "success_classifier"}
   ```
   `tests/results/test_analysis_core.py`: `duplicate_training` on rows of two groups returns one row per class with the right group, round and arms, and none for a group with distinct fingerprints.
 - [ ] **Step 2: Run.** `uv run pytest tests/test_fingerprint.py tests/sweep/test_duplicates.py -q`. Expected: FAIL, modules missing.
-- [ ] **Step 3: Implement.** `Fingerprint.add` feeds `struct.pack("<d", value)` for each key in `FINGERPRINT_KEYS` order, with every NaN first replaced by one canonical NaN (`float("nan")`), so the bytes do not depend on the NaN's payload. `train.run` adds each iteration's logged values. `_promote` builds `RunKey(arm.label(), seed, fingerprint)` from the rung's ok results of the group's candidates and protected arms, and stores the classes in the `Decision`; it logs a warning naming them. `analysis.duplicate_training` reads the fingerprint from the rows it is given: for the old sweep, `questions.py` computes it with `fingerprint_rows` from the stored history rows of each ok run.
+- [ ] **Step 3: Implement.** `Fingerprint.add` feeds `struct.pack("<d", value)` for each key in `FINGERPRINT_KEYS` order, with every NaN first replaced by one canonical NaN (`float("nan")`), so the bytes do not depend on the NaN's payload. `train.run` adds each iteration's logged values. `_promote` builds `RunKey(arm.label(), seed, fingerprint)` from the rung's ok results of the group's candidates and protected arms, and stores the classes in the `Decision`; it logs a warning naming them. Before calling `select`, it sets each candidate's `dup_class` to the first label of the class it belongs to (classes are sorted, so the id does not depend on arrival), `None` for an arm in no class; protected arms are not candidates, so a class id is only ever shared by candidates. `analysis.duplicate_training` reads the fingerprint from the rows it is given: for the old sweep, `questions.py` computes it with `fingerprint_rows` from the stored history rows of each ok run.
 - [ ] **Step 4: Run.** `uv run pytest -q -m "not slow"`. Expected: PASS. Then the gate.
 - [ ] **Step 5: Commit.** `feat: fingerprint each run's training and flag duplicate arms before a cut and in the analysis`
 
@@ -1070,14 +1352,20 @@ Spec §9.1, §9.3.
 - Test: `tests/sweep/test_pilot.py`, `tests/sweep/test_learnability.py`
 
 **Interfaces:**
-- Consumes: `Arm`, `arm_space`, `group_label` (`sweep/arms.py`); `Job`, `ArmState`, `RunDefaults`, `spec_for` (`sweep/scheduler.py`); `RunResult.success_at_start`, `.best_success`, `.failure_kind` (task 3).
+- Consumes: `Arm`, `group_label` (`sweep/arms.py`); `METHODS`, `P_TASK_DEFAULT` (`resetsweep.methods`); `Job`, `ArmState`, `RunDefaults`, `spec_for` (`sweep/scheduler.py`); `RunResult.success_at_start`, `.best_success`, `.failure_kind` (task 3).
 - Produces:
   ```python
   # pilot.py
-  PILOT_SCORES: Final[Mapping[str, str | None]]   # method -> score of its pilot arm: "random" for ball, genetic, walk and
-                                                  # buffer_scored; "visit_count" for visited_count; None for the rest
-  def pilot_arms(group: GroupKey) -> list[Arm]    # 10 arms, one per method, taken from the rung-0 arms of the task;
-                                                  # for a method with several, the first that has the PILOT_SCORES score
+  PILOT_ARMS: Final[Mapping[str, tuple[Kw, str | None, Kw]]]   # method -> (method_kw, score, score_kw):
+      # uniform, point: ((), None, ());  visited, phased: ((("p_task", 0.5),), None, ())
+      # ball, genetic, walk, buffer_scored: ((("p_task", 0.5),), "random", ())
+      # own_success: ((("p_task", 0.5), ("order", "uniform")), None, ())
+      # visited_count: ((("p_task", 0.5), ("count", "neighbour")), "visit_count", (("post_reward", "count"),))
+      # (the settings of each method's first rung-0 arm today, with p_task = P_TASK_DEFAULT; "random" is always trusted)
+  def pilot_arms(group: GroupKey) -> list[Arm]
+      # one Arm(task, task_kw, method, *PILOT_ARMS[method]) per method of METHODS.names(), built directly:
+      # not taken from arm_space("rung0"), which holds sparse tasks only (arms.py:245-246), so a dense group
+      # (dense_controls, ppo_tuning, acrobot_nan) has pilot arms too. An unknown task raises ValueError.
 
   @dataclass(frozen=True, kw_only=True)
   class Variant:
@@ -1174,6 +1462,16 @@ Spec §9.1, §9.3.
       arms = pilot_arms(("maze", ()))
       assert sorted(a.method for a in arms) == sorted(METHODS.names()) and len(arms) == 10
       assert {a.score for a in arms if a.method in ("ball", "genetic", "walk", "buffer_scored")} == {"random"}
+      assert set(arms) <= set(arm_space("rung0"))          # on a sparse task they are arms the sweep has too
+
+  @pytest.mark.parametrize("task", ["pendulum_dense", "acrobot_swingup_dense", "claw"])
+  def test_dense_groups_have_pilot_arms(task):            # review 1 feasibility 3
+      arms = pilot_arms((task, ()))
+      assert len(arms) == 10 and {a.task for a in arms} == {task}
+      assert all(spec_for(a, seed=0, step_budget=1000, defaults=DEFAULTS).task == task for a in arms)   # each builds a RunSpec
+
+  def test_an_unknown_task_has_no_pilot_arms():
+      with pytest.raises(ValueError): pilot_arms(("nope", ()))
 
   def test_pilot_arms_carry_the_groups_task_settings():
       assert all(a.task_kw == (("lanes", 5),) for a in pilot_arms(("maze", (("lanes", 5),))))
@@ -1382,7 +1680,7 @@ Spec §9.2, §9.3, §10.
     | `dense_controls.toml` | `arm_dense`, `pendulum_dense` | `uniform` | 0–4 | default | 72645561 | false |
     | `ppo_tuning.toml` | the 7 dense tasks (`claw` and `acrobot_swingup_dense` included) and `pendulum_sparse`, `cartpole_swingup_sparse`, `ramp_deceptive`, `maze_narrow`, `arm_sparse` | `uniform` | 0, 1, 2 | `lr` 1e-3 and 3e-4, each with `kl_policy` `stop`, `adaptive_lr`, `off` | 24215187 | false |
 
-    The budgets are the old sweep's rounds (8,071,729 × 3 and × 9) and three times the last. `learnability.toml`'s budget is a first value: investigation I6 sets it. A header comment in each file says which investigation of the spec's §10 it serves. `baseline.toml` and `ppo_tuning.toml` use `kl_policy` and `action_cost`, which tasks 23 and 24 add: until then `load_pilot_spec` rejects them, so mark their two rows of `test_committed_pilot_specs_load` with `pytest.mark.xfail(strict=True, reason="needs tasks 23 and 24")` and remove the marks in task 24.
+    The budgets are the old sweep's rounds (8,071,729 × 3 and × 9) and three times the last. `learnability.toml`'s budget is a first value: investigation I6 sets it. A header comment in each file says which investigation of the spec's §10 it serves. `ppo_tuning.toml` uses `kl_policy`, which task 23 adds; `baseline.toml` uses `kl_policy` and `action_cost`, which tasks 23 and 24 add. Until then `load_pilot_spec` rejects them, so mark their two rows of `test_committed_pilot_specs_load` with `pytest.mark.xfail(strict=True, reason=...)`: `"needs task 23"` for `ppo_tuning`, `"needs tasks 23 and 24"` for `baseline`. Each mark is removed by the task that makes its row pass: `ppo_tuning`'s in task 23 (a strict xfail that passes fails the gate), `baseline`'s in task 24.
 - [ ] **Step 4: Run.** `uv run pytest -q -m "not slow"`. Expected: PASS (2 xfail). Then the gate.
 - [ ] **Step 5: Commit.** `feat(sweep): pilot mode of sweep-run; the sweep requires a current learnability gate`
 
@@ -1434,7 +1732,7 @@ Spec §5.1.
 Spec §6.
 
 **Files:**
-- Modify: `src/resetsweep/types.py`, `src/resetsweep/methods/base.py:33-52, 140-169`, `src/resetsweep/methods/uniform.py:23-31`, `point.py:39-47`, `visited.py:103-117`, `_slots.py:182-202`, `own_success.py:178-200`, `src/resetsweep/sim/env.py:60-100, 201-209`, `src/resetsweep/train.py` (`_build` `:579-616`, `_iteration_metrics` `:669-703`, `RunResult`, the summary), `src/resetsweep/sweep/scheduler.py:135`, `tests/conftest.py`, `tests/methods/conftest.py:24-47`
+- Modify: `src/resetsweep/types.py`, `src/resetsweep/methods/base.py:33-52, 140-169`, `src/resetsweep/methods/uniform.py:23-31`, `point.py:39-47`, `visited.py:103-117`, `_slots.py:182-202`, `own_success.py:178-200`, `src/resetsweep/sim/env.py:60-100, 201-209`, `src/resetsweep/train.py` (`_build` `:579-616`, `_iteration_metrics` `:669-703`, `RunResult`, the summary), `src/resetsweep/sweep/scheduler.py:135`, `tests/conftest.py`, `tests/scores/conftest.py:8-33` (`MakeOutcomes` and `make_outcomes` move out), `tests/methods/conftest.py:24-47`
 - Test: `tests/test_reset_ledger.py` (new), `tests/methods/test_base.py`, `tests/methods/test_visited.py`, `tests/test_train.py`
 
 **Interfaces:**
@@ -1461,8 +1759,16 @@ Spec §6.
 
   # train.py
   RunResult.pool_success_share: float                 # NaN for a run with no full pool episode
+
+  # tests/conftest.py (moved from tests/scores/conftest.py, review 1 feasibility 4)
+  MakeOutcomes = Callable[..., Outcomes]
+  @pytest.fixture
+  def make_outcomes() -> MakeOutcomes
+      # make_outcomes(rows, *, full=None): the existing form, rows of (ic_id, success, ret), unchanged for its callers;
+      # make_outcomes(*, env_ids=None, ic_ids=None, success, full=None, ret=None): the keyword form this plan's tests
+      # use (tasks 13, 18); lists of one length, defaults env_ids = arange(n), ic_ids = -1, full = True, ret = 0.0
   ```
-  An episode counts as a task episode when it started from `TASK` or `FALLBACK`.
+  An episode counts as a task episode when it started from `TASK` or `FALLBACK`. The fixture moves to `tests/conftest.py` because `tests/test_reset_ledger.py` is outside `tests/scores/`, where pytest would not find it. Its callers under `tests/scores/` (`test_controls.py`, `test_visit_count.py` and the rest) use it by fixture name and need no change; drop the imports the move leaves unused in `tests/scores/conftest.py` (ruff reports them), and keep `make_stats` there.
 
 - [ ] **Step 1: Write the failing tests.**
   ```python
@@ -1529,7 +1835,7 @@ Spec §6.
 Spec §5.2.
 
 **Files:**
-- Modify: `src/resetsweep/methods/_slots.py:99-161, 204-208, 227-248, 263-286`, `src/resetsweep/methods/buffer_scored.py:70-102, 143-180`, `src/resetsweep/methods/visited_count.py` (constructor: `update_every` becomes `promote_every_episodes`)
+- Modify: `src/resetsweep/methods/_slots.py:99-161, 204-208, 227-248, 263-286`, `src/resetsweep/methods/buffer_scored.py:70-102, 133-180`, `src/resetsweep/methods/visited_count.py` (constructor: `update_every` becomes `promote_every_episodes`), `src/resetsweep/methods/base.py` (gains `spread_ok`, moved from `_population.py:237-246`), `tests/methods/conftest.py:24-47` (`make_ctx` gains `seed`)
 - Test: `tests/methods/test_buffer_scored.py`, `tests/methods/test_visited_count.py`
 
 **Interfaces:**
@@ -1541,26 +1847,59 @@ Spec §5.2.
       def __init__(self, ctx, *, capacity=..., min_fill=None, ic_capacity=..., promote_frac=...,
                    promote_every_episodes: float = PROMOTE_EVERY_EPISODES_DEFAULT) -> None
       def _eligible(self, size: int) -> Tensor        # (size,) bool: may be replaced now. Default: all True
-      def _replace_priority(self, size: int) -> Tensor   # (size,) float: lowest is replaced first. Default: _probs(size)
+      def _replace_priority(self, size: int) -> Tensor | None
+          # (size,) float, lowest replaced first; None when the score is uninformative: then the eligible slots
+          # are replaced in a random order (exploratory replacement, spec 5.2-5.3). Default: _probs(size)
   def vector_steps(ctx: MethodContext) -> int         # ctx.counter.train // ctx.num_envs
+  # methods/base.py
+  def spread_ok(lp: Tensor, trusted: Tensor, threshold: float) -> bool   # moved unchanged from PopulationMixin._spread_ok
+  # tests/methods/conftest.py
+  make_ctx(*, task=None, p_task=P_TASK_DEFAULT, num_envs=NUM_ENVS, score=None, seed: int = 0) -> MethodContext
+      # seed goes to torch.Generator().manual_seed(seed) (conftest.py:33 hard-codes 0 today). Keyword-only with
+      # default 0, so every existing caller, all of which pass keywords, keeps its generator.
   # diagnostics gain: slot_lifetime_episodes (mean life of replaced slots in units of task.max_steps; NaN before any)
   ```
-  `update_every` is removed from `SlotBuffer`, `BufferScored` and `VisitedCount`.
+  `update_every` is removed from `SlotBuffer`, `BufferScored` and `VisitedCount`. `BufferScored._eligible` is `_count >= min_count` (3 fresh outcomes since the slot was filled), whatever the score's trust (spec §5.2, review 1 worst case 2). `BufferScored._replace_priority` is the score part `P_S` when the score is informative (at least 2 trusted eligible slots and `spread_ok(lp, trusted, 0.1)`), else `None`.
 
-- [ ] **Step 1: Write the failing tests,** with `FixedScore` and `make_ctx` from `tests/methods/conftest.py`, a small table (`ic_capacity=16`, `promote_frac=0.25`, so 4 slots per promotion) and `_advance(ctx, episodes)` calling `ctx.counter.add_train(int(episodes * task.max_steps) * ctx.num_envs)`.
+- [ ] **Step 1: Write the failing tests,** with `FixedScore` and `make_ctx` from `tests/methods/conftest.py`, a small table (`ic_capacity=16`, `promote_frac=0.25`, so 4 slots per promotion) and `_advance(ctx, episodes)` calling `ctx.counter.add_train(int(episodes * task.max_steps) * ctx.num_envs)`. `_filled(make_ctx, seed=0)` builds the method on `make_ctx(seed=seed)` and fills the table; `_measure(m, slots, n)` feeds `n` fresh full outcomes to each slot through `reset`; `_trust(m, slots, lp)`, `_trust_all(m, lp)` and `_untrust_all(m)` set the `FixedScore`'s values and trust. Tests that need every slot eligible call `_measure(m, slots=range(16), n=3)` first.
   ```python
   def test_no_promotion_before_two_episode_lengths(make_ctx):
       m = _filled(make_ctx); v = m.ic_versions().clone(); _trust_all(m)
       _advance(m.ctx, 1.9); m.update(1, _stats(m)); assert torch.equal(m.ic_versions(), v)
       _advance(m.ctx, 0.2); m.update(2, _stats(m)); assert (m.ic_versions() != v).sum() == 4
 
-  def test_only_trusted_slots_are_replaced_lowest_score_first(make_ctx):
-      m = _filled(make_ctx); _trust(m, slots=[1, 3, 5, 7, 9, 11], lp=[0.9, 0.1, 0.8, 0.2, 0.7, 0.3]); v = m.ic_versions().clone()
+  def test_only_slots_with_three_fresh_outcomes_are_replaced_lowest_score_first(make_ctx):
+      m = _filled(make_ctx); _trust_all(m, lp=torch.zeros(16)); _trust(m, slots=[1, 3, 5, 7, 9, 11], lp=[0.9, 0.1, 0.8, 0.2, 0.7, 0.3])
+      _measure(m, slots=[1, 3, 5, 7, 9, 11], n=3); _measure(m, slots=[0, 2], n=2); v = m.ic_versions().clone()
       _advance(m.ctx, 2.0); m.update(1, _stats(m))
-      assert (m.ic_versions() != v).nonzero().flatten().tolist() == [3, 7, 9, 11]     # the 4 lowest of the 6 trusted
+      assert (m.ic_versions() != v).nonzero().flatten().tolist() == [3, 7, 9, 11]     # the 4 lowest of the 6 eligible
 
-  def test_fewer_trusted_than_the_quota_replaces_fewer(make_ctx): ...   # 2 trusted -> exactly those 2
-  def test_no_trusted_slot_replaces_nothing(make_ctx): ...              # versions unchanged
+  def test_fewer_eligible_than_the_quota_replaces_fewer(make_ctx):
+      m = _filled(make_ctx); _trust_all(m, lp=torch.arange(16.0)); _measure(m, slots=[4, 12], n=3); v = m.ic_versions().clone()
+      _advance(m.ctx, 2.0); m.update(1, _stats(m))
+      assert (m.ic_versions() != v).nonzero().flatten().tolist() == [4, 12]
+
+  def test_an_untrusted_score_does_not_freeze_the_table(make_ctx):        # review 1 worst case 2: the inverse of the
+      replaced = set()                                                    # plan's former test_no_trusted_slot_replaces_nothing
+      for seed in range(8):
+          m = _filled(make_ctx, seed=seed); _untrust_all(m); _measure(m, slots=range(16), n=3); v = m.ic_versions().clone()
+          _advance(m.ctx, 2.0); m.update(1, _stats(m))
+          changed = (m.ic_versions() != v).nonzero().flatten().tolist()
+          assert len(changed) == 4                                        # ceil(0.25 * 16), the same count as an informative score
+          replaced.add(tuple(changed))
+      assert len(replaced) >= 2                                           # a random choice, not slots 0-3 every time
+
+  def test_a_flat_score_replaces_at_random_too(make_ctx):
+      firsts = set()
+      for seed in range(8):
+          m = _filled(make_ctx, seed=seed); _trust_all(m, lp=torch.zeros(16)); _measure(m, slots=range(16), n=3)
+          v = m.ic_versions().clone(); _advance(m.ctx, 2.0); m.update(1, _stats(m))
+          changed = (m.ic_versions() != v).nonzero().flatten().tolist(); assert len(changed) == 4; firsts.add(tuple(changed))
+      assert len(firsts) >= 2
+
+  def test_make_ctx_seed_gives_different_generators(make_ctx):            # review 1 weak test 4
+      draws = {float(torch.rand(1, generator=make_ctx(seed=s).gen)) for s in range(4)}
+      assert len(draws) == 4 and float(torch.rand(1, generator=make_ctx().gen)) == float(torch.rand(1, generator=make_ctx(seed=0).gen))
 
   def test_just_drawn_slots_are_not_the_ones_replaced(make_ctx):
       m = _filled(make_ctx); _trust_all(m, lp=torch.arange(16.0)); drawn = _draw_once(m)   # stamps the drawn slots
@@ -1576,9 +1915,6 @@ Spec §5.2.
       counts = _run_and_record_counts_at_replacement(make_ctx, promotions=60)
       assert counts and min(counts) >= 3
 
-  def test_tied_scores_are_replaced_at_random_not_from_slot_zero(make_ctx):
-      first = {tuple(_replaced(make_ctx, seed=s, lp=torch.zeros(16))) for s in range(8)}
-      assert len(first) >= 2
 
   def test_slot_lifetime_is_reported_in_episodes(make_ctx): ...          # replaced after 2.0 episodes -> 2.0; NaN before
 
@@ -1586,7 +1922,7 @@ Spec §5.2.
   def test_visited_count_promotes_on_the_same_interval(make_ctx): ...    # nothing at 1.9 episodes, a promotion at 2.1
   ```
 - [ ] **Step 2: Run.** `uv run pytest tests/methods/test_buffer_scored.py tests/methods/test_visited_count.py -q`. Expected: the new tests FAIL (`TypeError: unexpected keyword 'promote_every_episodes'`).
-- [ ] **Step 3: Implement.** In `_promote`, once the table is full: `eligible = _eligible(size)`; order the eligible slots by `_replace_priority` with a random permutation first, so equal priorities are not broken by index; replace up to `_replace_max`. The first fill is unchanged and immediate. `BufferScored._eligible` is `trusted()`, `_replace_priority` is the score part `P_S` alone, and `_on_promote` sets `_stamp[targets] = _episodes`. Delete the tests that pin per-update promotion or replacement by draw probability; list them (spec §5.2).
+- [ ] **Step 3: Implement.** In `_promote`, once the table is full: `eligible = _eligible(size)`; take a random permutation of the eligible slots (`ctx.gen`), then, when `_replace_priority` returns a tensor, stable-sort that permutation by it, so equal priorities are not broken by index; replace the first `min(_replace_max, eligible)`. The first fill is unchanged and immediate. `_on_promote` sets `_stamp[targets] = _episodes`. Add `seed` to `make_ctx`. Delete the tests that pin per-update promotion, replacement by draw probability; list them (spec §5.2).
 - [ ] **Step 4: Run.** `uv run pytest -q -m "not slow"`. Expected: PASS. Then the gate.
 - [ ] **Step 5: Commit.** `fix(methods): buffer_scored replaces measured slots by score, on an interval of two episodes`
 
@@ -1601,18 +1937,22 @@ Spec §5.3.
 - Test: `tests/methods/test_population_flat.py` (new), `tests/methods/test_proposal.py`, `tests/methods/test_walk.py`
 
 **Interfaces:**
-- Consumes: `vector_steps` (task 14).
+- Consumes: `vector_steps`, `spread_ok`, `make_ctx(seed=...)` (task 14).
 - Produces:
   ```python
   PLAN_EVERY_EPISODES_DEFAULT: Final = 2.0
   EXPLORE_FRAC: Final = 0.1
   class PopulationMixin:
       def __init__(self, ctx, *, R, plan_every_episodes: float, tries, screen_seconds, spread_threshold: float) -> None
-      def _informative(self) -> bool                        # >= 2 trusted slots and the spread test passes
+      def _informative(self) -> bool                        # >= 2 trusted slots and spread_ok(...) passes
       def _plan(self) -> tuple[Tensor, ProposeFn] | None    # the method's score plan (unchanged contract)
       def _explore(self, parents: Tensor) -> StartStates    # one child per parent at the widest setting; subclasses
   # ball, genetic, walk: `update_every` is replaced by `plan_every_episodes: float = 2.0`; walk gains `spread_threshold: float = 0.1`
-  # diagnostics gain: plans_score, plans_explore, plans_skipped (cumulative counts)
+  # diagnostics gain cumulative counts (W4 section 11, instrument 3; spec 5.3):
+  #   plans_score; plans_explore = plans_explore_untrusted + plans_explore_flat;
+  #   plans_skipped = plans_skipped_too_few_measured + plans_skipped_score_plan_empty
+  # untrusted: fewer than 2 trusted slots; flat: the spread test failed; too_few_measured: fewer than 2 slots with
+  # a fresh outcome when exploring; score_plan_empty: informative, but _plan() returned None
   ```
 
 - [ ] **Step 1: Write the failing tests,** parametrized over `("ball", "genetic", "walk")`, with `FixedScore`, K = 20 slots, and helpers `_measure(m, slots)` (feeds one fresh full outcome for each slot through `reset`) and `_advance` as in task 14.
@@ -1620,12 +1960,14 @@ Spec §5.3.
   def test_flat_score_replaces_a_tenth_of_the_measured_slots(method, make_ctx):
       m = _make(method, make_ctx); m._score.lp[:] = 0.3; _measure(m, range(20)); _advance(m.ctx, 2.0)
       v = m._versions.slot.clone(); m.update(1, _stats(m))
-      assert int((m._versions.slot != v).sum()) == 2 and m.diagnostics()["plans_explore"] == 1
+      d = m.diagnostics()
+      assert int((m._versions.slot != v).sum()) == 2 and (d["plans_explore"], d["plans_explore_flat"], d["plans_explore_untrusted"]) == (1, 1, 0)
 
   def test_untrusted_score_does_the_same(method, make_ctx):
       m = _make(method, make_ctx); m._score.trusted[:] = False; _measure(m, range(20)); _advance(m.ctx, 2.0)
       v = m._versions.slot.clone(); m.update(1, _stats(m))
-      assert int((m._versions.slot != v).sum()) == 2 and m.diagnostics()["plans_explore"] == 1
+      d = m.diagnostics()
+      assert int((m._versions.slot != v).sum()) == 2 and (d["plans_explore"], d["plans_explore_untrusted"], d["plans_explore_flat"]) == (1, 1, 0)
 
   def test_only_measured_slots_are_replaced(method, make_ctx):
       m = _make(method, make_ctx); m._score.lp[:] = 0.3; _measure(m, range(10)); _advance(m.ctx, 2.0)
@@ -1634,7 +1976,19 @@ Spec §5.3.
 
   def test_nothing_measured_skips_the_plan(method, make_ctx):
       m = _make(method, make_ctx); m._score.lp[:] = 0.3; _advance(m.ctx, 2.0); m.update(1, _stats(m))
-      assert m.diagnostics()["plans_skipped"] == 1 and m.diagnostics()["replaced_total"] == 0
+      d = m.diagnostics()
+      assert (d["plans_skipped"], d["plans_skipped_too_few_measured"], d["plans_skipped_score_plan_empty"], d["replaced_total"]) == (1, 1, 0, 0)
+
+  def test_an_empty_score_plan_is_counted_with_its_reason(method, make_ctx, monkeypatch):   # review 1 coverage gap 2
+      m = _make(method, make_ctx); m._score.lp[:] = torch.arange(20.0); _measure(m, range(20)); _advance(m.ctx, 2.0)
+      monkeypatch.setattr(m, "_plan", lambda: None); m.update(1, _stats(m))
+      d = m.diagnostics()
+      assert (d["plans_score"], d["plans_skipped"], d["plans_skipped_score_plan_empty"], d["plans_explore"]) == (0, 1, 1, 0)
+
+  def test_every_plan_interval_is_counted_once(method, make_ctx):
+      m = _make(method, make_ctx); m._score.lp[:] = 0.3; _measure(m, range(20))
+      for it in range(1, 6): _advance(m.ctx, 2.0); m.update(it, _stats(m))
+      d = m.diagnostics(); assert d["plans_score"] + d["plans_explore"] + d["plans_skipped"] == 5
 
   def test_exploration_targets_are_not_chosen_by_slot_id(method, make_ctx):
       hit = set()
@@ -1659,7 +2013,7 @@ Spec §5.3.
       assert len({_replaced_under_flat(name, make_ctx) for name in ("ball", "genetic", "walk")}) == 1
   ```
 - [ ] **Step 2: Run.** `uv run pytest tests/methods/test_population_flat.py -q`. Expected: FAIL (`ball` and `genetic` replace 0; `walk` replaces 16).
-- [ ] **Step 3: Implement.** `update`: after `observe_rollout`, if `plan_every_episodes × max_steps` vector steps have passed since the last plan (the first plan waits one interval): when `_informative()`, run `_plan()` and count `plans_score` (or `plans_skipped` when it returns None); otherwise take the slots with `_n_outcomes > 0`, and if there are at least 2, draw `ceil(EXPLORE_FRAC × n)` of them as targets and as many parents from the rest, all with `ctx.gen`, and write `_children(..., _explore)`; else count `plans_skipped`. `_n_outcomes` is reset in `_write`. `_explore`: `ball` proposes at `r_max`, `genetic` mutates at `sigma_max` taking the most novel candidate, `walk` walks. Children still go through `_children` (validity, retries, fallback). Delete the tests that pin "no replacement under a flat score" and `update_every`; list them (spec §5.3).
+- [ ] **Step 3: Implement.** `update`: after `observe_rollout`, if `plan_every_episodes × max_steps` vector steps have passed since the last plan (the first plan waits one interval): when `_informative()`, run `_plan()` and count `plans_score` (or `plans_skipped_score_plan_empty` when it returns None); otherwise take the slots with `_n_outcomes > 0`, and if there are at least 2, draw `ceil(EXPLORE_FRAC × n)` of them as targets and as many parents from the rest, all with `ctx.gen`, write `_children(..., _explore)` and count `plans_explore_untrusted` or `plans_explore_flat` by the cause; else count `plans_skipped_too_few_measured`. The totals `plans_explore` and `plans_skipped` are the sums. `_n_outcomes` is reset in `_write`. `_explore`: `ball` proposes at `r_max`, `genetic` mutates at `sigma_max` taking the most novel candidate, `walk` walks. Children still go through `_children` (validity, retries, fallback). Delete the tests that pin "no replacement under a flat score" and `update_every`; list them (spec §5.3).
 - [ ] **Step 4: Run.** `uv run pytest -q -m "not slow"`. Expected: PASS. Then the gate.
 - [ ] **Step 5: Commit.** `fix(methods): exploratory replacement when the score is flat or untrusted; plans every two episodes`
 
@@ -1670,7 +2024,7 @@ Spec §5.3.
 Spec §5.4.
 
 **Files:**
-- Modify: `src/resetsweep/types.py:116-143`, `src/resetsweep/sim/env.py:142-153, 188-199, 227-234`, `src/resetsweep/methods/own_success.py` (docstring; `:100-158`; `:160-176`; `:202-220`; `:264-290`), `src/resetsweep/scores/steps_to_reward.py` (docstring: the tag is steps to success), `src/resetsweep/sweep/arms.py:140-160`, the `Outcomes` builders in `tests/scores/conftest.py` and `tests/methods/`
+- Modify: `src/resetsweep/types.py:116-143`, `src/resetsweep/sim/env.py:142-153, 188-199, 227-234`, `src/resetsweep/methods/own_success.py` (docstring; `:100-158`; `:160-176`; `:202-220`; `:264-290`), `src/resetsweep/scores/steps_to_reward.py` (docstring: the tag is steps to success), `src/resetsweep/sweep/arms.py:148-165` (`_score_plans`; the `own_success` plans are at `:156-159`), the `Outcomes` builders in `tests/conftest.py` (`make_outcomes`, moved there by task 13) and `tests/methods/`
 - Test: `tests/sim/test_env.py`, `tests/methods/test_own_success.py`, `tests/sweep/test_arms.py`
 
 **Interfaces:**
@@ -1777,12 +2131,12 @@ Spec §5.5.
 Spec §5.6.
 
 **Files:**
-- Modify: `src/resetsweep/scores/side_models.py:1-14`, the `_SideModel` base, `:171-217`, `:272-296`
-- Test: `tests/scores/test_side_models.py`
+- Modify: `src/resetsweep/scores/side_models.py:1-14`, the `_SideModel` base (`:48-90`), `:171-217`, `:272-296`, `StepDistance.observe_transitions` (`:379-401`), `src/resetsweep/methods/visited_count.py:153-161` (diagnostics)
+- Test: `tests/scores/test_side_models.py`, `tests/methods/test_visited_count.py`
 
 **Interfaces:**
 - Consumes: `ppo.normalizer.RunningNorm` (`update`, `normalize`).
-- Produces: `_SideModel._rollout_features(stats)` returns standardised features; `extra_metrics()` gains `loss` for `SuccessClassifier` and `RND`. No signature changes.
+- Produces: `_SideModel._rollout_features(stats)` returns standardised features; `extra_metrics()` gains `loss` (the last training step's loss, NaN before the first step) for `SuccessClassifier`, `RND` and `StepDistance` (W4 §11, instrument 6); `visited_count` with `count="embedding"` reports it as the diagnostic `side/loss`, next to `side/wall_ms_per_update`. No signature changes.
 
 - [ ] **Step 1: Write the failing tests.**
   ```python
@@ -1807,10 +2161,25 @@ Spec §5.6.
       for _ in range(5): s.observe_rollout(_stats(64, features=FEATS)); losses.append(s.extra_metrics()["loss"])
       assert all(math.isfinite(x) for x in losses) and losses[-1] < losses[0]
 
-  def test_classifier_loss_is_logged(make_outcomes): ...   # finite after one observe_rollout with recorded outcomes
+  def test_classifier_loss_is_logged(make_outcomes): ...   # NaN before any training; finite after one observe_rollout
+                                                           # with recorded outcomes
+
+  def test_step_distance_loss_is_logged_and_falls_on_fixed_pairs():      # review 1 coverage gap 1
+      m = SCORES.construct("step_distance", capacity=8, device="cpu"); losses = []
+      assert math.isnan(m.extra_metrics()["loss"])
+      a = torch.randn(64, 5, generator=torch.Generator().manual_seed(0)); b = a + 0.01
+      for _ in range(5): m.observe_transitions(a, b); losses.append(m.extra_metrics()["loss"])
+      assert all(math.isfinite(x) for x in losses) and losses[-1] < losses[0]
+
+  # test_visited_count.py
+  def test_embedding_rule_reports_the_step_distance_loss(make_ctx):
+      m, _ = _build(make_ctx, capacity=32, num_envs=4, count="embedding")   # the file's builder (test_visited_count.py:35)
+      assert math.isnan(m.diagnostics()["side/loss"])
+      _train_step_model_once(m)              # offer two consecutive visited states per env with the file's _offer, then update
+      assert math.isfinite(m.diagnostics()["side/loss"])
   ```
 - [ ] **Step 2: Run.** `uv run pytest tests/scores/test_side_models.py -q`. Expected: the new tests FAIL (trust lapses; the mean is about 1000).
-- [ ] **Step 3: Implement.** The base keeps one `RunningNorm` of the feature width, updates it with each rollout's features and returns `normalize(features)`. The classifier sets a boolean in `record` when any recorded outcome succeeded and never clears it; `values` reads it instead of the table (`:214`). `extra_metrics` reports the last step's loss.
+- [ ] **Step 3: Implement.** The base keeps one `RunningNorm` of the feature width, updates it with each rollout's features and returns `normalize(features)`. The classifier sets a boolean in `record` when any recorded outcome succeeded and never clears it; `values` reads it instead of the table (`:214`). `extra_metrics` reports the last step's loss, read once per update after the timer's sync (`_stop_timer`, `side_models.py:88-91`), so it adds no host sync.
 - [ ] **Step 4: Run.** `uv run pytest -q -m "not slow"`. Expected: PASS. Then the gate.
 - [ ] **Step 5: Commit.** `fix(scores): classifier trust that lasts; standardised side-model features; side-model loss logged`
 
@@ -1880,7 +2249,7 @@ Spec §5.7.
 Spec §5.8 (inertness), §6 (entropy, never-succeeded share).
 
 **Files:**
-- Modify: `src/resetsweep/methods/base.py:55-66, 124-130` (the diagnostics contract), `_population.py:178-196`, `_slots.py:227-248`, `buffer_scored.py:126-131`, `own_success.py:236-262`, `visited.py:137-153`, `visited_count.py:153-161`, `src/resetsweep/train.py:690-692, 801, 815`
+- Modify: `src/resetsweep/methods/base.py:55-66, 124-130` (the diagnostics contract), `_population.py:178-196` (also `trusted_share`), `_slots.py:227-248`, `buffer_scored.py:126-131`, `own_success.py:236-262`, `visited.py:137-153`, `visited_count.py:153-161`, `src/resetsweep/train.py:690-692, 801, 815`
 - Test: `tests/methods/test_inertness.py` (new), `tests/methods/test_pool_share_convention.py`, `tests/methods/test_base.py`, `tests/test_train.py`
 
 **Interfaces:**
@@ -1890,7 +2259,7 @@ Spec §5.8 (inertness), §6 (entropy, never-succeeded share).
   def draw_concentration(probs: Tensor) -> dict[str, float]
       # {"effective_pool_share": exp(entropy of probs) / probs.numel(), "max_draw_prob": probs.max()}
   ```
-  Every method's `diagnostics()` must return `buffer_size`. `sampling_entropy` and `never_succeeded_share` are removed from every method and from the logs (`ic/sampling_entropy`, `ic/never_succeeded_share`). `buffer_scored`, `visited_count` and `own_success` add `draw_concentration(...)` of their draw over the pool, and `trusted_share` when they have a score.
+  Every method's `diagnostics()` must return `buffer_size`. `sampling_entropy` and `never_succeeded_share` are removed from every method and from the logs (`ic/sampling_entropy`, `ic/never_succeeded_share`). `buffer_scored`, `visited_count` and `own_success` add `draw_concentration(...)` of their draw over the pool, and `trusted_share` when they have a score. `ball`, `genetic` and `walk` add `trusted_share` (trusted slots / K) but no concentration, since their draw is uniform over the population (W4 §11, instrument 2; review 1 coverage gap 3).
 
 - [ ] **Step 1: Write the failing tests.**
   ```python
@@ -1916,6 +2285,12 @@ Spec §5.8 (inertness), §6 (entropy, never-succeeded share).
   def test_visited_count_draws_less_from_visited_slots(make_ctx): ...      # counts [0, 9, 99] -> probabilities decreasing
 
   # test_base.py
+  @pytest.mark.parametrize("method", ["ball", "genetic", "walk"])
+  def test_population_methods_report_trusted_share(method, make_ctx):      # review 1 coverage gap 3
+      m = _build_population(method, make_ctx, k=20); m._score.trusted[:] = False; m._score.trusted[:5] = True
+      assert m.diagnostics()["trusted_share"] == 0.25
+      m._score.trusted[:] = False; assert m.diagnostics()["trusted_share"] == 0.0
+
   def test_draw_concentration():
       assert draw_concentration(torch.full((8,), 1 / 8)) == {"effective_pool_share": pytest.approx(1.0), "max_draw_prob": pytest.approx(0.125)}
       d = draw_concentration(torch.tensor([0.5, 0.25, 0.25, 0.0])); assert d["effective_pool_share"] == pytest.approx(2.828427 / 4, abs=1e-5)
@@ -1930,7 +2305,8 @@ Spec §5.8 (inertness), §6 (entropy, never-succeeded share).
       keys = _logged_keys(_spec(method="buffer_scored", score="random"))
       assert {"method/effective_pool_share", "method/max_draw_prob", "method/trusted_share"} <= keys
       assert not {"ic/sampling_entropy", "ic/never_succeeded_share"} & keys
-      assert "method/effective_pool_share" not in _logged_keys(_spec(method="ball", score="random"))
+      ball = _logged_keys(_spec(method="ball", score="random"))
+      assert "method/effective_pool_share" not in ball and "method/trusted_share" in ball
   ```
 - [ ] **Step 2: Run.** `uv run pytest tests/methods/test_inertness.py tests/methods/test_base.py -q`. Expected: the contract tests FAIL (`sampling_entropy` is still reported). If an inertness test fails, that is a real inert pairing: fix the method, not the test, and say so in the commit.
 - [ ] **Step 3: Implement.** Remove the two keys and the `_ever` bookkeeping that only fed them (`_population.py:122, 357, 361-369`; `_slots.py:168, 283, 288-292`; keep `_ever` in `buffer_scored`, whose rehearsal rule reads it at `:137-141`, and in `own_success` only if something still reads it). `train.py` stops popping them and stops building `RunResult` from them. Delete the tests of the two removed keys, including the entropy convention tests; list them (spec §6).
@@ -1973,15 +2349,13 @@ Spec §6.
 Spec §7.
 
 **Files:**
-- Modify: `src/resetsweep/types.py` (`NonFiniteError`), `src/resetsweep/train.py` (the loop `:757-812`), `src/resetsweep/ppo/update.py:140-170`, `src/resetsweep/sweep/pool.py` (the error text of a `NonFiniteError`)
-- Test: `tests/test_train.py`, `tests/ppo/test_update.py`, `tests/sweep/test_pool.py`
+- Modify: `src/resetsweep/train.py` (the loop `:757-812`), `src/resetsweep/ppo/update.py:140-170`
+- Test: `tests/test_train.py`, `tests/ppo/test_update.py`
 
 **Interfaces:**
+- Consumes: `NonFiniteError(diagnosis)` as task 3 defines it; its constructor and message do not change here, and the pool already records it as `non_finite` with `str(e)` as the error (task 3).
 - Produces:
   ```python
-  class NonFiniteError(RuntimeError):
-      diagnosis: Mapping[str, float | int | str]
-      def __init__(self, diagnosis: Mapping[str, float | int | str]) -> None    # str(e) is one line: "non-finite <what> at iteration <i> ..."
   # diagnosis keys: what ("obs" | "reward" | "value" | "policy_loss" | "value_loss" | "parameters"), iteration, env_steps,
   #   max_abs_obs, obs_dim (the dimension holding it), max_abs_qvel, last_value_loss, last_approx_kl, last_entropy, max_log_std
   # logged every iteration: env/max_abs_obs, env/max_abs_qvel
@@ -1995,7 +2369,7 @@ Spec §7.
       d = e.value.diagnosis
       assert (d["what"], d["iteration"], d["obs_dim"]) == ("obs", 2, 1) and d["env_steps"] > 0
       assert {"max_abs_obs", "max_abs_qvel", "last_value_loss", "last_approx_kl", "last_entropy", "max_log_std"} <= d.keys()
-      assert "non-finite obs at iteration 2" in str(e.value)
+      assert str(e.value).startswith("non-finite obs at iteration 2 (env step ")
 
   def test_non_finite_reward_is_named(monkeypatch): ...                   # what == "reward"
 
@@ -2008,11 +2382,6 @@ Spec §7.
 
   def test_a_clean_run_logs_the_largest_observation_and_speed():
       rows = _iteration_rows(_spec()); assert all(math.isfinite(r["env/max_abs_obs"]) and math.isfinite(r["env/max_abs_qvel"]) for r in rows)
-
-  # test_pool.py
-  def test_non_finite_failure_carries_the_diagnosis_line():
-      r = _run_job(runner=_raises(NonFiniteError({"what": "obs", "iteration": 7, "env_steps": 100})))
-      assert r.failure_kind == "non_finite" and "non-finite obs at iteration 7" in r.error
   ```
 - [ ] **Step 2: Run.** `uv run pytest tests/test_train.py tests/ppo/test_update.py -q -k "finite or largest"`. Expected: FAIL (torch's own `ValueError: Expected parameter loc`, or no error at all).
 - [ ] **Step 3: Implement.** After each rollout, one check of `raw_obs`, `rewards` and `values` (three `isfinite().all()` reads, joined into one host sync), before `method.update`. In `ppo_update`, check the loss before `opt.step()`; this adds no sync beyond the KL read that is already there per minibatch (`ppo/update.py:151`). After the update, check the parameters. `max_abs_qvel` is read from the training env's simulator once per iteration. The run does not catch the error: it propagates to the pool, as every exception does (`train.py:710-711`).
@@ -2026,8 +2395,8 @@ Spec §7.
 Spec §7.
 
 **Files:**
-- Modify: `src/resetsweep/ppo/update.py:12-73, 107-185`, `src/resetsweep/train.py` (loop, `RunResult`, summary), `src/resetsweep/sweep/scheduler.py:135`, `src/resetsweep/sweep/report.py` (arm rows, group flag, markdown), `tests/conftest.py`
-- Test: `tests/ppo/test_update.py`, `tests/test_train.py`, `tests/sweep/test_report.py`
+- Modify: `src/resetsweep/ppo/update.py:12-73, 107-185`, `src/resetsweep/train.py` (loop, `RunResult`, summary), `src/resetsweep/sweep/scheduler.py:135`, `src/resetsweep/sweep/report.py` (arm rows, group flag, markdown), `tests/conftest.py`, `tests/sweep/test_pilot.py` (remove the `ppo_tuning` xfail mark of task 11)
+- Test: `tests/ppo/test_update.py`, `tests/test_train.py`, `tests/sweep/test_report.py`, `tests/sweep/test_pilot.py`
 
 **Interfaces:**
 - Produces:
@@ -2093,7 +2462,7 @@ Spec §7.
   ```
 - [ ] **Step 3: Run.** `uv run pytest tests/ppo/test_update.py tests/test_train.py tests/sweep/test_report.py -q`. Expected: the new tests FAIL (`unexpected keyword argument 'kl_policy'`).
 - [ ] **Step 4: Implement.** `adaptive_lr` writes the new rate into every `opt.param_groups` entry; the rate carries over to the next update because the optimizer is the run's. The imbalance flag compares the highest and lowest `optimizer_step_share` among the group's live arms.
-- [ ] **Step 5: Run.** `uv run pytest -q -m "not slow"`. Expected: PASS. Then the gate.
+- [ ] **Step 5: Run.** `uv run pytest -q -m "not slow"`. Expected: PASS, with 1 xfail left (`baseline`, which needs task 24); `test_committed_pilot_specs_load[ppo_tuning-...]` passes unmarked. Then the gate.
 - [ ] **Step 6: Commit.** `feat(ppo): a KL policy setting; optimizer steps counted per run and reported per arm`
 
 ---
@@ -2103,7 +2472,7 @@ Spec §7.
 Spec §7.
 
 **Files:**
-- Modify: `src/resetsweep/tasks/pendulum.py:42, 66, 110-128`, `cartpole.py:49, 77, 140-159`, `acrobot.py:46, 75, 119-139`, `arm.py:48, 104, 191-212`, `claw.py:97, 112, 171`, `maze.py:38, 369, 454-463, 472, 486`, `maze_variants.py:78, 161, 243`, `tests/sweep/test_pilot.py` (remove the two xfail marks of task 11)
+- Modify: `src/resetsweep/tasks/pendulum.py:42, 66, 110-128`, `cartpole.py:49, 77, 140-159`, `acrobot.py:46, 75, 119-139`, `arm.py:48, 104, 191-212`, `claw.py:97, 112, 171`, `maze.py:38, 369, 454-463, 472, 486`, `maze_variants.py:78, 161, 243`, `tests/sweep/test_pilot.py` (remove the `baseline` xfail mark of task 11, the last one)
 - Test: `tests/tasks/test_action_cost.py` (new)
 
 **Interfaces:**
@@ -2145,12 +2514,12 @@ Spec §7.
 Spec §8.2.
 
 **Files:**
-- Modify: `src/resetsweep/results/analysis.py` (the `arm_rounds` rows near `:84-140` gain `arm_id`; `_entry` `:375-417`; `_check_group` `:555-590`; `cross_check` `:593-627`)
+- Modify: `src/resetsweep/results/analysis.py` (the rows of `arm_rounds` (`:216-261`), built by `_arm_round_row` (`:153-215`), gain `arm_id`; `_entry` `:374-419`; `_check_group` `:555-590`; `cross_check` `:593-627`)
 - Test: `tests/results/test_analysis_core.py`
 
 **Interfaces:**
 - Consumes: the report of task 9 (`seed_policy`, group `state` and `ranked`, arm rows with `arm_id`, `iqm_auc`, `normalised`, `seeds_ok`).
-- Produces: leaderboard rows carry `arm_id` (the id of the arm's runs at the row's round; already checked to be unique at `analysis.py:128-133`). `cross_check(leaderboard_rows, report) -> list[str]` keeps its signature and its "empty means match".
+- Produces: leaderboard rows carry `arm_id` (the id of the arm's runs at the row's round; already checked to be unique per seed at `analysis.py:128-133`, inside `_one_run_per_seed` (`:114-152`)). `cross_check(leaderboard_rows, report) -> list[str]` keeps its signature and its "empty means match".
 
 - [ ] **Step 1: Write the failing tests.** `_board(...)` and `_report(...)` build one group with three arms; the `visited_count` arm's label is `visited_count[p_task=0.5,count=neighbour]/…` in the report and `visited_count[count=neighbour,p_task=0.5]/…` in the leaderboard, with one `arm_id`.
   ```python
@@ -2197,8 +2566,8 @@ Spec §8.3.
 
 **Files:**
 - Create: `src/resetsweep/results/paired.py`
-- Modify: `src/resetsweep/results/analysis.py:323-470` (`_compare_with_uniform`, `_entry`, `_group_board`), `src/resetsweep/results/common.py` (the verdict words)
-- Test: `tests/results/test_paired.py` (new), `tests/results/test_analysis_core.py`
+- Modify: `src/resetsweep/results/analysis.py:323-470` (`_compare_with_uniform`, `_entry`, `_group_board`), `tests/results/test_dashboard.py` (re-pinned values only, as below)
+- Test: `tests/results/test_paired.py` (new), `tests/results/test_analysis_core.py`, `tests/results/test_dashboard.py`
 
 **Interfaces:**
 - Produces:
@@ -2206,8 +2575,16 @@ Spec §8.3.
   # paired.py
   MIN_PAIRED_SEEDS_FOR_VERDICT: Final = 8
   MAX_PAIRED_SEEDS: Final = 20                    # 2**20 sign patterns
-  def paired_diffs(a: Mapping[int, float], b: Mapping[int, float]) -> tuple[list[int], list[float]]
-      # the base seeds both have, sorted, and a - b on each
+  @dataclass(frozen=True)
+  class Pairs:
+      bases: tuple[int, ...]          # base seeds (seed % 1000) paired, sorted
+      diffs: tuple[float, ...]        # a - b on each
+      n_excluded_retries: int         # bases both arms have but left out: the two sides ran different seeds
+  def paired_diffs(a: Mapping[int, float], b: Mapping[int, float]) -> Pairs
+      # keys are the seeds the runs used (a retry is 1000 j + base). Pairs on base seed; a pair is kept only when
+      # both sides ran the same seed (both first attempts, or both retried on the same base with the same attempt),
+      # since a retry lies outside the other arm's seed block (spec 8.3, review 1 worst case 7).
+      # Two ok seeds of one arm on one base are a ValueError.
   def sign_flip_p(diffs: Sequence[float]) -> float          # exact, two-sided, on |mean|; the observed pattern counts
   def min_attainable_p(n: int) -> float                     # 2 / 2**n
   def paired_power(*, effect: float, sd_diff: float, n: int, alpha: float = 0.05,
@@ -2216,8 +2593,14 @@ Spec §8.3.
   #   n_iqm, iqm_k, ci_*: over all the arm's ok seeds (the name iqm_k is kept: the dashboard reads it)
   #   k: seeds paired with uniform; seeds_used, aucs_k, uniform_aucs_k: on those seeds
   #   mean_diff_vs_uniform: mean paired difference; p_perm: sign_flip_p; new: min_p, power_1sd
-  #   verdict: VERDICT_NOT_TESTED text "not tested: k paired seeds, 8 needed" below 8; else better / worse / no clear difference
+  #   n_excluded_retries: from paired_diffs
+  #   verdict: VERDICT_NOT_TESTED ("not tested", results/common.py:19) below 8 paired seeds, with
+  #   verdict_reason "k paired seeds, 8 needed"; else better / worse / no clear difference, verdict_reason None
+  # Kept, because the dashboard reads them (dashboard/datasets.py:1153-1178) and D3 leaves it untouched:
+  #   rank, k, normalised, raw_diff_vs_uniform, prob_improvement, p_bh, verdict, evidence, statuses, iqm_k.
+  #   raw_diff_vs_uniform is now the paired mean difference (the same value as mean_diff_vs_uniform).
   ```
+  The verdict stays one of the strings the dashboard already knows (`dashboard/app.js:26-28`); a new string with the count in it would not be. Nothing under `src/resetsweep/results/dashboard/` changes.
 
 - [ ] **Step 1: Write the failing tests.**
   ```python
@@ -2242,7 +2625,16 @@ Spec §8.3.
       assert rejections / 2000 <= 0.07
 
   def test_pairs_are_matched_by_seed():
-      assert paired_diffs({0: 0.5, 1: 0.7, 4: 0.9}, {1: 0.2, 4: 0.4, 7: 0.0}) == ([1, 4], [pytest.approx(0.5), pytest.approx(0.5)])
+      p = paired_diffs({0: 0.5, 1: 0.7, 4: 0.9}, {1: 0.2, 4: 0.4, 7: 0.0})
+      assert (p.bases, p.diffs, p.n_excluded_retries) == ((1, 4), (pytest.approx(0.5), pytest.approx(0.5)), 0)
+
+  def test_a_retried_slot_pairs_only_with_the_same_seed():                    # review 1 worst case 7
+      p = paired_diffs({200: 0.5, 1201: 0.7, 2202: 0.9, 203: 0.1}, {200: 0.2, 201: 0.4, 2202: 0.3, 1203: 0.0})
+      assert (p.bases, p.n_excluded_retries) == ((200, 202), 2)      # 201: retry vs first; 203: first vs retry
+      assert p.diffs == (pytest.approx(0.3), pytest.approx(0.6))     # 202: both on attempt 2, the same seed 2202
+
+  def test_two_ok_runs_of_one_arm_on_one_base_are_an_error():
+      with pytest.raises(ValueError): paired_diffs({200: 0.5, 1200: 0.6}, {200: 0.1})
 
   def test_too_many_seeds_and_empty_input_are_errors():
       with pytest.raises(ValueError): sign_flip_p([0.1] * 21)
@@ -2252,25 +2644,157 @@ Spec §8.3.
   def test_an_arm_is_scored_on_its_own_seeds_whatever_uniform_has():        # maze_narrow: AUDIT 3.24
       rows = _board(uniform={200: 0.0}, arms={"genetic": {200: 0.97, 201: 0.6, 202: 0.7, 203: 0.8, 204: 0.75}})
       g = _row(rows, "genetic"); assert g["n_iqm"] == 5 and g["iqm_k"] == pytest.approx(0.75) and g["k"] == 1
-      assert g["verdict"] == "not tested: 1 paired seeds, 8 needed"
+      assert (g["verdict"], g["verdict_reason"]) == ("not tested", "1 paired seeds, 8 needed")
 
   def test_five_paired_seeds_give_a_difference_and_no_verdict():
       g = _row(_board(uniform={s: 0.0 for s in range(200, 205)}, arms={"ball": {s: 0.8 for s in range(200, 205)}}), "ball")
-      assert g["mean_diff_vs_uniform"] == pytest.approx(0.8) and g["min_p"] == 0.0625 and g["verdict"].startswith("not tested")
+      assert g["mean_diff_vs_uniform"] == pytest.approx(0.8) == g["raw_diff_vs_uniform"] and g["min_p"] == 0.0625
+      assert (g["verdict"], g["verdict_reason"]) == ("not tested", "5 paired seeds, 8 needed")
+
+  def test_the_leaderboard_keeps_every_column_the_dashboard_reads():           # D3
+      g = _row(_board(uniform={s: 0.0 for s in range(200, 205)}, arms={"ball": {s: 0.8 for s in range(200, 205)}}), "ball")
+      assert {"rank", "k", "normalised", "raw_diff_vs_uniform", "prob_improvement", "p_bh", "verdict",
+              "evidence", "statuses", "iqm_k"} <= g.keys()
 
   def test_eight_paired_seeds_and_a_clear_effect_are_better():
       seeds = range(300, 308)
       g = _row(_board(uniform={s: 0.0 for s in seeds}, arms={"ball": {s: 0.8 + 0.01 * (s % 3) for s in seeds}}), "ball")
-      assert g["verdict"] == "better" and g["p_perm"] == 2 / 256 and g["k"] == 8
+      assert (g["verdict"], g["verdict_reason"]) == ("better", None) and g["p_perm"] == 2 / 256 and g["k"] == 8
   ```
 - [ ] **Step 2: Run.** `uv run pytest tests/results/test_paired.py tests/results/test_analysis_core.py -q`. Expected: FAIL (module missing; the leaderboard truncates to uniform's seeds).
 - [ ] **Step 3: Implement.** `sign_flip_p` enumerates the `2**n` sign patterns with numpy and uses the tolerance rule of `inference.permutation_p` (`results/inference.py:63-65`). `power_1sd` is `paired_power(effect=sd, sd_diff=sd, n=k)` for the row's own sd of differences, 0.0 when that sd is 0 or `k < 2`. The BH step and `rejects` are unchanged, over the rows of a group that have `k >= 8`. `permutation_p` stays for `contrasts.py`. Delete the tests that pin the group-wide common count and the unpaired leaderboard verdicts; list them (spec §8.3).
+  - **Dashboard dataset tests** (review 1 feasibility 7). Run `uv run pytest tests/results/test_dashboard.py -q`. A failure there is handled in one of two ways only. (a) The test pins a leaderboard verdict or value that §8.3 changes, for example a `"better"` from fewer than 8 paired seeds that is now `"not tested"`: re-pin the expected value in the test, and nothing else in it. The likely ones, by the verdicts they pin: `test_statuses_meta_names_the_state_files_when_authoritative` (`test_dashboard.py:264`, `:267`), `test_arm_rounds_dataset_joins_the_leaderboard_of_its_round` (`:502`) and `test_a_decided_verdict_of_an_unfinished_sweep_is_printed_provisional` (`:952`); `test_boolean_columns_are_json_booleans_never_0_or_1` (`:426`, `:428`) pins contrast verdicts from `contrasts.py`, which this task does not change, so it should not fail. (b) Anything else, such as a missing column, a changed dataset shape or a change needed in `index.html`, `app.js` or `datasets.py`: that is a bug in this task; fix `analysis.py`, never the dashboard. List each re-pinned value in the commit body as `test name: old -> new, because <spec §8.3 rule>`.
 - [ ] **Step 4: Run.** `uv run pytest -q -m "not slow"`. Expected: PASS. If the two power assertions fail, stop and report the measured values. Then the gate.
 - [ ] **Step 5: Commit.** `feat(results)!: paired sign-flip test with stated power; arms scored on their own seeds`
 
 ---
 
-### Task 27: Documentation and the whole-branch check
+### Task 27: The global invariants at scheduler level
+
+Spec §4.11. Tests over tasks 1–8 on whole simulated sweeps: a failure here is a bug in those tasks; fix the code there, in this task's commit. The unit and single-rung tests that also pin each invariant are listed in the plan's Review Focus.
+
+**Files:**
+- Create: `tests/sweep/test_invariants.py`
+- Modify: `tests/sweep/sweep_sim.py` (a `__main__` block for the hash-seed test)
+
+**Interfaces:**
+- Consumes: from `sweep_sim` (task 7) `synthetic_arms`, `World`, `new_scheduler`, `drive`, `run_sweep`, `result_of`, `isolated_failures`, `failure_storm`, `jobs_and_steps`, `planned_jobs_and_steps`, `sim_arm_id`; `selection.Candidate`, `select` (task 1); `scheduler.arm_key`, `score_family`, `PROTECTED_METHODS` (task 4).
+- Produces: `python tests/sweep/sweep_sim.py` runs one fixed sweep (`tie_seed=3`, `noise_seed=3`, `gains=(0.3, 0.6, 1.0)`, isolated failures at 0.05) and prints one JSON object: `{"snapshot": <every arm's label, rung, status and stop_reason, and every decision, in log order>, "set_order": list({arm.label() for arm in synthetic_arms()})}`. The second key is the guard: it shows the interpreter's set order.
+
+- [ ] **Step 1: Write the tests.** Helpers: `_world(arms, seed, gains, fail=...)` as in task 7; `_statuses(s)` maps each label to `(rung, status, stop_reason)`; `_decisions(s)` is the decisions with `n_results` removed, sorted by `(group, rung, kind, reason, stopped)`; `_slots_issued(s, in_flight)` gives, per (group, rung) and arm, the slots with a result or a job in flight there (a slot counts as issued from its first attempt).
+  ```python
+  @given(st.integers(0, 10_000), st.integers(0, 10_000), st.integers(0, 10_000))
+  @settings(max_examples=20, deadline=None)
+  def test_no_decision_depends_on_result_arrival_order(tie_seed, noise_seed, arrival_seed):   # G1
+      arms = synthetic_arms(); world = _world(arms, noise_seed, (0.3, 0.6, 1.0), fail=isolated_failures(0.05, noise_seed))
+      fifo = run_sweep(arms, world, tie_seed=tie_seed)
+      shuffled = run_sweep(arms, world, tie_seed=tie_seed, k=24, arrival_seed=arrival_seed)
+      assert _statuses(shuffled) == _statuses(fifo) and _decisions(shuffled) == _decisions(fifo)
+      assert any(d.kind == "prune" for d in fifo.decisions()) or any(d.reason != "no_selection" for d in fifo.decisions())
+
+  def test_no_decision_depends_on_the_hash_seed():                            # G1: dict and set iteration order
+      script = Path(__file__).parent / "sweep_sim.py"
+      out = [json.loads(subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=True,
+                                       timeout=120, env={**os.environ, "PYTHONHASHSEED": h}).stdout)
+             for h in ("1", "2")]
+      assert out[0]["set_order"] != out[1]["set_order"]                        # guard: the set order did change
+      assert out[0]["snapshot"] == out[1]["snapshot"]
+
+  def test_a_bucket_does_not_flip_with_arrival_order():                       # G1: float summation order
+      # pendulum_sparse with uniform, point and the 5 visited arms: rung 0 all zero promotes 2 visited arms, A and B.
+      # At rung 1 (quota 1) A scores (0.1, 0.2, 0.3) on slots 0-2 and B 0.197 on each. Summed in arrival order, A's
+      # mean is bucket 40 when its slots arrive 0, 1, 2 and bucket 39 when they arrive 2, 1, 0 (task 1's guard).
+      def decision(order):
+          s, a, b = _two_visited_arms_at_rung1()
+          _report_rung1(s, {a: [0.1, 0.2, 0.3], b: [0.197] * 3}, a_order=order)   # anchors 0.1; A's slots in `order`
+          s.promotions(); d = next(d for d in s.decisions() if d.kind == "promotion" and d.rung == 1)
+          rec = next(c for c in d.candidates if c.arm == a.label())
+          return d, rec.score
+      (d1, x1), (d2, x2) = decision([0, 1, 2]), decision([2, 1, 0])
+      assert x1 == x2 == math.fsum([0.1, 0.2, 0.3]) / 3 and replace(d1, n_results=0) == replace(d2, n_results=0)
+
+  @given(st.integers(0, 10_000), st.integers(0, 10_000))
+  @settings(max_examples=20, deadline=None)
+  def test_every_promotion_is_recomputed_from_its_record(tie_seed, noise_seed):   # G2
+      arms = synthetic_arms(); s = run_sweep(arms, _world(arms, noise_seed, (0.0, 0.6, 1.0)), tie_seed=tie_seed)
+      by_label = {st.arm.label(): st.arm for st in s.states()}
+      for d in (d for d in s.decisions() if d.kind == "promotion"):
+          dup = {a: cls[0] for cls in d.duplicates for a in cls}
+          cands = [Candidate(arm_key(by_label[c.arm]), by_label[c.arm].method, score_family(by_label[c.arm]),
+                             c.score, c.n_ok, dup_class=dup.get(c.arm)) for c in d.candidates]
+          again = select(cands, quota=d.quota, tie_tol=s.config.tie_tol, tie_share=s.config.tie_share,
+                         tie_seed=d.tie_seed, decision_id=(d.group, d.rung))
+          label_of = {arm_key(by_label[c.arm]): c.arm for c in d.candidates}
+          assert (again.reason, tuple(sorted(label_of[k] for k in again.promoted)), again.extended_by) == \
+                 (d.reason, tuple(sorted(d.promoted)), d.extended_by)
+
+  @given(st.integers(0, 10_000), st.integers(0, 10_000), st.floats(0.0, 1.0))
+  @settings(max_examples=20, deadline=None)
+  def test_no_sweep_exceeds_its_planned_budget(tie_seed, noise_seed, zero_share):   # G4, without failures
+      arms = synthetic_arms(); planned_jobs, planned_steps = planned_jobs_and_steps(arms)
+      rng = random.Random(noise_seed)
+      q = {a: 0.0 if rng.random() < zero_share else rng.uniform(0.2, 0.9) for a in arms}
+      s = run_sweep(arms, World(quality=lambda a: q.get(a, 0.3), gains=(0.3, 0.6, 1.0), noise_seed=noise_seed), tie_seed=tie_seed)
+      jobs, steps = jobs_and_steps(s)                                       # "killed" results are not counted
+      assert jobs <= planned_jobs + 1e-9 and steps <= planned_steps + 1e-9
+
+  @given(st.integers(0, 10_000), st.integers(0, 10_000), st.sampled_from(["none", "isolated", "storm"]))
+  @settings(max_examples=20, deadline=None)
+  def test_anchors_are_never_behind_in_a_whole_sweep(tie_seed, arrival_seed, failures):   # G5
+      arms = synthetic_arms()
+      fail = {"none": lambda a, s: None, "isolated": isolated_failures(0.05, arrival_seed),
+              "storm": failure_storm(0.4, arrival_seed)}[failures]
+      seen = [0]
+      def check(s, in_flight):
+          for (group, rung), issued in _slots_issued(s, in_flight).items():
+              planned = s.config.seeds_per_rung[rung]
+              anchors = [n for arm, n in issued.items() if arm.method in PROTECTED_METHODS and s.state(arm).status in LIVE]
+              assert not any(n for arm, n in issued.items() if arm.method not in PROTECTED_METHODS) \
+                     or all(n == planned for n in anchors)                     # spec 4.6 invariant (a)
+          for d in s.decisions()[seen[0]:]:
+              if d.kind == "prune":                                           # spec 4.6 invariant (b)
+                  for st_ in s.states():
+                      if st_.arm.method in PROTECTED_METHODS and st_.status in LIVE and (st_.arm.task, st_.arm.task_kw) == _group_of_label(d.group) and st_.rung == d.rung:
+                          assert _finished_slots(s, st_.arm, d.rung) == s.config.seeds_per_rung[d.rung]
+          seen[0] = len(s.decisions())
+      drive(new_scheduler(arms, tie_seed=tie_seed), _world(arms, tie_seed, (0.3, 0.6, 1.0), fail=fail),
+            arrival_seed=arrival_seed, on_report=check)
+  ```
+  `_two_visited_arms_at_rung1()`, `_report_rung1`, `_group_of_label` and `_finished_slots` do what their names say through the public `Scheduler` API. `LIVE` is the scheduler's `LIVE_STATUSES`.
+- [ ] **Step 2: Run.** `uv run pytest tests/sweep/test_invariants.py -q`. Expected: FAIL only on the missing `__main__` block of `sweep_sim.py` (the hash-seed test). Any other failure is an invariant tasks 1–8 break: fix it there.
+- [ ] **Step 3: Implement** the `__main__` block of `sweep_sim.py` as the Interfaces block says.
+- [ ] **Step 4: Run.** Expected: PASS. The file runs a few hundred in-memory sweeps and two subprocesses; if it takes more than 60 s, lower `max_examples` in proportion and report the counts. Do not mark it slow. Then the gate.
+- [ ] **Step 5: Commit.** `test(sweep): the scheduler's global invariants on whole simulated sweeps`
+
+---
+
+### Task 28: Audit the slow and the slowest tests
+
+Requested by the owner (review 1, "Added by the controller"). This is the only task that runs `slow`-marked tests: it runs each once, to time it, in Step 1. No GPU is involved: every `slow` test runs on the CPU, and the `gpu` mark skips without CUDA.
+
+**Files:**
+- Modify: the test files of the tests that Step 2 classifies as incidentally expensive, and their fixtures
+- Test: those same files
+
+The `slow` tests today (collected with `uv run pytest --collect-only -q -m slow`, 11 of 2158):
+`tests/ppo/test_update.py::test_ppo_learns_pendulum_dense_on_cpu`; `tests/tasks/test_acrobot.py::test_acrobot_sparse_solvable_by_scripted_controller`; `tests/tasks/test_arm.py::test_arm_sparse_solvable_by_scripted_controller`; `tests/tasks/test_claw.py::test_claw_success_reachable_by_planner_or_script`; `tests/tasks/test_maze_variants.py::test_coinflip_episode_success_is_a_fair_coin_whatever_the_policy_does` and `::test_maze_infeasible_solvable_from_eval_states`; `tests/tasks/test_ramp.py::test_myopic_planner_on_dense_reward_never_reaches_goal`; `tests/test_gpu.py::test_g4_worker_pool_runs_two_jobs_on_cpu` and `::test_g6_one_worker_reused_across_jobs_on_cpu`; `tests/test_smoke.py::test_every_rung0_method_score_pair_runs_two_iterations[pendulum_sparse]` and `[maze]`. Tasks 1–27 may add or remove some; inventory what is there when this task starts.
+
+- [ ] **Step 1: Measure.** `uv run pytest -q -m slow --durations=0` (each slow test runs once; this is the run the task is allowed) and `uv run pytest -q -m "not slow" --durations=15`. Write both lists, with each test's time and its `setup` time, into the commit body as the "before" table.
+- [ ] **Step 2: Classify.** For every test in the two lists, one line: what it asserts, what makes it slow (read the test and its fixtures), and the verdict:
+  - **behaviour** when the cost is what the test checks: convergence of training, a task being solvable in the simulator, the real worker pool, the whole pipeline. It stays as it is, `slow` if it is over 10 s (`pyproject.toml`: `slow: > 10 s`).
+  - **incidental** when the cost is setup the assertion does not need: training or simulating to produce an input that could be built directly, a large grid or step count where a tiny one exercises the same code, a module-level fixture recomputed per test.
+  When unsure, read what would break if the input were built by hand; if nothing in the assertion would, it is incidental.
+- [ ] **Step 3: Rewrite the incidental ones,** one at a time. Keep every assertion and its expected value: build the input directly, shrink the problem (a tiny config, a small grid, a few steps), pass a fake, or share a read-only artifact through a module- or session-scoped fixture (a test that mutates it gets its own copy). Remove the `slow` mark only when the rewritten test is under about a second.
+- [ ] **Step 4: Prove each rewritten test can still fail.** For each one: change one line of the code under test so the behaviour it pins is broken (for example, invert a comparison or return the input unchanged), run the test and see it FAIL on its assertion, not on an error; then revert with `git checkout -- <file>` and confirm `git diff --stat src` is empty. Record each in the commit body: test, the line changed, the failure seen.
+- [ ] **Step 5: One end-to-end check per expensive path.** Make sure each expensive path keeps exactly one `slow` test that runs it end to end: PPO training to a learning signal (`test_ppo_learns_pendulum_dense_on_cpu`), the worker pool on the CPU (one of `test_g4`, `test_g6`), every method and score through `train.run` (`test_smoke.py`, both parameters), and each task's solvability check. Where two `slow` tests run the same path and neither checks anything the other does not, say so in the commit body and keep both (deleting a test is the owner's call).
+- [ ] **Step 6: Measure again.** `uv run pytest -q -m "not slow" --durations=15`, and the rewritten tests by name with `--durations=0`. Do not run the remaining `slow` tests again: their time is the Step 1 time. Write the "after" table, and the totals before and after of the default suite, into the commit body.
+- [ ] **Step 7: The gate.** As every task (`-m "not slow"`). Commit `test: rewrite incidentally slow tests with small inputs; keep one slow check per expensive path`.
+
+The final review runs the slow suite once, after this task.
+
+---
+
+### Task 29: Documentation and the whole-branch check
 
 **Files:**
 - Modify: `README.md`, `docs/superpowers/specs/2026-11-24-reset-curriculum-sweep-design.md` (one status line under the title), any module docstring still describing a replaced rule
@@ -2279,8 +2803,8 @@ Spec §8.3.
 - [ ] **Step 1: Find stale text.** `grep -rn -E "UCB|sd_floor|rung0_key|ever_succeeded|reached_reward|sampling_entropy|never_succeeded|update_every|\(1, 3, 5\)|rank\^-10|beta = 0\.1" README.md src --include="*.py" --include="*.md" --include="*.toml"`. For each hit outside `src/resetsweep/results/` (which still reads the old sweep's keys, spec §11): update the text to the rule the spec sets, or delete it.
 - [ ] **Step 2: README.** Add a short section: the pilot (`sweep-launch --pilot pilots/<name>.toml`, `--dry-run` first), the gate file the sweep needs, and the new settings `SWEEP_TIE_SEED`, `SWEEP_PILOT`, `SWEEP_LEARNABILITY_FILE`. Check every command and variable name against the code before writing it.
 - [ ] **Step 3: Old spec.** Under its title add: `Sections 6 and 7 (ranking, scheduler) and parts of 5.3–5.6 are superseded by docs/superpowers/specs/2026-11-28-sweep-audit-fixes-design.md.` Change nothing else in it.
-- [ ] **Step 4: Check the defect map.** For each row of the spec's §3, name the test that pins its fix and confirm it exists and passes (`uv run pytest -q -m "not slow" -k <name>`). Put the list in the commit body. A row without a passing test is not done: report it.
-- [ ] **Step 5: The gate, once more, on the whole branch.** `uv run pytest -q -m "not slow"`, `uv run ruff check src tests`, `uv run ruff format --check src tests`, `uv run pyright src tests` (17 errors). Report what was run and what it printed, what was not run (the slow tests, anything on a GPU) and what is still open.
+- [ ] **Step 4: Check the defect map and the invariants.** For each row of the spec's §3, name the test that pins its fix and confirm it exists and passes (`uv run pytest -q -m "not slow" -k <name>`). Do the same for each of G1–G5 in the spec's §4.11, with the tests the table there names. Put both lists in the commit body. A row without a passing test is not done: report it.
+- [ ] **Step 5: The gate, once more, on the whole branch.** `uv run pytest -q -m "not slow"`, `uv run ruff check src tests`, `uv run ruff format --check src tests`, `uv run pyright src tests` (17 errors). Report what was run and what it printed, what was not run (the slow tests, which the final review runs once after task 28; anything on a GPU) and what is still open.
 - [ ] **Step 6: Commit.** `docs: describe the audit fixes; mark the superseded sections of the first design`
 
 ---
