@@ -312,6 +312,22 @@ def test_every_method_score_and_task_has_labelled_points(glossary: Glossary) -> 
             assert 1 <= len(text.split()) <= _POINT_WORDS_MAX, (key, point)
 
 
+def test_no_text_refers_to_an_unnamed_shortlist_or_cited_paper(
+    glossary: Glossary,
+) -> None:
+    # A reader of the page has never heard of "the shortlist" or "the cited paper".
+    for key, entry in glossary.entries.items():
+        texts = [
+            entry.short,
+            entry.explain,
+            entry.tests_for or "",
+            *(entry.points or ()),
+        ]
+        for text in texts:
+            assert "shortlist" not in text.lower(), (key, text)
+            assert "cited paper" not in text.lower(), (key, text)
+
+
 # --- citations --------------------------------------------------------------------------------
 
 

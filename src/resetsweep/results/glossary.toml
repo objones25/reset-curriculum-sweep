@@ -6,10 +6,12 @@
 # of glossary.FAMILIES for the kind) and points: 2 or 3 strings "<Label>: <text>", labels from
 # glossary.POINT_LABELS in order, at most 25 words of text each.
 #
-# Every entry is written from the code (src/resetsweep) and reset_curriculum_shortlist.md.
-# "The shortlist" below means that file. `source` holds only citations the shortlist makes,
-# each checked against its arXiv abstract page (id and title); tests/results/test_glossary.py
-# pins the checked titles. Concept entries for verdicts, evidence levels and status kinds use
+# Every entry is written from the code (src/resetsweep) and reset_curriculum_shortlist.md,
+# which the texts call "this project's design note": a reader of the page has never heard of
+# "the shortlist". A paper is named by a short form of its title in the entry's `source`,
+# never as "the cited paper". `source` holds only citations the design note makes, each
+# checked against its arXiv abstract page (id and title); tests/results/test_glossary.py pins
+# the checked titles. Concept entries for verdicts, evidence levels and status kinds use
 # the label the analysis prints as their title.
 
 # --- concepts: the experiment -------------------------------------------------------------------
@@ -18,18 +20,18 @@
 title = "Reset curriculum"
 short = "A rule for choosing the state each training episode starts from."
 explain = """
-In simulation an episode can start from any stored state, not only from the task's own
-start. A reset curriculum is a rule that picks those start states during training, for
-example states the agent has already visited, or states from which it succeeds about half
-the time. The policy is still judged only from the task's own start states. This sweep
-compares such rules under PPO with thousands of simulated environments running in
-parallel. The shortlist notes that most published evidence is about choosing levels, goals
-or demonstration frames; applying it to start states is this project's transfer.
+In simulation an episode can start from any stored state, not only from the task's own start. A
+reset curriculum is a rule that picks those start states during training, for example states
+the agent has already visited, or states from which it succeeds about half the time. The policy
+is still judged only from the task's own start states. This sweep compares such rules under PPO
+with thousands of simulated environments running in parallel. This project's design note points
+out that most published evidence is about choosing levels, goals or demonstration frames;
+applying it to start states is this project's transfer.
 """
 
 [concept.start_state]
 title = "Start state (IC)"
-short = "A simulator state an episode can begin from; the code and the shortlist call it an IC."
+short = "A simulator state an episode can begin from; the code and the design note call it an IC."
 explain = """
 A start state is a full simulator state: joint positions, joint velocities and any extra
 task state, such as the coin flip in `maze_coinflip`. IC stands for initial condition.
@@ -56,13 +58,13 @@ title = "Sparse reward"
 short = "Reward is paid only while the goal condition holds, so most early episodes return no signal."
 explain = """
 The sparse tasks pay 1 for each control step in which the success condition holds, minus a
-small action cost (`ramp_deceptive` has no action cost). Until some episode reaches the
-goal there is no positive reward to learn from. The shortlist's first finding is that,
-with a pure success reward, scores computed from reward or success cannot tell start
-states apart during that phase. That is its argument, not a measured result, and it notes
-that penalty terms weaken it: here the action cost makes returns differ slightly, which
-`slope` (`signed`, `abs`) and `critic_loss` read. The dense tasks instead pay a shaped
-reward at every step, such as height or negative distance to the goal.
+small action cost (`ramp_deceptive` has no action cost). Until some episode reaches the goal
+there is no positive reward to learn from. The first finding of this project's design note is
+that, with a pure success reward, scores computed from reward or success cannot tell start
+states apart during that phase. That is its argument, not a measured result, and it notes that
+penalty terms weaken it: here the action cost makes returns differ slightly, which `slope`
+(`signed`, `abs`) and `critic_loss` read. The dense tasks instead pay a shaped reward at every
+step, such as height or negative distance to the goal.
 """
 
 [concept.ppo]
@@ -516,10 +518,10 @@ short = "Share of resets sent to the task's own start; the rest go to the method
 explain = """
 Each reset independently goes to the task start with probability `p_task`. At 1.0 a method
 behaves like `uniform`; at 0.0 it never trains from the task start, although it is still
-evaluated there. The default is 0.5, which the sweep design takes from the cited paper's
-50% restart share as reported in the shortlist. `visited` runs 0, 0.2, 0.5, 0.8 and 1.0
-from round 1; other methods run 0.5, and 0.2 and 0.8 are added for those that reach round
-2. `uniform` and `point` have no `p_task`.
+evaluated there. The default is 0.5, which the sweep design takes from the 50% restart share of
+the Regret-Guided Search Control paper, as this project's design note reports it. `visited`
+runs 0, 0.2, 0.5, 0.8 and 1.0 from round 1; other methods run 0.5, and 0.2 and 0.8 are added
+for those that reach round 2. `uniform` and `point` have no `p_task`.
 """
 source = "arXiv:2602.20809 — Regret-Guided Search Control for Efficient Learning in AlphaZero"
 
@@ -539,13 +541,13 @@ source = "arXiv:2607.26417 — Per-Context Reverse Curricula for Sparse-Reward R
 title = "count"
 short = "For `visited_count`: what is counted to decide that a start state is rarely visited."
 explain = """
-`neighbour`: the number of recently visited states within a fixed radius of the start
-state, on standardised state features. `lineage_depth`: how many restarts lie between the
-task start and the episode in which the state was visited; deeper states are preferred.
-`embedding`: the neighbour count, taken in the space of a small learned network trained so
-that consecutive states are close (`step_distance`). The shortlist marks lineage depth as
-its own untested idea, and notes that none of the three has been tested for choosing
-start states with PPO.
+`neighbour`: the number of recently visited states within a fixed radius of the start state, on
+standardised state features. `lineage_depth`: how many restarts lie between the task start and
+the episode in which the state was visited; deeper states are preferred. `embedding`: the
+neighbour count, taken in the space of a small learned network trained so that consecutive
+states are close (`step_distance`). This project's design note marks lineage depth as its own
+untested idea, and notes that none of the three has been tested for choosing start states with
+PPO.
 """
 
 [setting.form]
@@ -561,12 +563,12 @@ ranked separately. See the entry of the score for what each form computes.
 title = "temperature"
 short = "For `critic_value`: how sharply sampling concentrates on the highest-scored start states."
 explain = """
-Sampling probabilities are a softmax of the score divided by Vmax (the largest possible
-return) and by the temperature. The sweep uses 0.01. It only matters under
-`buffer_scored`; `walk`, `ball` and `genetic` use the score's ranking, which the
-temperature does not change. The code documents this as the cited paper's rule with beta =
-1 / temperature, and the shortlist reports beta of 90 to 130 in that paper. Smaller values
-concentrate sampling more.
+Sampling probabilities are a softmax of the score divided by Vmax (the largest possible return)
+and by the temperature. The sweep uses 0.01. It only matters under `buffer_scored`; `walk`,
+`ball` and `genetic` use the score's ranking, which the temperature does not change. The code
+documents this as the Proximal Curriculum paper's rule with beta = 1 / temperature, and this
+project's design note reports beta of 90 to 130 in that paper. Smaller values concentrate
+sampling more.
 """
 source = "arXiv:2405.02481 — Proximal Curriculum with Task Correlations for Deep Reinforcement Learning"
 
@@ -574,11 +576,11 @@ source = "arXiv:2405.02481 — Proximal Curriculum with Task Correlations for De
 title = "post_reward"
 short = "For `visit_count`: whether the score changes once the first reward has been seen."
 explain = """
-`count`: the score is always 1/sqrt(count + 1). `count_x_learnability`: after any
-training episode first reaches reward, that value is multiplied by p(1 - p) + 0.05, where
-p is the start state's recent success rate, so rarely visited states with mixed outcomes
-rank highest. The added 0.05 keeps the product above zero for states with no success yet.
-The shortlist proposes this combination itself; no paper tests it.
+`count`: the score is always 1/sqrt(count + 1). `count_x_learnability`: after any training
+episode first reaches reward, that value is multiplied by p(1 - p) + 0.05, where p is the start
+state's recent success rate, so rarely visited states with mixed outcomes rank highest. The
+added 0.05 keeps the product above zero for states with no success yet. This project's design
+note proposes this combination itself; no paper tests it.
 """
 
 [setting.inner]
@@ -601,11 +603,11 @@ exactly the score settings of the arm the control belongs to.
 title = "lanes"
 short = "For `maze`: the number of corridor lanes. More lanes make a longer path to the goal."
 explain = """
-The default maze has 3 lanes; the sweep adds a 5-lane variant for arms that reach round
-2. Episodes are lengthened in proportion to the shortest path. `maze[lanes=5]` is its own
-task group with its own `uniform` and `point` controls. The shortlist's reason for a size
-sweep is a result it reports from the cited paper, on discrete grids with a different
-learner.
+The default maze has 3 lanes; the sweep adds a 5-lane variant for arms that reach round 2.
+Episodes are lengthened in proportion to the shortest path. `maze[lanes=5]` is its own task
+group with its own `uniform` and `point` controls. The reason this project's design note gives
+for a size sweep is a result it reports from the Forward-Backward Reinforcement Learning paper,
+on discrete grids with a different learner.
 """
 source = "arXiv:1803.10227 — Forward-Backward Reinforcement Learning"
 
@@ -668,13 +670,13 @@ points = [
   "Note: until the buffer holds one state per environment, every reset goes to the task start.",
 ]
 explain = """
-Every 8 steps each environment's current state is offered to a ring buffer of 65,536
-states; invalid states are rejected and the oldest are overwritten. At a reset, with
-probability `p_task` the episode starts at the task start, otherwise from a state drawn
-uniformly from the buffer. Until the buffer holds one state per environment every reset
-goes to the task start. It takes no score. The shortlist treats it as the reference every
-buffer method has to beat and identifies it with the cited paper's uniform-draw setting;
-the shortlist notes that paper uses discrete-action agents, not PPO.
+Every 8 steps each environment's current state is offered to a ring buffer of 65,536 states;
+invalid states are rejected and the oldest are overwritten. At a reset, with probability
+`p_task` the episode starts at the task start, otherwise from a state drawn uniformly from the
+buffer. Until the buffer holds one state per environment every reset goes to the task start. It
+takes no score. This project's design note treats it as the reference every buffer method has
+to beat and identifies it with the uniform-draw setting of the Local Planning paper; it notes
+that paper uses discrete-action agents, not PPO.
 """
 source = "arXiv:2301.12579 — Sample Efficient Deep Reinforcement Learning via Local Planning"
 
@@ -688,13 +690,13 @@ points = [
   "Note: the count is one of three: neighbours within a radius, restarts since the task start, or neighbours in a learned embedding.",
 ]
 explain = """
-Keeps the `visited` buffer plus a table of 1,024 start states copied from it. A reset
-(outside the `p_task` share) draws from the table with probability proportional to
-1/sqrt(count + 1), where the count comes from the `count` setting. After each PPO update,
-once the table is full, the 103 entries with the lowest draw probability are replaced by
-random buffer states. It takes only the `visit_count` score. The weight is the one the
-shortlist reports from the cited paper, where it weights cells by their visit count; the
-three counting rules here are this project's substitutes for a cell.
+Keeps the `visited` buffer plus a table of 1,024 start states copied from it. A reset (outside
+the `p_task` share) draws from the table with probability proportional to 1/sqrt(count + 1),
+where the count comes from the `count` setting. After each PPO update, once the table is full,
+the 103 entries with the lowest draw probability are replaced by random buffer states. It takes
+only the `visit_count` score. The weight is the one this project's design note reports from the
+"First return, then explore" paper, where it weights cells by their visit count; the three
+counting rules here are this project's substitutes for a cell.
 """
 source = "arXiv:2004.12919 — First return, then explore"
 
@@ -708,13 +710,13 @@ points = [
   "Note: it does nothing until a training episode from the task start reaches reward. Until then every reset goes to the task start.",
 ]
 explain = """
-When a training episode that began at the task start reaches reward, its states (sampled
-every 8 steps) up to the first reward are stored as a trajectory; up to 16 are kept and
-never overwritten. From then on a reset outside the `p_task` share restarts from a stored
-state, chosen by the `order` setting and, if given, the `steps_to_reward` score. Before
-any success every reset goes to the task start, so the method does nothing. The cited
-papers restart along demonstrations; using the agent's own successes instead is the
-shortlist's proposal, which it marks as untested.
+When a training episode that began at the task start reaches reward, its states (sampled every
+8 steps) up to the first reward are stored as a trajectory; up to 16 are kept and never
+overwritten. From then on a reset outside the `p_task` share restarts from a stored state,
+chosen by the `order` setting and, if given, the `steps_to_reward` score. Before any success
+every reset goes to the task start, so the method does nothing. The Backplay and Montezuma's
+Revenge papers restart along demonstrations; using the agent's own successes instead is the
+proposal of this project's design note, which marks it as untested.
 """
 source = "arXiv:1807.06919 — Backplay: \"Man muss immer umkehren\"; arXiv:1812.03381 — Learning Montezuma's Revenge from a Single Demonstration"
 
@@ -728,14 +730,14 @@ points = [
   "Note: after each PPO update the lowest-probability tenth of a full table is replaced by random buffer states.",
 ]
 explain = """
-Keeps the `visited` buffer plus a table of 1,024 start states copied from it. A reset
-outside the `p_task` share draws from the table with a probability that is 70% the
-score's own weighting and 30% a staleness term favouring entries not drawn recently; a
-further 10% goes to entries that succeeded before and now mostly fail. A score is trusted
-for an entry after 3 outcomes. After each PPO update the lowest-probability tenth of a
-full table is replaced by random buffer states. The mixing rule follows the cited paper,
-which replays game levels and replaces a level only if the new one scores higher; here a
-new state replaces unconditionally.
+Keeps the `visited` buffer plus a table of 1,024 start states copied from it. A reset outside
+the `p_task` share draws from the table with a probability that is 70% the score's own
+weighting and 30% a staleness term favouring entries not drawn recently; a further 10% goes to
+entries that succeeded before and now mostly fail. A score is trusted for an entry after 3
+outcomes. After each PPO update the lowest-probability tenth of a full table is replaced by
+random buffer states. The mixing rule follows the Prioritized Level Replay paper, which replays
+game levels and replaces a level only if the new one scores higher; here a new state replaces
+unconditionally.
 """
 source = "arXiv:2010.03934 — Prioritized Level Replay"
 
@@ -749,14 +751,14 @@ points = [
   "Note: a replacement is the state reached after 20 control steps of random actions from a kept member. Those steps count against the budget.",
 ]
 explain = """
-The population has one start state per 4 environments, which always restart from it
-(outside the `p_task` share), and begins as task-start draws. Every 20 PPO updates, among
-start states with a trusted score, the top 20% are kept and the rest replaced. Each
-replacement is the state reached after 20 control steps of random actions from a kept
-parent; better-ranked parents are chosen more often. Walk steps count against the budget.
-An invalid child is walked again, up to 8 tries in total; if all fail it is replaced by a
-task start. The shortlist reports both cited papers grow start sets by random-action
-walks, the second from a known goal state; here walks start from the population itself.
+The population has one start state per 4 environments, which restart from it (outside the
+`p_task` share), and begins as task-start draws. Every 20 PPO updates, among start states with
+a trusted score, the top 20% are kept and the rest replaced. Each replacement is the state
+reached after 20 control steps of random actions from a kept parent, better-ranked ones more
+often. Walk steps count against the budget. An invalid child is walked again, up to 8 tries in
+total; if all fail it is replaced by a task start. The Reverse Curriculum Generation and
+Bidirectional Voronoi-biased Exploration Curriculum papers grow start sets by random-action
+walks, the second from a known goal state; here walks start from the population.
 """
 source = "arXiv:1707.05300 — Reverse Curriculum Generation for Reinforcement Learning; arXiv:2610.03395 — Bidirectional Voronoi-biased Exploration Curriculum for Reinforcement Learning"
 
@@ -810,13 +812,13 @@ points = [
   "Note: the switch is permanent. The trajectory that triggers it is stored even though `visited_count` chose its start.",
 ]
 explain = """
-Before any training episode reaches reward, resets follow `visited_count` with the
-neighbour count. At the first rewarded episode the method switches for good to
-`own_success` with the `frontier` order and a p(1 - p) success-band score over the stored
-trajectory states; the rewarded trajectory is captured even though `visited_count` chose
-its start. It builds both scores itself, so the arm has no score. This is the shortlist's
-"suggested build", which it labels its own proposal: it states that nothing in the papers
-shows the combination works.
+Before any training episode reaches reward, resets follow `visited_count` with the neighbour
+count. At the first rewarded episode the method switches for good to `own_success` with the
+`frontier` order and a p(1 - p) success-band score over the stored trajectory states; the
+rewarded trajectory is captured even though `visited_count` chose its start. It builds both
+scores itself, so the arm has no score. This is the "suggested build" of this project's design
+note, which labels it its own proposal: it states that nothing in the papers shows the
+combination works.
 """
 
 # --- scores -----------------------------------------------------------------------------------
@@ -832,12 +834,12 @@ points = [
 ]
 explain = """
 p is the start state's success rate over its last 100 episodes. Form `pq` scores p(1 - p),
-highest at p = 0.5. Form `sgs` uses the cited paper's weight (p + eps)^0.5 x (1 - p +
-eps)^0.5, with its target success rate of 0.5. Under `buffer_scored`, `sgs` sampling is a
-softmax with temperature 2, not by rank; the population methods only use the ranking. Both
-forms are the same for every start state until one of them has a success. The shortlist
-suspects a weakness, which `maze_coinflip` is built to test: a start state whose outcome
-is pure chance keeps looking worth training on.
+highest at p = 0.5. Form `sgs` uses the weight of the "A Balanced Data Diet" paper, (p +
+eps)^0.5 x (1 - p + eps)^0.5, with its target success rate of 0.5. Under `buffer_scored`, `sgs`
+sampling is a softmax with temperature 2, not by rank; the population methods only use the
+ranking. Both forms are the same for every start state until one of them has a success. This
+project's design note suspects a weakness, which `maze_coinflip` is built to test: a start
+state whose outcome is pure chance keeps looking worth training on.
 """
 source = "arXiv:2610.12465 — A Balanced Data Diet: Addressing the Exploration Bottleneck in Mega-Scale RL for Robot Control"
 
@@ -851,11 +853,11 @@ points = [
   "Note: with `post_reward=count_x_learnability` it is multiplied by a success-band term once a training episode has reached reward.",
 ]
 explain = """
-Used only by `visited_count`, which supplies the count (see the `count` setting). It
-needs no reward, so unlike the success-based scores it differs between start states
-before the first reward. With `post_reward=count_x_learnability` it is multiplied by a
-success-band term once reward has been seen. The 1/sqrt(count + 1) weight is the one the
-shortlist reports from the cited paper.
+Used only by `visited_count`, which supplies the count (see the `count` setting). It needs no
+reward, so unlike the success-based scores it differs between start states before the first
+reward. With `post_reward=count_x_learnability` it is multiplied by a success-band term once
+reward has been seen. The 1/sqrt(count + 1) weight is the one this project's design note
+reports from the "First return, then explore" paper.
 """
 source = "arXiv:2004.12919 — First return, then explore"
 
@@ -868,12 +870,12 @@ points = [
   "Before the first reward: `fast_minus_slow` is 0 for every start state. `signed` and `abs` read returns, which differ only through the action cost.",
 ]
 explain = """
-`signed`: the least-squares slope of episode return over the start state's last 20
-episodes, so improving states rank highest. `abs`: its absolute value, so states getting
-worse also rank high. `fast_minus_slow`: a fast-moving average of success minus a
-slow-moving one (rates 0.1 and 0.01 per episode). A start state needs 2 outcomes to be
-trusted. The shortlist takes the absolute form from the first cited paper and the
-fast-minus-slow form from the second.
+`signed`: the least-squares slope of episode return over the start state's last 20 episodes, so
+improving states rank highest. `abs`: its absolute value, so states getting worse also rank
+high. `fast_minus_slow`: a fast-moving average of success minus a slow-moving one (rates 0.1
+and 0.01 per episode). A start state needs 2 outcomes to be trusted. This project's design note
+takes the absolute form from the Teacher-Student Curriculum Learning paper and the
+fast-minus-slow form from the Multi-task curriculum learning (Minecraft) paper.
 """
 source = "arXiv:1707.00183 — Teacher-Student Curriculum Learning; arXiv:2106.14876 — Multi-task curriculum learning in a complex, visual, hard-exploration domain: Minecraft"
 
@@ -890,10 +892,10 @@ explain = """
 Computed from data PPO already has, over the rollout steps of episodes begun at the start
 state. `pos_value_loss`: the mean of the positive part of the advantage estimate (GAE).
 `max_mc`: the highest return seen from that start state minus the mean value estimate.
-`abs_gae`: the mean absolute advantage. Each rollout overwrites the score of the start
-states it used. The code takes the definitions of the first two from the cited paper. The
-shortlist calls the evidence for these scores conflicting and treats them as a cheap
-experiment, not a recommendation.
+`abs_gae`: the mean absolute advantage. Each rollout overwrites the score of the start states
+it used. The code takes the definitions of the first two from the "No Regrets" paper. This
+project's design note calls the evidence for these scores conflicting and treats them as a
+cheap experiment, not a recommendation.
 """
 source = "arXiv:2408.15099 — No Regrets: Investigating and Improving Regret Approximations for Curriculum Discovery"
 
@@ -907,12 +909,12 @@ points = [
   "Note: the sweep never runs it on the dense tasks: `arm_dense` and `claw` rewards are mostly negative, where the formula loses its meaning.",
 ]
 explain = """
-V x (Vmax - V), where V is PPO's value estimate at the start state and Vmax is the
-discounted return of an episode paid the largest reward at every step. It is largest at V
-= Vmax / 2. Under `buffer_scored`, sampling is a softmax with the `temperature` setting,
-not by rank; the population methods only use the ranking. The sweep never runs it on the
-dense tasks: the `arm_dense` and `claw` rewards are mostly negative, where the formula
-loses its meaning. The shortlist identifies the formula as an ablation in the cited paper.
+V x (Vmax - V), where V is PPO's value estimate at the start state and Vmax is the discounted
+return of an episode paid the largest reward at every step. It is largest at V = Vmax / 2.
+Under `buffer_scored`, sampling is a softmax with the `temperature` setting, not by rank; the
+population methods only use the ranking. The sweep never runs it on the dense tasks: the
+`arm_dense` and `claw` rewards are mostly negative, where the formula loses its meaning. This
+project's design note identifies the formula as an ablation in the Proximal Curriculum paper.
 """
 source = "arXiv:2405.02481 — Proximal Curriculum with Task Correlations for Deep Reinforcement Learning"
 
@@ -926,12 +928,12 @@ points = [
   "Note: used only with `own_success`.",
 ]
 explain = """
-Used only with `own_success`. Each stored state is tagged with the number of steps from
-it to the first reward on its trajectory, and the score is minus that number. With the
-default rank weighting almost every draw lands on the states nearest the reward, so
-`own_success` with this score is close to "restart next to the reward". The shortlist
-proposes it as an ordering that needs no distance between states, noting that the cited
-paper orders by step index along a demonstration.
+Used only with `own_success`. Each stored state is tagged with the number of steps from it to
+the first reward on its trajectory, and the score is minus that number. With the default rank
+weighting almost every draw lands on the states nearest the reward, so `own_success` with this
+score is close to "restart next to the reward". This project's design note proposes it as an
+ordering that needs no distance between states, noting that the Backplay paper orders by step
+index along a demonstration.
 """
 source = "arXiv:1807.06919 — Backplay: \"Man muss immer umkehren\""
 
@@ -945,13 +947,13 @@ points = [
   "Note: it can score a start state that has had no episodes yet. Training the network costs extra wall-clock time.",
 ]
 explain = """
-The network is trained each PPO update on the state features and recorded success rates
-of the method's start states. The score is 1 where the predicted probability is between
-0.3 and 0.7 and falls linearly to 0 outside. Until some start state has a success it is
-the same for all. Unlike per-state counters it can score a start state with no episodes
-yet. The band is the range the shortlist reports from the cited paper; the linear falloff
-and training on per-start-state success rates are this project's choices. Training the
-network costs extra wall-clock time.
+The network is trained each PPO update on the state features and recorded success rates of the
+method's start states. The score is 1 where the predicted probability is between 0.3 and 0.7
+and falls linearly to 0 outside. Until some start state has a success it is the same for all.
+Unlike per-state counters it can score a start state with no episodes yet. The band is the
+range this project's design note reports from the Self-Supervised Curriculum Generation paper;
+the linear falloff and training on per-start-state success rates are this project's choices.
+Training the network costs extra wall-clock time.
 """
 source = "arXiv:2311.09195 — Self-Supervised Curriculum Generation for Autonomous Reinforcement Learning without Task-Specific Knowledge"
 
@@ -965,13 +967,12 @@ points = [
   "Note: training the network costs extra wall-clock time.",
 ]
 explain = """
-Random network distillation. A fixed random network maps state features to a vector, and
-a second network is trained to predict that vector for the start states used in each
-rollout. The score is the prediction error, which stays high for start states unlike the
-ones already used. It needs no reward, so it differs between start states before the
-first reward. Training the network costs extra wall-clock time. No citation is given:
-the shortlist cites no paper for the technique itself, and the code marks its reference
-as unverified.
+Random network distillation. A fixed random network maps state features to a vector, and a
+second network is trained to predict that vector for the start states used in each rollout. The
+score is the prediction error, which stays high for start states unlike the ones already used.
+It needs no reward, so it differs between start states before the first reward. Training the
+network costs extra wall-clock time. No citation is given: this project's design note cites no
+paper for the technique itself, and the code marks its reference as unverified.
 """
 
 [score.step_distance]
@@ -984,13 +985,12 @@ points = [
   "Note: it is the embedding in which `visited_count` with `count=embedding` counts neighbours. No method accepts it as a score.",
 ]
 explain = """
-A small network trained on pairs of consecutive visited states to place them close
-together while pushing other pairs apart up to a margin. `visited_count` with
-`count=embedding` counts neighbours in this space instead of in raw state features. It is
-registered with the scores but never paired with a method as one; as a score it returns
-the same value for every start state. The idea follows the cited paper; the code states
-that it uses a simpler margin loss than that paper's objective and does not learn graded
-distances beyond the margin.
+A small network trained on pairs of consecutive visited states to place them close together
+while pushing other pairs apart up to a margin. `visited_count` with `count=embedding` counts
+neighbours in this space instead of in raw state features. It is registered with the scores but
+never paired with a method as one; as a score it returns the same value for every start state.
+The idea follows the TLDR paper; the code states that it uses a simpler margin loss than that
+paper's objective and does not learn graded distances beyond the margin.
 """
 source = "arXiv:2407.08464 — TLDR: Unsupervised Goal-Conditioned RL via Temporal Distance-Aware Representations"
 
@@ -1068,9 +1068,9 @@ points = [
   "What it tells you: how a method does on the maze search at a harder setting. This project's design note adds it as the harder maze.",
 ]
 explain = """
-Same point mass, reward and success rule as `maze`, with passages 0.15 m wide instead of
-0.4 m and the lanes running up, down, up. The shortlist adds it as "the harder maze",
-after a narrow-passage maze in the cited paper.
+Same point mass, reward and success rule as `maze`, with passages 0.15 m wide instead of 0.4 m
+and the lanes running up, down, up. This project's design note adds it as "the harder maze",
+after a narrow-passage maze in the Bidirectional Voronoi-biased Exploration Curriculum paper.
 """
 tests_for = """
 The maze problem at a harder setting: the same sparse-reward search with narrower
@@ -1088,13 +1088,13 @@ points = [
   "What it tells you: whether a method wastes resets on reachable but hopeless states. Read it against `maze_trap_twin`, where the pit is escapable.",
 ]
 explain = """
-Lanes are 5 cells wide, with a square pit in the middle of the first lane that the point
-can steer around. Inside the pit a 6 N pull toward its centre and strong drag overpower
-the 4 N motors, so a point that enters stays. The pit state can be reached and stored, so
-methods that restart from visited states can collect start states inside it, from which
-no episode can succeed. `trap_scale` changes the pit's size. The shortlist takes the
-design, an irreversible region scaled by a parameter with a reversible twin, from the
-cited paper.
+Lanes are 5 cells wide, with a square pit in the middle of the first lane that the point can
+steer around. Inside the pit a 6 N pull toward its centre and strong drag overpower the 4 N
+motors, so a point that enters stays. The pit state can be reached and stored, so methods that
+restart from visited states can collect start states inside it, from which no episode can
+succeed. `trap_scale` changes the pit's size. This project's design note takes the design, an
+irreversible region scaled by a parameter with a reversible twin, from the REVERSAL-BENCH
+paper.
 """
 tests_for = """
 Whether a method wastes resets on states that are reachable but hopeless. Read it against
@@ -1132,15 +1132,15 @@ points = [
 ]
 explain = """
 The task-start distribution is a mix: 90% of starts lie within 4 cells of the goal (easy),
-0.01% at the normal maze start (hard but possible), and 9.99% in sealed one-cell pockets
-with no path to the goal. Evaluation uses only the normal maze start. So `uniform` and
-every `p_task` share train from this mix, and no policy can succeed from a pocket. The
-shortlist takes the 90 / 0.01 / 9.99 split from the cited paper.
+0.01% at the normal maze start (hard but possible), and 9.99% in sealed one-cell pockets with
+no path to the goal. Evaluation uses only the normal maze start. So `uniform` and every
+`p_task` share train from this mix, and no policy can succeed from a pocket. This project's
+design note takes the 90 / 0.01 / 9.99 split from the Parameter-Robust Avoid Problems paper.
 """
 tests_for = """
-Whether a method keeps spending resets on start states that can never succeed. The
-shortlist's point: a success-based score reads zero both for impossible states and for
-states not solved yet.
+Whether a method keeps spending resets on start states that can never succeed. The point made
+by this project's design note: a success-based score reads zero both for impossible states and
+for states not solved yet.
 """
 source = "arXiv:2602.15817 — Solving Parameter-Robust Avoid Problems with Unknown Feasibility using Reinforcement Learning"
 
@@ -1154,12 +1154,12 @@ points = [
   "What it tells you: whether a score is drawn to noise. Block starts stay near 50% success, and nothing can be learned there.",
 ]
 explain = """
-A row of 4 cells in the second lane is the block. An episode that starts inside it
-succeeds or fails by a fair coin drawn at the reset, whatever the policy does; every
-other episode succeeds by reaching the goal. The task's own start is outside the block,
-so only methods that restart from visited or generated states can start there. The
-shortlist proposes the task itself, modelled on test levels in the cited paper where a
-regret score stays high and cannot be reduced.
+A row of 4 cells in the second lane is the block. An episode that starts inside it succeeds or
+fails by a fair coin drawn at the reset, whatever the policy does; every other episode succeeds
+by reaching the goal. The task's own start is outside the block, so only methods that restart
+from visited or generated states can start there. This project's design note proposes the task
+itself, modelled on test levels in the "Refining Minimax Regret" paper where a regret score
+stays high and cannot be reduced.
 """
 tests_for = """
 Whether a score is drawn to noise: start states in the block show about 50% success for
@@ -1199,15 +1199,15 @@ points = [
 ]
 explain = """
 A single hinged link starts hanging down. The motor's torque is about 41% of what gravity
-exerts at its peak, so the link cannot be pushed up directly and must be swung back and
-forth to gain energy. Reward is 1 per step within 0.2 rad of upright, minus a small
-action cost; success is holding that for 0.5 s within a 5 s episode. The reward form, a
-success indicator plus small penalties, is the one the shortlist takes from the cited
-paper.
+exerts at its peak, so the link cannot be pushed up directly and must be swung back and forth
+to gain energy. Reward is 1 per step within 0.2 rad of upright, minus a small action cost;
+success is holding that for 0.5 s within a 5 s episode. The reward form, a success indicator
+plus small penalties, is the one this project's design note takes from the "A Balanced Data
+Diet" paper.
 """
 tests_for = """
-Sparse reward on unstable dynamics: the rewarded state is hard to reach and hard to hold.
-The shortlist singles this kind of system out for `walk`, citing a claim that random
+Sparse reward on unstable dynamics: the rewarded state is hard to reach and hard to hold. This
+project's design note singles this kind of system out for `walk`, citing a claim that random
 actions tend to carry an unstable system far from a good state.
 """
 source = "arXiv:2610.12465 — A Balanced Data Diet: Addressing the Exploration Bottleneck in Mega-Scale RL for Robot Control"
@@ -1228,8 +1228,8 @@ the controls run, in the final round. It is also the dense sibling on which PPO 
 for the pendulum tasks.
 """
 tests_for = """
-Sanity: a reset curriculum should not hurt on a task plain PPO already learns. The
-shortlist adds that a gain on a dense task may come from easier starts, not from better
+Sanity: a reset curriculum should not hurt on a task plain PPO already learns. This project's
+design note adds that a gain on a dense task may come from easier starts, not from better
 learning.
 """
 
@@ -1387,17 +1387,16 @@ points = [
   "What it tells you: whether restarting past the deceptive part solves a task where heading straight for the goal fails.",
 ]
 explain = """
-The cart starts at the valley bottom. Its 3 N motor can climb the gentle near slope but
-not the steep far slope, where gravity pulls back with about 4.2 N. The goal is the
-plateau on top of the far slope, so the cart has to drive away from the goal first and
-come back with momentum. Reward is 1 per step on the plateau, with no action cost; success
-is staying there 0.5 s within a 10 s episode. The shortlist models it on the Car-Ramp
-task of the cited paper.
+The cart starts at the valley bottom. Its 3 N motor can climb the gentle near slope but not the
+steep far slope, where gravity pulls back with about 4.2 N. The goal is the plateau on top of
+the far slope, so the cart has to drive away from the goal first and come back with momentum.
+Reward is 1 per step on the plateau, with no action cost; success is staying there 0.5 s within
+a 10 s episode. This project's design note models it on the Car-Ramp task of the Kinetix paper.
 """
 tests_for = """
-A task where heading straight for the goal fails. The shortlist's question: whether a
-method that restarts past the deceptive part can solve what plain PPO from the task start
-does not.
+A task where heading straight for the goal fails. The question this project's design note asks:
+whether a method that restarts past the deceptive part can solve what plain PPO from the task
+start does not.
 """
 source = "arXiv:2410.23208 — Kinetix: Investigating the Training of General Agents through Open-Ended Physics-Based Control Tasks"
 
