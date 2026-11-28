@@ -8,6 +8,7 @@ from resetsweep.results.common import ROUND_NAMES
 from resetsweep.results.report_tables import (
     REPORT_TABLES,
     fill_markers,
+    marker_names,
     table_markdown,
 )
 from resetsweep.results.store import read_result_tables
@@ -65,6 +66,7 @@ def test_table_markdown_caps_rows_and_says_how_many_more() -> None:
     out = table_markdown(rows, [("i", "i")], fmt={"i": "int"}).splitlines()
     assert len([x for x in out if x.startswith("| ") and x[2].isdigit()]) == 40
     assert out[-1] == "… 5 more rows in the dashboard"
+    assert out[-2] == ""
 
 
 def test_table_markdown_rejects_unknown_format() -> None:
@@ -122,3 +124,134 @@ def test_controls_hold_only_score_contrasts_and_p_task_only_p_task(
 def test_missing_analysis_table_is_a_clear_error() -> None:
     with pytest.raises(ValueError, match="analyse"):
         REPORT_TABLES["headline"]({})
+
+
+# --- fix round 1 ------------------------------------------------------------------------------
+
+
+def _parse(text: str) -> tuple[list[str], list[list[str]]]:
+    lines = [x for x in text.splitlines() if x.startswith("| ")]
+    cells = [[c.strip() for c in x.strip("|").split(" | ")] for x in lines]
+    return [c.strip() for c in cells[0]], cells[2:]
+
+
+def _column(text: str, header: str) -> list[str]:
+    head, body = _parse(text)
+    i = head.index(header)
+    return [row[i] for row in body]
+
+
+VERDICT_TABLES = ["headline", "controls", "dense"]
+
+
+@pytest.mark.parametrize("name", VERDICT_TABLES)
+def test_inferred_statuses_never_render_a_claim(
+    tables: dict[str, list[dict[str, Any]]], name: str
+) -> None:
+    text = REPORT_TABLES[name](tables)
+    claims = _column(text, "Claim")
+    assert claims and "yes" not in claims
+    assert "A verdict is a finding only where Claim is yes." in text
+    assert any(v not in ("—", "") for v in _column(text, "Verdict"))
+
+
+def test_p_task_table_states_the_claim_rule_even_without_rows(
+    tables: dict[str, list[dict[str, Any]]],
+) -> None:
+    text = REPORT_TABLES["p_task"](tables)
+    assert "A verdict is a finding only where Claim is yes." in text
+    assert "Claim" in _parse(text)[0]
+
+
+def test_every_table_labels_its_evidence_level(
+    tables: dict[str, list[dict[str, Any]]],
+) -> None:
+    for name, build in REPORT_TABLES.items():
+        head, _ = _parse(build(tables))
+        assert "Evidence" not in head, name
+        assert "Evidence level" in head, name
+
+
+def _authoritative(
+    tmp_path: Path, *, pruned: bool = False
+) -> dict[str, list[dict[str, Any]]]:
+    conn = _database(tmp_path / "a.sqlite", _small_runs(), authoritative=True)
+    if pruned:
+        conn.execute(
+            "UPDATE state_arms SET status = 'pruned' WHERE arm_id LIKE '%walk%'"
+        )
+        conn.commit()
+        from resetsweep.results.questions import analyse
+
+        analyse(conn)
+    return read_result_tables(conn)
+
+
+def test_authoritative_final_round_better_is_a_claim(tmp_path: Path) -> None:
+    text = REPORT_TABLES["controls"](_authoritative(tmp_path))
+    verdicts, claims = _column(text, "Verdict"), _column(text, "Claim")
+    assert ("better", "yes") in zip(verdicts, claims, strict=True)
+
+
+def test_contrast_with_a_non_live_arm_is_not_a_claim_and_shows_both_statuses(
+    tmp_path: Path,
+) -> None:
+    text = REPORT_TABLES["controls"](_authoritative(tmp_path, pruned=True))
+    assert "yes" not in _column(text, "Claim")
+    head, _ = _parse(text)
+    assert "A status" in head and "B status" in head
+    assert "pruned" in _column(text, "A status")
+
+
+def test_headline_has_one_row_per_group_and_says_why_a_group_has_no_leader(
+    tables: dict[str, list[dict[str, Any]]],
+) -> None:
+    text = REPORT_TABLES["headline"](tables)
+    groups = _column(text, "Group")
+    assert sorted(groups) == sorted({r["group"] for r in tables["leaderboard_r2"]})
+    by_group = dict(zip(groups, _column(text, "Note"), strict=True))
+    assert "no arm beats uniform" in by_group["maze_trap"]
+    assert (
+        dict(zip(groups, _column(text, "Leading config"), strict=True))["maze_trap"]
+        == "—"
+    )
+
+
+def test_pruning_headers_are_distinct_and_booleans_read_yes_no(
+    tables: dict[str, list[dict[str, Any]]],
+) -> None:
+    text = REPORT_TABLES["pruning"](tables)
+    head, body = _parse(text)
+    assert len(head) == len(set(head))
+    assert f"Arms ({ROUND_NAMES[0]} vs {ROUND_NAMES[1]})" in head
+    assert set(_column(text, "Same leader")) <= {"yes", "no", "—"}
+    assert body
+
+
+def test_table_markdown_fails_loudly_on_a_wrong_key() -> None:
+    with pytest.raises(KeyError, match="typo"):
+        table_markdown([{"a": 1}], [("typo", "T")], fmt={})
+
+
+@pytest.mark.parametrize(
+    "opener", ["<!--table:a-->", "<!--   table :  a  -->", "<!-- table:a -->"]
+)
+def test_markers_match_loosely(opener: str) -> None:
+    out = fill_markers(f"{opener}\nold\n<!--/table-->", {"a": "NEW"})
+    assert "NEW" in out and "old" not in out
+    assert marker_names(f"{opener}\n<!-- /table -->") == ["a"]
+
+
+@pytest.mark.parametrize(
+    ("text", "word"),
+    [
+        ("<!-- table:a\nbody\n<!-- /table -->", "malformed"),
+        ("body\n<!-- /table -->", "stray"),
+        ("<!-- table: -->\n<!-- /table -->", "malformed"),
+        ("<!-- table:a -->\n<!-- /table -->\n<!-- /table -->", "stray"),
+        ("<!-- table:a-b! -->\n<!-- /table -->", "a-b!"),
+    ],
+)
+def test_markers_validate_strictly(text: str, word: str) -> None:
+    with pytest.raises(ValueError, match=word):
+        fill_markers(text, {"a": "x"})

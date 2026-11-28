@@ -257,6 +257,9 @@ rerun `ingest` and `analyse` to make them authoritative. `dashboard` leaves the 
 in `store_batch.json` as `/_blob/<upload:ID>` placeholders to be replaced when the files are
 uploaded. A report marks each table with `<!-- table:NAME -->` ... `<!-- /table -->`; NAME is one
 of `headline`, `overall`, `controls`, `p_task`, `dense`, `pruning`, `cost`, `funnel`.
+A verdict in a table is a finding only where its Claim column says yes. `report-tables` exits 1
+when the report has no markers or a malformed one, and the read commands exit 1 when the
+database does not exist yet.
 
 ## Known limits
 

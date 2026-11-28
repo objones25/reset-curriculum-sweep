@@ -16,11 +16,24 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final
 
-from resetsweep.results.common import ROUND_NAMES
+from resetsweep.results.analysis import (
+    FLAG_ANCHORLESS,
+    FLAG_INSUFFICIENT_SEEDS,
+    FLAG_UNSCALED,
+    MIN_COMMON_SEEDS,
+)
+from resetsweep.results.common import ROUND_NAMES, is_claim
 
 ROWS_MAX: Final = 40
 MISSING: Final = "—"
-_OPEN: Final = re.compile(r"<!-- table:([A-Za-z0-9_]+) -->")
+# One pass over every comment that looks like a table marker. A well-formed opener or closer
+# matches loosely (any spacing, any name characters but `>` and a line break); anything else
+# starting `<!-- table` or `<!-- /table` is malformed and raises.
+_MARKER: Final = re.compile(
+    r"(?P<close><!--\s*/table\s*-->)"
+    r"|(?P<open><!--\s*table\s*:\s*(?P<name>[^\n>]*?[^\s>])\s*-->)"
+    r"|(?P<bad><!--\s*/?table\b[^\n]*)"
+)
 _CLOSE: Final = "<!-- /table -->"
 
 Row = Mapping[str, Any]
@@ -37,6 +50,7 @@ _FORMATS: Final[Mapping[str, Callable[[Any], str]]] = {
     "dec3": lambda v: f"{float(v):.3f}",
     "p3": lambda v: f"{float(v):#.3g}",
     "round": lambda v: ROUND_NAMES[int(v)],
+    "yesno": lambda v: "yes" if v else "no",
 }
 
 
@@ -54,7 +68,7 @@ def table_markdown(
     max_rows: int = ROWS_MAX,
 ) -> str:
     """A markdown table of `columns` (key, header); `fmt` maps a key to `text` (the default),
-    `int`, `dec3`, `p3` or `round`. Pipes in a cell are escaped. Past `max_rows` rows the table
+    `int`, `dec3`, `p3`, `round` or `yesno`. Pipes in a cell are escaped. Past `max_rows` rows the table
     ends with "… N more rows in the dashboard". Raises ValueError for an unknown format."""
     unknown = sorted(set(fmt.values()) - set(_FORMATS))
     if unknown:
@@ -64,30 +78,56 @@ def table_markdown(
         "| " + " | ".join("---" for _ in columns) + " |",
     ]
     for row in rows[:max_rows]:
-        cells = (_cell(row.get(key), fmt.get(key, "text")) for key, _ in columns)
+        cells = (_cell(row[key], fmt.get(key, "text")) for key, _ in columns)
         lines.append("| " + " | ".join(cells) + " |")
     if len(rows) > max_rows:
+        lines.append("")
         lines.append(f"… {len(rows) - max_rows} more rows in the dashboard")
     return "\n".join(lines)
 
 
+def _markers(text: str) -> list[tuple[str, int, int]]:
+    """(name, start, end) of the content of every marker pair, in order: `start` is after the
+    opener, `end` before the closer. Raises ValueError for a malformed marker, a closer with
+    no opener and an opener not closed before the next opener or the end."""
+    found: list[tuple[str, int, int]] = []
+    open_name: str | None = None
+    open_end = 0
+    for m in _MARKER.finditer(text):
+        if m.group("bad") is not None:
+            raise ValueError(f"malformed table marker {m.group('bad')!r}")
+        if m.group("close") is not None:
+            if open_name is None:
+                raise ValueError(f"stray {_CLOSE} with no table marker before it")
+            found.append((open_name, open_end, m.start()))
+            open_name = None
+            continue
+        if open_name is not None:
+            raise ValueError(
+                f"unclosed table marker {open_name!r}: no {_CLOSE} after it"
+            )
+        open_name, open_end = m.group("name"), m.end()
+    if open_name is not None:
+        raise ValueError(f"unclosed table marker {open_name!r}: no {_CLOSE} after it")
+    return found
+
+
+def marker_names(text: str) -> list[str]:
+    """The names of the text's table markers, in order; ValueError as `fill_markers`."""
+    return [name for name, _, _ in _markers(text)]
+
+
 def fill_markers(text: str, tables: Mapping[str, str]) -> str:
     """Replace what stands between each ``<!-- table:NAME -->`` and ``<!-- /table -->`` with
-    `tables[NAME]`. Idempotent. Raises ValueError for a NAME not in `tables` and for a marker
-    that is not closed before the next one opens or the text ends."""
+    `tables[NAME]`. Idempotent. Raises ValueError, naming it, for a NAME not in `tables`, a
+    malformed marker, a closer with no opener and an opener that is never closed."""
     out: list[str] = []
     pos = 0
-    while (opening := _OPEN.search(text, pos)) is not None:
-        name = opening.group(1)
+    for name, start, end in _markers(text):
         if name not in tables:
             raise ValueError(f"unknown table marker {name!r}; valid: {sorted(tables)}")
-        close = text.find(_CLOSE, opening.end())
-        following = _OPEN.search(text, opening.end())
-        if close == -1 or (following is not None and following.start() < close):
-            raise ValueError(f"unclosed table marker {name!r}: no {_CLOSE} after it")
-        out.append(text[pos : opening.end()])
-        out.append(f"\n{tables[name]}\n")
-        pos = close
+        out += [text[pos:start], f"\n{tables[name]}\n"]
+        pos = end
     out.append(text[pos:])
     return "".join(out)
 
@@ -112,8 +152,12 @@ def _render(
     rows: Sequence[Row],
     columns: Sequence[tuple[str, str]],
     fmt: Mapping[str, str],
+    *,
+    verdicts: bool = False,
 ) -> str:
     note = f" At most {ROWS_MAX} rows are shown."
+    if verdicts:
+        note += " A verdict is a finding only where Claim is yes."
     return f"Table: {caption}{note}\n\n{table_markdown(rows, columns, fmt=fmt)}"
 
 
@@ -129,10 +173,14 @@ _CONTRAST_COLUMNS: Final = [
     ("mean_diff", "Mean diff"),
     ("p_bh", "p (BH)"),
     ("verdict", "Verdict"),
-    ("evidence", "Evidence"),
+    ("claim", "Claim"),
+    ("evidence", "Evidence level"),
     ("statuses", "Statuses"),
+    ("a_status", "A status"),
+    ("b_status", "B status"),
 ]
 _CONTRAST_FMT: Final = {
+    "claim": "yesno",
     "round": "round",
     "a_iqm": "dec3",
     "a_n_iqm": "int",
@@ -147,35 +195,80 @@ def _contrast_rows(tables: Tables, families: Sequence[str]) -> list[Row]:
     return [r for r in _need(tables, "contrasts") if r["family"] in families]
 
 
+_FLAG_WORDS: Final = {
+    FLAG_UNSCALED: "no arm beats uniform, so no arm is called best",
+    FLAG_ANCHORLESS: "no uniform arm to compare with, so no arm is called best",
+    FLAG_INSUFFICIENT_SEEDS: f"fewer than {MIN_COMMON_SEEDS} seeds in common: no comparison",
+}
+_NO_LEADER: Final = (FLAG_UNSCALED, FLAG_ANCHORLESS)
+
+
+def _headline_row(members: Sequence[Row]) -> Row:
+    leader = min(members, key=lambda r: r["rank"])
+    flags: list[str] = list(leader["group_flags"])
+    note = "; ".join(_FLAG_WORDS[f] for f in flags) or None
+    row: Row = {"group": leader["group"], "note": note}
+    shown = (
+        "config",
+        "iqm_k",
+        "n_iqm",
+        "seeds_ok",
+        "mean_diff_vs_uniform",
+        "p_bh",
+        "verdict",
+    )
+    if any(f in _NO_LEADER for f in flags):
+        return {
+            **row,
+            **dict.fromkeys(shown),
+            "claim": None,
+            "evidence": leader["evidence"],
+            "statuses": leader["statuses"],
+        }
+    claim = is_claim(
+        leader["verdict"], evidence=leader["evidence"], statuses=leader["statuses"]
+    )
+    return {
+        **row,
+        **{k: leader[k] for k in shown},
+        "claim": claim,
+        "evidence": leader["evidence"],
+        "statuses": leader["statuses"],
+    }
+
+
 def headline(tables: Tables) -> str:
-    rows = _need(tables, "leaderboard_r2")
+    groups: dict[str, list[Row]] = {}
+    for r in _need(tables, "leaderboard_r2"):
+        groups.setdefault(r["group"], []).append(r)
     return _render(
-        "Final-round leaderboard per task group: IQM of the seeds' AUC with its seed count, "
-        "the difference from uniform, and the verdict against uniform.",
-        rows,
+        "Final round, one row per task group: the leading config (IQM of the seeds' AUC with "
+        "its seed counts, difference from uniform, verdict against uniform), or why no config "
+        "is called best.",
+        [_headline_row(members) for members in groups.values()],
         [
             ("group", "Group"),
-            ("rank", "Rank"),
-            ("config", "Config"),
-            ("round", "Round"),
+            ("config", "Leading config"),
             ("iqm_k", "IQM AUC"),
             ("n_iqm", "Seeds (IQM)"),
             ("seeds_ok", "Seeds ok"),
             ("mean_diff_vs_uniform", "Mean diff vs uniform"),
             ("p_bh", "p (BH)"),
             ("verdict", "Verdict"),
-            ("evidence", "Evidence"),
+            ("claim", "Claim"),
+            ("evidence", "Evidence level"),
             ("statuses", "Statuses"),
+            ("note", "Note"),
         ],
         {
-            "rank": "int",
-            "round": "round",
             "iqm_k": "dec3",
             "n_iqm": "int",
             "seeds_ok": "int",
             "mean_diff_vs_uniform": "dec3",
             "p_bh": "p3",
+            "claim": "yesno",
         },
+        verdicts=True,
     )
 
 
@@ -204,7 +297,7 @@ def overall(tables: Tables) -> str:
             ("better", "Better"),
             ("worse", "Worse"),
             ("no_clear_difference", "No clear difference"),
-            ("evidence", "Evidence"),
+            ("evidence", "Evidence level"),
             ("statuses", "Statuses"),
         ],
         {
@@ -226,6 +319,7 @@ def controls(tables: Tables) -> str:
         _contrast_rows(tables, ["score_vs_random", "score_vs_inverted"]),
         _CONTRAST_COLUMNS,
         _CONTRAST_FMT,
+        verdicts=True,
     )
 
 
@@ -236,6 +330,7 @@ def p_task(tables: Tables) -> str:
         _contrast_rows(tables, ["p_task"]),
         _CONTRAST_COLUMNS,
         _CONTRAST_FMT,
+        verdicts=True,
     )
 
 
@@ -253,7 +348,8 @@ def dense(tables: Tables) -> str:
             ("mean_diff_vs_uniform", "Mean diff vs uniform"),
             ("margin", "Margin"),
             ("verdict", "Verdict"),
-            ("evidence", "Evidence"),
+            ("claim", "Claim"),
+            ("evidence", "Evidence level"),
             ("statuses", "Statuses"),
         ],
         {
@@ -262,19 +358,25 @@ def dense(tables: Tables) -> str:
             "n_iqm": "int",
             "mean_diff_vs_uniform": "dec3",
             "margin": "dec3",
+            "claim": "yesno",
         },
+        verdicts=True,
     )
 
 
 def pruning(tables: Tables) -> str:
     pairs = [("r0_r1", 0, 1), ("r0_r2", 0, 2), ("r1_r2", 1, 2)]
     columns = [("group", "Group")]
-    fmt: dict[str, str] = {"uniform_n_final": "int", "uniform_sd_final": "dec3"}
+    fmt: dict[str, str] = {
+        "uniform_n_final": "int",
+        "uniform_sd_final": "dec3",
+        "leader_same": "yesno",
+    }
     for suffix, a, b in pairs:
         label = f"{ROUND_NAMES[a]} vs {ROUND_NAMES[b]}"
         columns += [
-            (f"spearman_{suffix}", f"Rank corr. {label}"),
-            (f"n_{suffix}", "Arms"),
+            (f"spearman_{suffix}", f"Rank corr. ({label})"),
+            (f"n_{suffix}", f"Arms ({label})"),
         ]
         fmt[f"spearman_{suffix}"] = "dec3"
         fmt[f"n_{suffix}"] = "int"
@@ -282,7 +384,7 @@ def pruning(tables: Tables) -> str:
         ("leader_same", "Same leader"),
         ("uniform_sd_final", "Uniform SD (final)"),
         ("uniform_n_final", "Uniform seeds (final)"),
-        ("evidence", "Evidence"),
+        ("evidence", "Evidence level"),
         ("statuses", "Statuses"),
     ]
     return _render(
@@ -312,7 +414,7 @@ def cost(tables: Tables) -> str:
             ("env_steps_total", "Env steps"),
             ("steps_per_s_median", "Median steps/s"),
             ("n_steps_per_s", "Runs timed"),
-            ("evidence", "Evidence"),
+            ("evidence", "Evidence level"),
         ],
         {
             "n_runs": "int",
@@ -334,7 +436,7 @@ def funnel(tables: Tables) -> str:
     for r in (1, 2):
         columns.append((f"added_r{r}", f"Added at {ROUND_NAMES[r]}"))
         fmt[f"added_r{r}"] = "int"
-    columns.append(("evidence", "Evidence"))
+    columns.append(("evidence", "Evidence level"))
     return _render(
         "Funnel: arms per task group and round, and arms added by expansion.",
         _need(tables, "funnel"),

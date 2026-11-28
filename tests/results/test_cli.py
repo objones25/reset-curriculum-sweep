@@ -2,6 +2,7 @@ import copy
 import json
 import logging
 from collections.abc import Iterable, Mapping
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -75,13 +76,16 @@ def test_cli_ingest_uses_load_secrets_and_never_prints_key(
 
 
 def test_cli_missing_env_file_exits_1_naming_the_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     def boom(path: Path) -> Secrets:
         raise FileNotFoundError(f"no .env file at {path}")
 
     monkeypatch.setattr(cli, "load_secrets", boom)
     assert cli.main(["ingest", "--db", str(tmp_path / "s.sqlite")]) == 1
+    assert "no .env file at" in capsys.readouterr().err
 
 
 def test_cli_analyse_without_ingest_exits_1(tmp_path: Path) -> None:
@@ -133,3 +137,86 @@ def test_cli_analyse_exits_1_and_prints_a_cross_check_mismatch(
     code = cli.main(["analyse", "--db", str(db), "--state-dir", str(tmp_path / "st")])
     assert code == 1
     assert "cross_check" in capsys.readouterr().out
+
+
+# --- fix round 1 ------------------------------------------------------------------------------
+
+
+def _write_state(d: Path) -> Path:
+    """A real scheduler state (Task 4's fixtures) on the fixture sweep's ladder."""
+    from fixtures.payloads import LADDER
+    from test_state_source import ARMS, _arm_id, _result  # pyright: ignore[reportPrivateUsage]
+
+    from resetsweep.sweep.scheduler import Scheduler
+
+    d.mkdir(parents=True)
+    s = Scheduler(arms=ARMS, rung_budgets=LADDER, state_dir=d, arm_id_of=_arm_id)
+    for i, job in enumerate(s.next_jobs(100)):
+        s.report(_result(job, auc=0.1 * i))
+    s.save()
+    meta = {"version": 1, "mode": "full", "arms_sha256": "x", "repo_ref": "abc1234"}
+    (d / "sweep_meta.json").write_text(json.dumps(meta) + "\n", encoding="utf-8")
+    return d
+
+
+def _authoritative_flag(db: Path) -> bool:
+    from resetsweep.results.store import read_snapshot
+
+    with closing(connect(db)) as conn:
+        snap = read_snapshot(conn)
+    assert snap is not None
+    return bool(snap["statuses_authoritative"])
+
+
+def test_cli_ingest_applies_the_state_dir_and_logs_counts_only(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    db, state = tmp_path / "s.sqlite", _write_state(tmp_path / "elsewhere")
+    assert cli.main(["ingest", "--db", str(db), "--state-dir", str(state)]) == 0
+    assert _authoritative_flag(db)
+    assert "runs_updated=" in caplog.text
+    assert "examples" not in caplog.text
+    assert cli.main(["ingest", "--db", str(db)]) == 0  # no results/state/ here
+    assert not _authoritative_flag(db)
+
+
+def test_cli_ingest_picks_up_results_state_by_default(tmp_path: Path) -> None:
+    db = tmp_path / "s.sqlite"
+    _write_state(tmp_path / "results" / "state")
+    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert _authoritative_flag(db)
+
+
+@pytest.mark.parametrize("command", ["analyse", "dashboard", "report-tables"])
+def test_read_commands_need_an_existing_database(
+    command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for db in (tmp_path / "missing_dir" / "s.sqlite", tmp_path / "s.sqlite"):
+        argv = [command, "--db", str(db)]
+        if command == "report-tables":
+            (tmp_path / "r.md").write_text("x", encoding="utf-8")
+            argv += ["--report", str(tmp_path / "r.md")]
+        assert cli.main(argv) == 1
+        err = capsys.readouterr().err
+        assert f"no database at {db}" in err and "sweep-results ingest" in err
+        assert "Traceback" not in err
+        assert not db.exists()
+    assert not (tmp_path / "missing_dir").exists()
+
+
+def test_report_tables_reports_the_markers_it_filled_and_errors_on_none(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "s.sqlite"
+    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert cli.main(["analyse", "--db", str(db)]) == 0
+    report = tmp_path / "r.md"
+    report.write_text("<!-- table:overall -->\n<!-- /table -->\n", encoding="utf-8")
+    capsys.readouterr()
+    assert cli.main(["report-tables", "--db", str(db), "--report", str(report)]) == 0
+    assert "filled 1 table marker" in capsys.readouterr().out
+    report.write_text("no markers here\n", encoding="utf-8")
+    assert cli.main(["report-tables", "--db", str(db), "--report", str(report)]) == 1
+    assert "no table markers" in capsys.readouterr().err
+    assert report.read_text(encoding="utf-8") == "no markers here\n"

@@ -19,7 +19,7 @@ from typing import Final
 from resetsweep.launch.env_file import MissingSecret, load_secrets
 from resetsweep.results.dashboard.datasets import export_datasets, store_batch
 from resetsweep.results.questions import analyse
-from resetsweep.results.report_tables import REPORT_TABLES, fill_markers
+from resetsweep.results.report_tables import REPORT_TABLES, fill_markers, marker_names
 from resetsweep.results.state_source import apply_state, load_state
 from resetsweep.results.store import StoreError, connect, read_result_tables
 from resetsweep.results.wandb_source import RunsClient, WandbClient, ingest
@@ -101,6 +101,13 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
+def _require_db(db: Path) -> None:
+    if not db.is_file():
+        raise FileNotFoundError(
+            f"no database at {db}: run `sweep-results ingest` first"
+        )
+
+
 def _state_dir(given: Path | None) -> Path | None:
     if given is not None:
         return given
@@ -125,11 +132,20 @@ def _ingest(args: argparse.Namespace) -> int:
             _log.info("no state dir: arm and run statuses stay inferred from W&B")
         else:
             applied = apply_state(conn, load_state(state_dir))
-            _log.info("state applied from %s: %s", state_dir, applied)
+            _log.info(
+                "state applied from %s: runs_updated=%d arms_written=%d "
+                "state_runs_without_wandb_run=%d duplicate_result_lines=%d",
+                state_dir,
+                applied.runs_updated,
+                applied.arms_written,
+                applied.state_runs_without_wandb_run,
+                applied.duplicate_result_lines,
+            )
     return 0
 
 
 def _analyse(args: argparse.Namespace) -> int:
+    _require_db(args.db)
     state_dir = _state_dir(args.state_dir)
     report = load_state(state_dir).report if state_dir is not None else None
     with closing(connect(args.db)) as conn:
@@ -145,6 +161,7 @@ def _analyse(args: argparse.Namespace) -> int:
 
 
 def _dashboard(args: argparse.Namespace) -> int:
+    _require_db(args.db)
     with closing(connect(args.db)) as conn:
         files = export_datasets(conn, args.out, wandb_project=args.project)
     urls = {f.id: _PLACEHOLDER.format(id=f.id) for f in files}
@@ -158,12 +175,16 @@ def _dashboard(args: argparse.Namespace) -> int:
 
 
 def _report_tables(args: argparse.Namespace) -> int:
+    _require_db(args.db)
+    text = args.report.read_text(encoding="utf-8")
+    count = len(marker_names(text))
+    if count == 0:
+        raise ValueError(f"no table markers in {args.report}")
     with closing(connect(args.db)) as conn:
         results = read_result_tables(conn)
     tables = {name: build(results) for name, build in REPORT_TABLES.items()}
-    text = args.report.read_text(encoding="utf-8")
     args.report.write_text(fill_markers(text, tables), encoding="utf-8")
-    _log.info("filled the table markers of %s", args.report)
+    print(f"filled {count} table marker{'s' if count != 1 else ''} in {args.report}")
     return 0
 
 
