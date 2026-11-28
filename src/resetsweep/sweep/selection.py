@@ -57,7 +57,8 @@ class Selection:
     tied: tuple[str, ...]  # the bucket at the cut when it straddles the cut, else ()
     # len(promoted) == min(quota, len(candidates)): coverage never adds places.
     quota: int
-    # Methods of the tied bucket left with no promoted arm, sorted.
+    # Methods of the tied bucket that no promoted arm covers, sorted. A promoted arm covers the
+    # methods and families of every member of its duplicate class (module docstring).
     uncovered_methods: tuple[str, ...] = ()
     uncovered_families: tuple[str, ...] = ()  # the same for score families
 
@@ -65,8 +66,7 @@ class Selection:
 def decision_rng(tie_seed: int, *identity: str | int) -> np.random.Generator:
     """A generator for one decision about one identity, from `tie_seed` and the sha256 of the
     identity's JSON. No running state, and no use of Python's `hash`."""
-    if isinstance(tie_seed, bool) or not isinstance(tie_seed, int) or tie_seed < 0:
-        raise ValueError(f"tie_seed must be a non-negative int, got {tie_seed!r}")
+    _check_tie_seed(tie_seed)
     digest = hashlib.sha256(json.dumps(list(identity)).encode()).digest()
     words = [int.from_bytes(digest[i : i + 4], "little") for i in range(0, 16, 4)]
     return np.random.default_rng([tie_seed, *words])
@@ -79,8 +79,7 @@ def priority(tie_seed: int, *identity: str | int) -> float:
 def bucket_of(score: float, *, tie_tol: float) -> int:
     if not math.isfinite(score):
         raise ValueError(f"score must be finite, got {score!r}")
-    if not (math.isfinite(tie_tol) and tie_tol > 0):
-        raise ValueError(f"tie_tol must be finite and > 0, got {tie_tol!r}")
+    _check_tie_tol(tie_tol)
     return math.floor(score / tie_tol)
 
 
@@ -106,7 +105,9 @@ def select(
 ) -> Selection:
     """Promote `min(quota, len(candidates))` candidates (module docstring). Candidate c's
     priority is `priority(tie_seed, *decision_id, c.key)`: it does not depend on the others."""
-    _check(candidates, quota=quota, tie_share=tie_share)
+    _check(
+        candidates, quota=quota, tie_tol=tie_tol, tie_share=tie_share, tie_seed=tie_seed
+    )
     keys = sorted(c.key for c in candidates)
     if len(candidates) <= quota:
         return Selection("no_selection", tuple(keys), (), (), quota)
@@ -142,7 +143,28 @@ def select(
     )
 
 
-def _check(candidates: Sequence[Candidate], *, quota: int, tie_share: float) -> None:
+def _check_tie_seed(tie_seed: int) -> None:
+    if isinstance(tie_seed, bool) or not isinstance(tie_seed, int) or tie_seed < 0:
+        raise ValueError(f"tie_seed must be a non-negative int, got {tie_seed!r}")
+
+
+def _check_tie_tol(tie_tol: float) -> None:
+    if not (math.isfinite(tie_tol) and tie_tol > 0):
+        raise ValueError(f"tie_tol must be finite and > 0, got {tie_tol!r}")
+
+
+def _check(
+    candidates: Sequence[Candidate],
+    *,
+    quota: int,
+    tie_tol: float,
+    tie_share: float,
+    tie_seed: int,
+) -> None:
+    """Every argument is checked here, before any early return, so a bad config fails even
+    when the group has room for every candidate."""
+    _check_tie_tol(tie_tol)
+    _check_tie_seed(tie_seed)
     if quota < 0:
         raise ValueError(f"quota must be >= 0, got {quota}")
     if quota == 0 and candidates:

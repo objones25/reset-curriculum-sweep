@@ -15,7 +15,9 @@ from resetsweep.sweep.selection import (
     Candidate,
     Selection,
     bucket_of,
+    decision_rng,
     mean_score,
+    priority,
     select,
 )
 
@@ -222,7 +224,7 @@ def test_mean_score_does_not_depend_on_summation_order():  # G1, review 1 worst 
     )
 
 
-@settings(max_examples=200, deadline=None)
+@settings(max_examples=200, deadline=None, derandomize=True)
 @given(
     st.dictionaries(st.integers(0, 2999), st.floats(0.0, 1.0), min_size=1, max_size=8),
     st.randoms(use_true_random=False),
@@ -248,7 +250,7 @@ def test_dropping_a_cut_candidate_leaves_the_tie_draw_winners():  # review 1 wor
         )
 
 
-@settings(max_examples=50, deadline=None)
+@settings(max_examples=50, deadline=None, derandomize=True)
 @given(st.integers(0, 2**31 - 1), st.integers(0, 19))
 def test_one_candidate_dropping_out_moves_at_most_one_place(
     seed, gone
@@ -270,7 +272,7 @@ def test_same_seed_same_draw_and_seeds_differ():
     assert len({_sel(cands, _q(cands), seed=s).promoted for s in range(10)}) >= 2
 
 
-@settings(max_examples=50, deadline=None)
+@settings(max_examples=50, deadline=None, derandomize=True)
 @given(
     st.permutations(range(20)),
     st.integers(0, 2**31 - 1),
@@ -315,7 +317,7 @@ def test_expansions_are_promoted_at_the_same_rate_as_originals():
     assert abs(orig / (300 * 21) - var / (300 * 42)) < 0.05
 
 
-@settings(max_examples=100, deadline=None)
+@settings(max_examples=100, deadline=None, derandomize=True)
 @given(
     st.integers(0, 2**31 - 1),
     st.integers(0, 19),
@@ -347,3 +349,61 @@ def test_rejects_duplicate_keys_non_finite_scores_and_negative_quota():
     for bad_mean in ({}, {0: math.nan}):
         with pytest.raises(ValueError):
             mean_score(bad_mean)
+
+
+def test_a_higher_mean_beats_a_lower_mean_with_fewer_seeds():
+    # The rule reads the mean only: an optimism bonus for few seeds (UCB) must not promote "few".
+    cands = [_c("few", 0.40, n_ok=1), _c("many", 0.45, n_ok=5)]
+    for seed in range(20):
+        assert _sel(cands, 1, seed).promoted == ("many",)
+
+
+@settings(max_examples=100, deadline=None, derandomize=True)
+@given(
+    st.integers(0, 2**31 - 1),
+    st.lists(
+        st.sampled_from([0.0, 0.0, 0.1, 0.2, 0.2, 0.43, 0.61]), min_size=20, max_size=20
+    ),
+    st.lists(st.integers(1, 50), min_size=20, max_size=20),
+)
+def test_selection_does_not_depend_on_the_number_of_ok_seeds(seed, scores, n_oks):
+    cands = [_c(f"k{i}", scores[i], f"m{i % 4}", f"f{i % 5}") for i in range(20)]
+    recounted = [replace(c, n_ok=n) for c, n in zip(cands, n_oks, strict=True)]
+    assert _sel(recounted, 7, seed) == _sel(cands, 7, seed)
+
+
+def test_the_decision_id_changes_the_draw():
+    cands = _zero_group()
+
+    def promoted(decision_id: tuple[str | int, ...]) -> tuple[str, ...]:
+        return select(
+            cands,
+            quota=_q(cands),
+            tie_tol=0.005,
+            tie_share=0.5,
+            tie_seed=0,
+            decision_id=decision_id,
+        ).promoted
+
+    assert promoted(("g", 0)) != promoted(("g", 1)) != promoted(("h", 0))
+
+
+def test_priorities_are_pinned_across_versions():  # G2: a resumed sweep must draw the same
+    # Golden values: a change to the hashing or the seeding of decision_rng must fail here.
+    assert priority(0, "g", 0, "k") == 0.5235968432255691
+    assert decision_rng(0, "g", 0, "k").integers(0, 2**32, size=3).tolist() == [
+        4048688506,
+        2248831317,
+        3212946467,
+    ]
+
+
+def test_rejects_a_bad_tie_tol_or_tie_seed_even_with_room_for_everyone():
+    cands = [_c("a", 0.1), _c("b", 0.0)]
+    common = {"quota": 5, "tie_share": 0.5, "decision_id": ("g", 0)}
+    for tie_tol in (0.0, -0.005, math.nan, math.inf):
+        with pytest.raises(ValueError, match="tie_tol"):
+            select(cands, tie_tol=tie_tol, tie_seed=0, **common)
+    for tie_seed in (-1, 1.5, True):
+        with pytest.raises(ValueError, match="tie_seed"):
+            select(cands, tie_tol=0.005, tie_seed=tie_seed, **common)  # pyright: ignore[reportArgumentType] # ill-typed on purpose
