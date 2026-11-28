@@ -19,9 +19,8 @@ every table:
   left out of `overall`'s score.
 - **Seed counts** sit next to every IQM (`k`, `n_iqm`, `*_n_ok`, `*_n`).
 
-Tests on the difference of means follow `analysis.leaderboards`: the exact permutation test
-on the first k ok seeds of each side, k >= 3, Benjamini-Hochberg at q = 0.10, and "no signal"
-(all zeros on both sides) outside the family.
+Paired contrasts are in `contrasts`, the cost table in `cost`; the names all three share are
+in `common`.
 """
 
 from __future__ import annotations
@@ -32,15 +31,11 @@ import sqlite3
 import statistics
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from functools import cache
-from typing import Any, Final, Literal, get_args
+from typing import Any, Final
 
 import numpy as np
 
-from resetsweep.methods import P_TASK_DEFAULT
 from resetsweep.results.analysis import (
-    BH_Q,
     EVIDENCE,
     FINAL_ROUND,
     FLAG_ANCHORLESS,
@@ -57,14 +52,28 @@ from resetsweep.results.analysis import (
     cross_check,
     leaderboards,
 )
+from resetsweep.results.common import (
+    STATUSES_AUTHORITATIVE,
+    STATUSES_INFERRED,
+    VERDICT_DOESNT_HURT,
+    VERDICT_HURTS,
+    VERDICT_INCONCLUSIVE,
+    VERDICT_NOT_TESTED,
+    Rows,
+    any_row,
+    arm_statuses,
+    by_arm,
+    is_claim,
+    one_value,
+    score_label,
+)
+from resetsweep.results.contrasts import CONTRAST_FAMILIES, contrasts
+from resetsweep.results.cost import USD_BASIS, cost
 from resetsweep.results.inference import (
     BootstrapUndefined,
     GroupSample,
-    bh_adjust,
     diff_of_means_ci,
     hierarchical_bootstrap_ci,
-    permutation_p,
-    prob_improvement,
     spearman,
 )
 from resetsweep.results.records import RunRecord
@@ -74,21 +83,10 @@ from resetsweep.results.store import (
     read_snapshot,
     write_result_table,
 )
-from resetsweep.sweep.arms import DENSE_TASKS, arm_space
+from resetsweep.sweep.arms import DENSE_TASKS
 from resetsweep.sweep.scheduler import ANCHOR_METHOD
 from resetsweep.sweep.stats import iqm
 
-ContrastFamily = Literal[
-    "score_vs_random", "score_vs_inverted", "p_task", "method_setting"
-]
-CONTRAST_FAMILIES: Final[tuple[ContrastFamily, ...]] = get_args(ContrastFamily)
-
-STATUSES_AUTHORITATIVE: Final = "authoritative"
-STATUSES_INFERRED: Final = "inferred"
-VERDICT_NOT_TESTED: Final = "not tested"
-VERDICT_DOESNT_HURT: Final = "doesn't hurt"
-VERDICT_HURTS: Final = "hurts"
-VERDICT_INCONCLUSIVE: Final = "inconclusive"
 # Design spec 6.3 Q7: "doesn't hurt" needs the CI of (arm - uniform) to stay at or above this.
 DENSE_MARGIN: Final = -0.05
 # A normalised-score interval wider than the whole uniform-to-best scale gets a note.
@@ -97,15 +95,8 @@ CI_NOTE_WIDE: Final = (
     "wide: wider than the whole uniform-to-best scale (best barely above uniform in some "
     "groups, or the score differs much between groups)"
 )
-USD_BASIS: Final = (
-    "approximate (by worker time): share of timed worker-seconds x "
-    "(spent_usd - calibration_usd)"
-)
 # Methods that take a population score (spec 6.3 Q3): score effects are read inside each.
 SCORED_METHODS: Final = ("buffer_scored", "walk", "genetic", "ball")
-RANDOM_SCORE: Final = "random"
-INVERTED_SCORE: Final = "inverted"
-P_TASK: Final = "p_task"
 TRAP_TASK: Final = "maze_trap"
 TWIN_TASK: Final = "maze_trap_twin"
 IC_TASKS: Final = (TRAP_TASK, TWIN_TASK, "maze_infeasible", "maze_coinflip")
@@ -114,10 +105,6 @@ IC_METRICS: Final = (
     "sampling_entropy",
     "worst_group_success",
 )
-SPEND_KEY: Final = "spent_usd"
-CALIBRATION_KEY: Final = "calibration_usd"
-
-_INFERRED_PREFIX: Final = "inferred:"
 _ROUNDS: Final = tuple(sorted(EVIDENCE))
 _PRUNED: Final = "pruned"
 _VERDICT_COLUMNS: Final[Mapping[str | None, str]] = {
@@ -128,45 +115,11 @@ _VERDICT_COLUMNS: Final[Mapping[str | None, str]] = {
     None: "not_compared",
 }
 
-Rows = Sequence[Mapping[str, Any]]
-
-
-# --- shared helpers -----------------------------------------------------------------------------
-
-
-def is_claim(verdict: str | None, *, evidence: str | None, statuses: str) -> bool:
-    """Whether a verdict may be stated as a finding: a decided verdict at the final round,
-    computed under the sweep's own (authoritative) arm statuses."""
-    return (
-        verdict in (VERDICT_BETTER, VERDICT_WORSE, VERDICT_DOESNT_HURT, VERDICT_HURTS)
-        and evidence == EVIDENCE[FINAL_ROUND]
-        and statuses == STATUSES_AUTHORITATIVE
-    )
-
-
-def _one_value(values: Iterable[str], *, what: str, empty: str) -> str:
-    found = sorted(set(values))
-    if len(found) > 1:
-        raise ValueError(f"rows mix {what}: {found}")
-    return found[0] if found else empty
-
-
-def _arm_statuses(arm_rounds_rows: Rows) -> str:
-    """`authoritative` or `inferred`, from the rows' `status` (`arm_rounds` never mixes)."""
-    return _one_value(
-        (
-            STATUSES_INFERRED
-            if str(r["status"]).startswith(_INFERRED_PREFIX)
-            else STATUSES_AUTHORITATIVE
-            for r in arm_rounds_rows
-        ),
-        what="inferred and authoritative statuses",
-        empty=STATUSES_INFERRED,
-    )
+# --- helpers ------------------------------------------------------------------------------------
 
 
 def _board_statuses(leaderboard_rows: Rows) -> str:
-    return _one_value(
+    return one_value(
         (r["statuses"] for r in leaderboard_rows),
         what="statuses",
         empty=STATUSES_INFERRED,
@@ -183,24 +136,6 @@ def _final_board(leaderboard_final: Rows) -> dict[str, list[Mapping[str, Any]]]:
             )
         groups.setdefault(row["group"], []).append(row)
     return groups
-
-
-def _by_arm(arm_rounds_rows: Rows) -> dict[str, dict[int, Mapping[str, Any]]]:
-    """arm label -> round -> its row."""
-    arms: dict[str, dict[int, Mapping[str, Any]]] = {}
-    for row in arm_rounds_rows:
-        arms.setdefault(row["arm"], {})[row["round"]] = row
-    return arms
-
-
-def _any_row(rounds: Mapping[int, Mapping[str, Any]]) -> Mapping[str, Any]:
-    """One of an arm's rows, for the fields that are the same at every round."""
-    return rounds[min(rounds)]
-
-
-def _score_label(row: Mapping[str, Any]) -> str:
-    """The score part of the config label (`method[...]/score[...]`); `-` without a score."""
-    return str(row["config"]).partition("/")[2]
 
 
 def _task_of(group: str) -> str:
@@ -337,8 +272,8 @@ def overall(leaderboard_final: Rows, arm_rounds_rows: Rows) -> list[Row]:
     board = _final_board(leaderboard_final)
     statuses = _board_statuses(leaderboard_final)
     arms_by_config: dict[str, list[Mapping[str, Any]]] = {}
-    for rounds in _by_arm(arm_rounds_rows).values():
-        row = _any_row(rounds)
+    for rounds in by_arm(arm_rounds_rows).values():
+        row = any_row(rounds)
         arms_by_config.setdefault(row["config"], []).append(row)
     finals_by_config: dict[str, list[Mapping[str, Any]]] = {}
     for row in sorted(leaderboard_final, key=lambda r: r["group"]):
@@ -379,8 +314,8 @@ def method_effect(leaderboard_final: Rows, arm_rounds_rows: Rows) -> list[Row]:
     board = _final_board(leaderboard_final)
     statuses = _board_statuses(leaderboard_final)
     arms: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
-    for rounds in _by_arm(arm_rounds_rows).values():
-        row = _any_row(rounds)
+    for rounds in by_arm(arm_rounds_rows).values():
+        row = any_row(rounds)
         arms.setdefault((row["group"], row["method"]), []).append(row)
     out: list[Row] = []
     for group, method in sorted(arms):
@@ -417,17 +352,17 @@ def score_effect(leaderboard_final: Rows, arm_rounds_rows: Rows) -> list[Row]:
     board = _final_board(leaderboard_final)
     statuses = _board_statuses(leaderboard_final)
     arms: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
-    for rounds in _by_arm(arm_rounds_rows).values():
-        row = _any_row(rounds)
+    for rounds in by_arm(arm_rounds_rows).values():
+        row = any_row(rounds)
         if row["method"] in SCORED_METHODS:
-            key = (row["group"], row["method"], _score_label(row))
+            key = (row["group"], row["method"], score_label(row))
             arms.setdefault(key, []).append(row)
     out: list[Row] = []
     for key in sorted(arms):
         group, method, label = key
         ranked = board.get(group, [])
         finals = [
-            r for r in ranked if r["method"] == method and _score_label(r) == label
+            r for r in ranked if r["method"] == method and score_label(r) == label
         ]
         best = _best(finals)
         out.append(
@@ -450,328 +385,6 @@ def score_effect(leaderboard_final: Rows, arm_rounds_rows: Rows) -> list[Row]:
                 "best_verdict": best and best["verdict"],
             }
         )
-    return out
-
-
-# --- Q4/Q5: contrasts ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class _Arm:
-    label: str
-    group: str
-    method: str
-    method_kw: Mapping[str, Any]
-    score: str | None
-    score_kw: Mapping[str, Any]
-    score_label: str
-    status: str
-    rounds: Mapping[int, Mapping[str, Any]]
-
-
-@dataclass(frozen=True)
-class _Pair:
-    """`a` against the reference arm `b`; a missing side carries the `reason`."""
-
-    a: _Arm | None
-    b: _Arm | None
-    contrast: str
-    a_value: str | None
-    b_value: str | None
-    reason: str | None = None
-
-
-_ArmKey = tuple[str, str, str, str | None, str]
-
-
-def _key(
-    group: str,
-    method: str,
-    method_kw: Mapping[str, Any],
-    score: str | None,
-    score_kw: Mapping[str, Any],
-) -> _ArmKey:
-    return (
-        group,
-        method,
-        json.dumps(method_kw, sort_keys=True),
-        score,
-        json.dumps(score_kw, sort_keys=True),
-    )
-
-
-def _arms(arm_rounds_rows: Rows) -> list[_Arm]:
-    out: list[_Arm] = []
-    for label, rounds in sorted(_by_arm(arm_rounds_rows).items()):
-        row = _any_row(rounds)
-        out.append(
-            _Arm(
-                label=label,
-                group=row["group"],
-                method=row["method"],
-                method_kw=json.loads(row["method_kw"]),
-                score=row["score"],
-                score_kw=json.loads(row["score_kw"]),
-                score_label=_score_label(row),
-                status=row["status"],
-                rounds=rounds,
-            )
-        )
-    return out
-
-
-def _index(arms: Sequence[_Arm]) -> dict[_ArmKey, _Arm]:
-    return {_key(a.group, a.method, a.method_kw, a.score, a.score_kw): a for a in arms}
-
-
-def _random_pairs(arms: Sequence[_Arm]) -> list[_Pair]:
-    index = _index(arms)
-    takes_random = {a.method for a in arms if a.score == RANDOM_SCORE}
-    pairs: list[_Pair] = []
-    for a in arms:
-        if a.score in (None, RANDOM_SCORE, INVERTED_SCORE):
-            continue
-        if a.method not in takes_random:
-            continue  # the method never gets a `random` score: nothing to compare with
-        b = index.get(_key(a.group, a.method, a.method_kw, RANDOM_SCORE, {}))
-        reason = (
-            None
-            if b
-            else "no `random`-score arm with the same method settings in this group"
-        )
-        pairs.append(_Pair(a, b, "score", a.score_label, RANDOM_SCORE, reason))
-    return pairs
-
-
-def _inverted_pairs(arms: Sequence[_Arm]) -> list[_Pair]:
-    index = _index(arms)
-    pairs: list[_Pair] = []
-    for b in arms:
-        if b.score != INVERTED_SCORE:
-            continue
-        inner_kw = b.score_kw.get("inner_kw") or {}
-        a = index.get(
-            _key(b.group, b.method, b.method_kw, b.score_kw["inner"], inner_kw)
-        )
-        reason = (
-            None
-            if a
-            else "no arm with the inner score and the same method settings in this group"
-        )
-        pairs.append(_Pair(a, b, "score", a and a.score_label, b.score_label, reason))
-    return pairs
-
-
-def _p_task_pairs(arms: Sequence[_Arm]) -> list[_Pair]:
-    index = _index(arms)
-    pairs: list[_Pair] = []
-    for a in arms:
-        value = a.method_kw.get(P_TASK)
-        if value is None or value == P_TASK_DEFAULT:
-            continue
-        reference = {**a.method_kw, P_TASK: P_TASK_DEFAULT}
-        b = index.get(_key(a.group, a.method, reference, a.score, a.score_kw))
-        reason = (
-            None
-            if b
-            else f"no {P_TASK}={P_TASK_DEFAULT} arm with the same other settings in this group"
-        )
-        pairs.append(_Pair(a, b, P_TASK, str(value), str(P_TASK_DEFAULT), reason))
-    return pairs
-
-
-@cache
-def _round0_settings() -> Mapping[tuple[str, str], Any]:
-    """(method, setting) -> the value round 0 uses; where round 0 runs several values
-    (visited_count's `count`), the first-listed one (`sweep/arms.py`)."""
-    out: dict[tuple[str, str], Any] = {}
-    for arm in arm_space("rung0"):
-        for key, value in arm.method_kw:
-            if key != P_TASK:
-                out.setdefault((arm.method, key), value)
-    return out
-
-
-def _setting_pairs(arms: Sequence[_Arm]) -> list[_Pair]:
-    index = _index(arms)
-    reference_values = _round0_settings()
-    pairs: list[_Pair] = []
-    for a in arms:
-        for key in sorted(a.method_kw):
-            if key == P_TASK:
-                continue
-            if (a.method, key) not in reference_values:
-                raise ValueError(
-                    f"arm {a.label}: setting {key!r} is not one round 0 uses for "
-                    f"method {a.method!r}"
-                )
-            reference = reference_values[a.method, key]
-            if a.method_kw[key] == reference:
-                continue
-            kw = {**a.method_kw, key: reference}
-            b = index.get(_key(a.group, a.method, kw, a.score, a.score_kw))
-            reason = (
-                None
-                if b
-                else f"no {key}={reference} arm with the same other settings in this group"
-            )
-            pairs.append(
-                _Pair(a, b, key, str(a.method_kw[key]), str(reference), reason)
-            )
-    return pairs
-
-
-_PAIRINGS: Final = {
-    "score_vs_random": _random_pairs,
-    "score_vs_inverted": _inverted_pairs,
-    "p_task": _p_task_pairs,
-    "method_setting": _setting_pairs,
-}
-
-
-def _contrast_row(pair: _Pair, family: str, statuses: str) -> Row:
-    present = pair.a or pair.b
-    if present is None:
-        raise ValueError("a contrast pair needs at least one arm")
-    return {
-        "family": family,
-        "group": present.group,
-        "method": present.method,
-        "contrast": pair.contrast,
-        "a_arm": pair.a and pair.a.label,
-        "b_arm": pair.b and pair.b.label,
-        "a_value": pair.a_value,
-        "b_value": pair.b_value,
-        "round": None,
-        "evidence": None,
-        "statuses": statuses,
-        "k": None,
-        "a_n_ok": None,
-        "b_n_ok": None,
-        "a_iqm": None,
-        "a_n_iqm": None,
-        "b_iqm": None,
-        "b_n_iqm": None,
-        "a_aucs_k": None,
-        "b_aucs_k": None,
-        "raw_diff": None,
-        "mean_diff": None,
-        "prob_improvement": None,
-        "p_perm": None,
-        "p_bh": None,
-        "verdict": VERDICT_NOT_TESTED,
-        "claim": False,
-        "reason": pair.reason,
-        "a_status": pair.a and pair.a.status,
-        "b_status": pair.b and pair.b.status,
-    }
-
-
-def _measure(row: Row, a: _Arm, b: _Arm) -> bool:
-    """Fill the comparison of `a` with `b` at one round, in place. Returns whether the pair
-    belongs in the round's BH family (tested, with some non-zero value)."""
-    seeds = {
-        r: min(a.rounds[r]["seeds_ok"], b.rounds[r]["seeds_ok"])
-        for r in a.rounds
-        if r in b.rounds
-    }
-    described = [r for r, k in seeds.items() if k >= 1]
-    if not described:
-        row["reason"] = "no round where both arms have an ok seed"
-        return False
-    tested = [r for r, k in seeds.items() if k >= MIN_SEEDS_VERDICT]
-    round = max(tested or described)
-    k = seeds[round]
-    ra, rb = a.rounds[round], b.rounds[round]
-    xa, xb = list(ra["aucs_ok"][:k]), list(rb["aucs_ok"][:k])
-    # Tested: both sides on the k compared seeds. Not tested: each arm on its own ok seeds.
-    ia = xa if tested else list(ra["aucs_ok"])
-    ib = xb if tested else list(rb["aucs_ok"])
-    row.update(
-        {
-            "round": round,
-            "evidence": EVIDENCE[round],
-            "k": k,
-            "a_n_ok": ra["seeds_ok"],
-            "b_n_ok": rb["seeds_ok"],
-            "a_iqm": iqm(np.asarray(ia)),
-            "a_n_iqm": len(ia),
-            "b_iqm": iqm(np.asarray(ib)),
-            "b_n_iqm": len(ib),
-            "a_aucs_k": xa,
-            "b_aucs_k": xb,
-            "mean_diff": float(np.mean(xa) - np.mean(xb)),
-            "prob_improvement": prob_improvement(xa, xb),
-        }
-    )
-    row["raw_diff"] = row["a_iqm"] - row["b_iqm"]
-    if not tested:
-        row["reason"] = (
-            f"fewer than {MIN_SEEDS_VERDICT} common ok seeds at every round "
-            f"(k = {k} at round {round})"
-        )
-        return False
-    if all(v == 0.0 for v in (*xa, *xb)):
-        row["p_perm"] = 1.0
-        row["verdict"] = VERDICT_NO_SIGNAL
-        return False
-    row["p_perm"] = permutation_p(xa, xb)
-    return True
-
-
-def _adjust(family_rows: Sequence[Row]) -> None:
-    adjusted = bh_adjust([r["p_perm"] for r in family_rows])
-    for row, p_bh in zip(family_rows, adjusted, strict=True):
-        row["p_bh"] = p_bh
-        if p_bh <= BH_Q:
-            # The sign of the tested statistic; it cannot be 0 here (p would be 1).
-            row["verdict"] = VERDICT_BETTER if row["mean_diff"] > 0 else VERDICT_WORSE
-        else:
-            row["verdict"] = VERDICT_NO_DIFFERENCE
-        row["claim"] = is_claim(
-            row["verdict"], evidence=row["evidence"], statuses=row["statuses"]
-        )
-
-
-def contrasts(arm_rounds_rows: Rows, *, family: ContrastFamily) -> list[Row]:
-    """Q4/Q5, one row per pair of arms of one group that differ in exactly one field: `a`
-    against the reference `b` (`mean_diff` and the verdict are a relative to b).
-
-    Pairs, by `family`:
-
-    - ``score_vs_random``: a real score against the `random` score under the same method and
-      method settings (only for methods that have a `random` arm at all);
-    - ``score_vs_inverted``: x against ``inverted(x)``, matched by the inverted arm's
-      `inner` score and `inner_kw`;
-    - ``p_task``: each other value against ``p_task = 0.5``;
-    - ``method_setting``: one other method setting at a time, against the value round 0
-      uses (the first-listed one where round 0 runs several, e.g. `count = neighbour`).
-
-    A pair is compared at the highest round where both arms have at least 3 ok seeds, on the
-    first k = min(ok seeds) ok seeds of each: `p_perm`, `p_bh` and the verdict
-    (``better`` / ``worse`` / ``no clear difference``; ``no signal`` when every value on both
-    sides is 0). One BH family is the tested pairs of one `family`, group and round, without
-    the ``no signal`` pairs. A pair with no such round is ``not tested``: it is described at
-    the highest round where both arms have an ok seed, each arm's IQM over its own ok seeds
-    (`a_n_iqm`, `b_n_iqm`), `prob_improvement` over the first k. A pair whose partner arm
-    does not exist is listed as ``not tested`` with the `reason`.
-
-    `claim` is True only for a ``better``/``worse`` verdict at the final round under
-    authoritative statuses. Arms are not filtered by status: a pruned arm's ok seeds count.
-    """
-    if family not in _PAIRINGS:
-        raise ValueError(f"family must be one of {sorted(_PAIRINGS)}, got {family!r}")
-    statuses = _arm_statuses(arm_rounds_rows)
-    families: dict[tuple[str, int], list[Row]] = {}
-    out: list[Row] = []
-    for pair in _PAIRINGS[family](_arms(arm_rounds_rows)):
-        row = _contrast_row(pair, family, statuses)
-        out.append(row)
-        if pair.a and pair.b and _measure(row, pair.a, pair.b):
-            families.setdefault((row["group"], row["round"]), []).append(row)
-    for family_rows in families.values():
-        _adjust(family_rows)
-    out.sort(key=lambda r: (r["group"], r["a_arm"] or "", r["b_arm"] or ""))
     return out
 
 
@@ -1045,144 +658,11 @@ def pruning_audit(arm_rounds_rows: Rows) -> list[Row]:
     - `uniform_sd_final`: the sample standard deviation (ddof = 1) of `uniform`'s
       `uniform_n_final` ok AUCs at the final round; None below 2.
     """
-    statuses = _arm_statuses(arm_rounds_rows)
+    statuses = arm_statuses(arm_rounds_rows)
     groups: dict[str, list[Mapping[str, Any]]] = {}
     for row in arm_rounds_rows:
         groups.setdefault(row["group"], []).append(row)
     return [_audit_row(group, groups[group], statuses) for group in sorted(groups)]
-
-
-# --- Q9: cost -----------------------------------------------------------------------------------
-
-_ENV_STEP_FIELDS: Final = (
-    "env_steps_total",
-    "env_steps_train",
-    "env_steps_walk",
-    "env_steps_screen",
-    "env_steps_scout",
-)
-
-
-def _latest(
-    progress: Sequence[tuple[int, str, float | None]], key: str
-) -> tuple[int, float] | None:
-    """(step, value) of the key's last non-null value."""
-    found = [
-        (step, value) for step, k, value in progress if k == key and value is not None
-    ]
-    return max(found) if found else None
-
-
-def _spend(
-    progress: Sequence[tuple[int, str, float | None]],
-) -> tuple[float | None, int | None, str | None]:
-    """(sweep spend without calibration, the step it was logged at, why there is none)."""
-    spent, calibration = (
-        _latest(progress, SPEND_KEY),
-        _latest(progress, CALIBRATION_KEY),
-    )
-    if spent is None or calibration is None:
-        missing = [
-            key
-            for key, found in ((SPEND_KEY, spent), (CALIBRATION_KEY, calibration))
-            if found is None
-        ]
-        return None, None, f"no {' or '.join(missing)} in sweep_progress"
-    return spent[1] - calibration[1], spent[0], None
-
-
-def _total(runs: Sequence[RunRecord], field: str) -> float:
-    return float(sum(v for r in runs if (v := getattr(r, field)) is not None))
-
-
-def _cost_rows(
-    kind: str,
-    cells: Mapping[str, Sequence[RunRecord]],
-    snapshot: Mapping[str, Any],
-    progress: Sequence[tuple[int, str, float | None]],
-) -> list[Row]:
-    spend, step, note = _spend(progress)
-    total_s = sum(_total(runs, "wall_s") for runs in cells.values())
-    out: list[Row] = []
-    for key in sorted(cells):
-        runs = cells[key]
-        worker_s = _total(runs, "wall_s")
-        share = worker_s / total_s if total_s > 0 else None
-        speeds = [r.steps_per_s for r in runs if r.steps_per_s is not None]
-        out.append(
-            {
-                "kind": kind,
-                "key": key,
-                "n_runs": len(runs),
-                "n_runs_timed": sum(r.wall_s is not None for r in runs),
-                "worker_s": worker_s,
-                "worker_share": share,
-                "attributed_usd": None
-                if share is None or spend is None
-                else share * spend,
-                "usd_basis": USD_BASIS,
-                "usd_note": note,
-                "sweep_spend_usd": spend,
-                "spend_step": step,
-                "spend_as_of": snapshot["taken_at"],
-                "sweep_finished": bool(snapshot["sweep_finished"]),
-                **{field: _total(runs, field) for field in _ENV_STEP_FIELDS},
-                "steps_per_s_median": float(statistics.median(speeds))
-                if speeds
-                else None,
-                "n_steps_per_s": len(speeds),
-            }
-        )
-    return out
-
-
-def cost(
-    runs: Sequence[RunRecord],
-    snapshot: Mapping[str, Any],
-    progress: Sequence[tuple[int, str, float | None]],
-) -> list[Row]:
-    """Q9, three kinds of row (`kind`), over the sweep runs of every round together:
-
-    - ``method`` and ``score`` (`key`: the method, or the score name, `-` for none):
-      `worker_s`, the sum of the runs' wall time; `worker_share` of all timed worker-seconds;
-      `attributed_usd` = share x `sweep_spend_usd`, the last `spent_usd` minus the last
-      `calibration_usd` in `progress` (`store.read_progress` rows), logged at `spend_step`.
-      It is `USD_BASIS`: approximate, because a run without a wall time (`n_runs` minus
-      `n_runs_timed`: failed or still running) is not counted and idle workers are spread
-      pro rata. None with `usd_note` when the spend is not in the database. Also the
-      env-step split sums and the median `perf/steps_per_s` over `n_steps_per_s` runs.
-      `spend_as_of` / `sweep_finished` come from `snapshot` (`store.read_snapshot`).
-    - ``not_ok``: the runs that are not ok, counted by `status`, `error` and
-      `status_source`. Errors exist only for statuses that came from the sweep's state.
-    """
-    sweep = [r for r in runs if r.kind == "sweep"]
-    by_method: dict[str, list[RunRecord]] = {}
-    by_score: dict[str, list[RunRecord]] = {}
-    not_ok = Counter[tuple[str, str | None, str]]()
-    for r in sweep:
-        if r.method is None:
-            raise ValueError(f"sweep run {r.wandb_id} has no method")
-        by_method.setdefault(r.method, []).append(r)
-        by_score.setdefault(r.score or "-", []).append(r)
-        if r.status != "ok":
-            not_ok[r.status, r.error, r.status_source] += 1
-    failures: list[Row] = [
-        {
-            "kind": "not_ok",
-            "status": status,
-            "error": error,
-            "status_source": source,
-            "n_runs": n,
-        }
-        for (status, error, source), n in sorted(
-            not_ok.items(), key=lambda item: (item[0][0], item[0][1] or "", item[0][2])
-        )
-    ]
-    return [
-        *_cost_rows("method", by_method, snapshot, progress),
-        *_cost_rows("score", by_score, snapshot, progress),
-        *failures,
-    ]
 
 
 # --- funnel and metric agreement ----------------------------------------------------------------
