@@ -876,3 +876,26 @@ def test_a_failure_midway_through_analyse_keeps_the_previous_tables(
     assert len(calls) == 5  # four tables were rewritten before the failure
     assert read_result_tables(conn) == before
     assert before["analysis_meta"][0]["taken_at"] == "2026-11-27T10:00:00Z"
+
+
+# --- final-review fix wave, theme B -------------------------------------------------------------
+
+
+def test_overall_ci_of_the_config_that_is_best_everywhere_is_exactly_one():
+    """The best arm is its group's 1 by definition: its resample and the best anchor's are
+    the same draw, never two independent ones."""
+    runs = [
+        *uniform_runs([0.1, 0.3, 0.2, 0.25, 0.15]),
+        *walk_runs("rnd", [0.5, 0.9, 0.7, 0.6, 0.95]),
+        *walk_runs("random", [0.2, 0.5, 0.3, 0.4, 0.45]),
+        *uniform_runs([0.0, 0.2, 0.1], task="maze_trap"),
+        *walk_runs("rnd", [0.3, 0.8, 0.5], task="maze_trap"),
+        *walk_runs("random", [0.1, 0.4, 0.2], task="maze_trap"),
+    ]
+    board, rows = final_board(runs, state_of(runs))
+    table = overall(board, rows)
+    best = one_row(table, config="walk[p_task=0.5]/rnd")
+    assert best["iqm_normalised"] == 1.0
+    assert (best["ci_low"], best["ci_high"]) == (1.0, 1.0)
+    middle = one_row(table, config="walk[p_task=0.5]/random")
+    assert middle["ci_low"] < middle["iqm_normalised"] < middle["ci_high"]

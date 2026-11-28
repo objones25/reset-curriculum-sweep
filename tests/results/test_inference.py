@@ -456,3 +456,55 @@ def test_importing_inference_does_not_import_scipy():
         [sys.executable, "-c", code], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
+
+
+# --- final-review fix wave, theme B -------------------------------------------------------------
+
+_NOISY = {
+    "g1": ([0.1, 0.3, 0.2, 0.6, 0.4], [0.5, 0.9, 0.7, 0.6, 0.95]),
+    "g2": ([0.0, 0.2, 0.1], [0.3, 0.8, 0.5]),
+    "g3": ([0.4, 0.1, 0.3, 0.2], [0.6, 0.5, 0.9, 0.7]),
+}
+
+
+def test_an_arm_that_is_best_in_every_group_has_a_ci_of_exactly_one() -> None:
+    """The arm is one arm: its resample is the best anchor's resample, so every normalised
+    value is (high - low) / (high - low)."""
+    groups = {
+        k: GroupSample(arm=best, uniform=uniform, best=best, arm_role="best")
+        for k, (uniform, best) in _NOISY.items()
+    }
+    assert hierarchical_bootstrap_ci(groups) == (1.0, 1.0)
+
+
+def test_an_arm_that_is_uniform_in_every_group_has_a_ci_of_exactly_zero() -> None:
+    groups = {
+        k: GroupSample(arm=uniform, uniform=uniform, best=best, arm_role="uniform")
+        for k, (uniform, best) in _NOISY.items()
+    }
+    assert hierarchical_bootstrap_ci(groups) == (0.0, 0.0)
+
+
+def test_a_distinct_arm_with_the_best_arms_values_is_still_resampled_on_its_own() -> (
+    None
+):
+    """Sharing a resample is for one arm in two roles, not for two arms with equal scores."""
+    groups = {
+        k: GroupSample(arm=list(best), uniform=uniform, best=best)
+        for k, (uniform, best) in _NOISY.items()
+    }
+    low, high = hierarchical_bootstrap_ci(groups)
+    assert low < 1.0 < high
+
+
+def test_an_arm_role_must_match_the_anchor_it_names() -> None:
+    wrong = {
+        "g": GroupSample(
+            arm=[0.5, 0.6], uniform=[0.0, 0.1], best=[0.9, 1.0], arm_role="best"
+        )
+    }
+    with pytest.raises(ValueError, match="arm_role"):
+        hierarchical_bootstrap_ci(wrong)
+    unknown = {"g": GroupSample(arm=[0.9], uniform=[0.0], best=[0.9], arm_role="top")}  # pyright: ignore[reportArgumentType] # the bad value under test
+    with pytest.raises(ValueError, match="arm_role"):
+        hierarchical_bootstrap_ci(unknown)

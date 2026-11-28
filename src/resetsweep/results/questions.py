@@ -221,10 +221,20 @@ def _overall_row(
     for row in scaled:
         group = board[row["group"]]
         (uniform,) = [r for r in group if r["method"] == ANCHOR_METHOD]
+        best = min(group, key=lambda r: r["rank"])
+        # One arm, one resample: the row's arm may be the group's best arm or `uniform`.
+        role = (
+            "best"
+            if row["arm"] == best["arm"]
+            else "uniform"
+            if row["arm"] == uniform["arm"]
+            else None
+        )
         samples[row["group"]] = GroupSample(
             arm=row["aucs_iqm"],
             uniform=uniform["aucs_iqm"],
-            best=min(group, key=lambda r: r["rank"])["aucs_iqm"],
+            best=best["aucs_iqm"],
+            arm_role=role,
         )
     method = arms[0]["method"]
     ci_low, ci_high, ci_note = _normalised_ci(
@@ -291,7 +301,9 @@ def overall(
     `iqm_normalised` is the IQM over the `n_groups_scaled` groups where the config has a
     normalised score (anchored and scaled groups only; listed in `groups_scaled`), with
     `ci_low`/`ci_high` from `inference.hierarchical_bootstrap_ci` (2,000 resamples, seed 0)
-    when there are at least two such groups. The interval is reported exactly as computed;
+    when there are at least two such groups. Where the config is the group's best arm its
+    resample is the best anchor's (`GroupSample.arm_role`), so a config that is best in every
+    scaled group has the interval (1.0, 1.0): that is the scale's definition, not a result. The interval is reported exactly as computed;
     `ci_note` says when it is wider than 1.0, when groups with one seed per arm add no
     seed-to-seed uncertainty to it, or why there is none.
     """

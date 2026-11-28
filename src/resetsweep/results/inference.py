@@ -12,6 +12,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import combinations
+from typing import Literal
 
 import numpy as np
 
@@ -21,6 +22,7 @@ _MAX_SPLITS = 20_000
 _TIE_TOL = 1e-12
 _REJECT_RTOL = 1e-9
 _FIELDS = ("arm", "uniform", "best")
+_ANCHOR_ROLES = ("uniform", "best")
 
 
 class BootstrapUndefined(ValueError):
@@ -29,11 +31,17 @@ class BootstrapUndefined(ValueError):
 
 @dataclass(frozen=True)
 class GroupSample:
-    """Final scores of one group (task / rung) for an arm and for the two normalisation anchors."""
+    """Final scores of one group (task / rung) for an arm and for the two normalisation anchors.
+
+    `arm_role` says when the arm *is* one of the anchors: ``"best"`` (the row's arm is the
+    group's best arm) or ``"uniform"``; None for any other arm. One arm has one set of seeds,
+    so `hierarchical_bootstrap_ci` then draws one resample for it and uses it in both roles.
+    Equal values do not make two arms one: only this field does."""
 
     arm: Sequence[float]
     uniform: Sequence[float]
     best: Sequence[float]
+    arm_role: Literal["uniform", "best"] | None = None
 
 
 def permutation_p(a: Sequence[float], b: Sequence[float]) -> float:
@@ -150,18 +158,35 @@ def hierarchical_bootstrap_ci(
     """Percentile CI of `stat` over groups' normalised arm scores, resampling hierarchically.
 
     Each resample (1) resamples seeds within the arm, uniform and best samples of every group,
-    (2) normalises IQM(arm) between IQM(uniform) and IQM(best), skipping (and counting) groups
+    one draw per distinct arm: a group whose `arm_role` names an anchor reuses that anchor's
+    draw for the arm (so an arm that is the best everywhere is exactly 1, and `uniform`
+    exactly 0, in every resample), (2) normalises IQM(arm) between IQM(uniform) and IQM(best), skipping (and counting) groups
     where those two are equal in that resample, (3) resamples the remaining groups with
     replacement and (4) applies `stat`. A resample where every group was skipped has no value and
     is left out of the percentiles.
 
     Raises `BootstrapUndefined` (a `ValueError`) if more than half of all
     ``n_boot * n_groups`` group-resamples were skipped, since the interval would then describe
-    only the lucky resamples.
+    only the lucky resamples. Raises `ValueError` for an `arm_role` that is not ``"uniform"``,
+    ``"best"`` or None, or whose anchor's scores are not the arm's.
     """
     _check_boot_args(n_boot, alpha)
     if not groups:
         raise ValueError("empty groups")
+    for k, g in groups.items():
+        if g.arm_role is None:
+            continue
+        if g.arm_role not in _ANCHOR_ROLES:
+            raise ValueError(
+                f"group {k!r}: arm_role must be one of {_ANCHOR_ROLES} or None, "
+                f"got {g.arm_role!r}"
+            )
+        if list(g.arm) != list(getattr(g, g.arm_role)):
+            raise ValueError(
+                f"group {k!r}: arm_role is {g.arm_role!r} but the arm's scores are not "
+                f"the {g.arm_role} sample's"
+            )
+    roles = [g.arm_role for g in groups.values()]
     samples = [
         tuple(
             _as_scores(getattr(g, f), what=f"{f} scores for group {k!r}")
@@ -174,10 +199,16 @@ def hierarchical_bootstrap_ci(
     skipped = 0
     for _ in range(n_boot):
         normed: list[float] = []
-        for arm, uniform, best in samples:
+        for (arm, uniform, best), role in zip(samples, roles, strict=True):
             low = iqm(uniform[rng.integers(uniform.size, size=uniform.size)])
             high = iqm(best[rng.integers(best.size, size=best.size)])
+            # Drawn even when it is not used, so a role in one group does not shift the
+            # random stream of the groups after it.
             arm_iqm = iqm(arm[rng.integers(arm.size, size=arm.size)])
+            if role == "uniform":
+                arm_iqm = low
+            elif role == "best":
+                arm_iqm = high
             if low == high:
                 skipped += 1
                 continue
