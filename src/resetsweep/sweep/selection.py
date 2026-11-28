@@ -1,4 +1,5 @@
-"""The promotion rule (spec 4.3): pure, no I/O, no arm index.
+"""The promotion rule (spec 4.3) and the pruning intervals (spec 4.4): pure, no I/O, no arm
+index.
 
 - **Score.** `mean_score` is `math.fsum` over an arm's ok AUCs sorted by seed, divided by their
   count, so it is the same float whatever order the results arrived in.
@@ -24,12 +25,25 @@
 - **Monotone.** The rule reads only (bucket, priority, method, score family, duplicate class),
   so raising an arm's score can only keep a promoted arm promoted, and lowering it can only
   keep a cut arm cut.
+
+Pruning (`dominated`, spec 4.4):
+
+- **Interval.** `sd² = (prior_dof·prior_sd² + (n−1)·s²) / (prior_dof + n − 1)`, with `s² = 0`
+  for one value, and the bounds are `mean ∓ beta·sd/√n`. The sd uses no other arm's data, so
+  adding arms never narrows an interval.
+- **Common seeds.** Every key is compared on one seed set (one checkpoint's participants);
+  a key with another seed set is a `ValueError`. Values are read in seed order.
+- **Minimum seeds.** With fewer than `min_seeds` seeds there is no leader and nothing is
+  pruned, so a single lucky seed cannot remove anyone.
+- **Leader and prune.** The leader has the highest lower bound (ties: the smallest key, which
+  changes nothing, since only the bound prunes). An unprotected key is pruned when its upper
+  bound is below the leader's lower bound. Protected keys can lead but are never pruned.
 """
 
 import hashlib
 import json
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -141,6 +155,70 @@ def select(
         uncovered_methods=tuple(uncovered_methods),
         uncovered_families=tuple(uncovered_families),
     )
+
+
+def shrunk_sd(values: Sequence[float], *, prior_sd: float, prior_dof: float) -> float:
+    """The sd with a fixed prior (module docstring); `s²` is the sample variance."""
+    _check_prior(prior_sd=prior_sd, prior_dof=prior_dof)
+    mean = mean_score(dict(enumerate(values)))
+    n = len(values)
+    s2 = math.fsum((v - mean) ** 2 for v in values) / (n - 1) if n > 1 else 0.0
+    return math.sqrt((prior_dof * prior_sd**2 + (n - 1) * s2) / (prior_dof + n - 1))
+
+
+def interval(
+    values: Sequence[float], *, beta: float, prior_sd: float, prior_dof: float
+) -> tuple[float, float]:
+    """(lcb, ucb) = mean ∓ beta · shrunk_sd / √n."""
+    if not (math.isfinite(beta) and beta > 0):
+        raise ValueError(f"beta must be finite and > 0, got {beta!r}")
+    mean = mean_score(dict(enumerate(values)))
+    half = beta * shrunk_sd(values, prior_sd=prior_sd, prior_dof=prior_dof)
+    half /= math.sqrt(len(values))
+    return mean - half, mean + half
+
+
+def dominated(
+    values_by_key: Mapping[str, Mapping[int, float]],
+    *,
+    protected: Collection[str],
+    min_seeds: int,
+    beta: float,
+    prior_sd: float,
+    prior_dof: float,
+) -> tuple[frozenset[str], str | None]:
+    """(keys to prune, the leader's key or None) for one checkpoint (module docstring).
+    `values_by_key` maps each key to its values by base seed; every key has the same seeds."""
+    if isinstance(min_seeds, bool) or not isinstance(min_seeds, int) or min_seeds < 1:
+        raise ValueError(f"min_seeds must be an int >= 1, got {min_seeds!r}")
+    seed_sets = {k: frozenset(v) for k, v in values_by_key.items()}
+    if len(set(seed_sets.values())) > 1:
+        detail = {k: sorted(s) for k, s in sorted(seed_sets.items())}
+        raise ValueError(f"every key must have the common seed set; got {detail}")
+    bounds = {
+        k: interval(
+            [v[s] for s in sorted(v)], beta=beta, prior_sd=prior_sd, prior_dof=prior_dof
+        )
+        for k, v in values_by_key.items()
+    }
+    seeds = next(iter(seed_sets.values()), frozenset())
+    if len(seeds) < min_seeds:
+        return frozenset(), None
+    leader = min(bounds, key=lambda k: (-bounds[k][0], k))
+    best_lcb = bounds[leader][0]
+    pruned = frozenset(
+        k for k, (_, ucb) in bounds.items() if k not in protected and ucb < best_lcb
+    )
+    if leader in pruned:
+        raise AssertionError(f"leader {leader!r} pruned against its own bound")
+    return pruned, leader
+
+
+def _check_prior(*, prior_sd: float, prior_dof: float) -> None:
+    if not (math.isfinite(prior_sd) and prior_sd > 0):
+        raise ValueError(f"prior_sd must be finite and > 0, got {prior_sd!r}")
+    if not (math.isfinite(prior_dof) and prior_dof > 0):
+        raise ValueError(f"prior_dof must be finite and > 0, got {prior_dof!r}")
 
 
 def _check_tie_seed(tie_seed: int) -> None:

@@ -1,8 +1,11 @@
 """The promotion rule (spec 4.3, 4.11 G1 and G4): buckets, per-arm seeded priorities, the four
-outcomes of a cut, and stratified coverage within the quota."""
+outcomes of a cut, and stratified coverage within the quota. Pruning intervals (spec 4.4): a
+fixed-prior shrunk sd, a minimum seed count on both sides, and protected arms."""
 
 import math
+import random
 from collections import Counter
+from collections.abc import Collection
 from dataclasses import replace
 
 import pytest
@@ -16,9 +19,12 @@ from resetsweep.sweep.selection import (
     Selection,
     bucket_of,
     decision_rng,
+    dominated,
+    interval,
     mean_score,
     priority,
     select,
+    shrunk_sd,
 )
 
 
@@ -407,3 +413,141 @@ def test_rejects_a_bad_tie_tol_or_tie_seed_even_with_room_for_everyone():
     for tie_seed in (-1, 1.5, True):
         with pytest.raises(ValueError, match="tie_seed"):
             select(cands, tie_tol=0.005, tie_seed=tie_seed, **common)  # pyright: ignore[reportArgumentType] # ill-typed on purpose
+
+
+# --- Pruning intervals (spec 4.4) ---
+
+_PRUNE = {"min_seeds": 2, "beta": 2.0, "prior_sd": 0.20, "prior_dof": 2.0}
+
+
+def _dom(
+    values: dict[str, list[float]], protected: Collection[str] = ()
+) -> tuple[frozenset[str], str | None]:
+    by_seed = {k: dict(enumerate(v)) for k, v in values.items()}
+    return dominated(by_seed, protected=protected, **_PRUNE)
+
+
+def _equal_lengths(max_keys: int) -> st.SearchStrategy[dict[str, list[float]]]:
+    return st.integers(1, 5).flatmap(
+        lambda n: st.dictionaries(
+            st.text("abcdef", min_size=1, max_size=3),
+            st.lists(st.floats(0.0, 1.0), min_size=n, max_size=n),
+            min_size=2,
+            max_size=max_keys,
+        )
+    )
+
+
+def test_shrunk_sd_hand_computed():
+    # sqrt(2 * 0.04 / 3)
+    assert shrunk_sd([0.0, 0.0], prior_sd=0.20, prior_dof=2.0) == pytest.approx(
+        0.1632993, abs=1e-6
+    )
+    assert shrunk_sd([0.3], prior_sd=0.20, prior_dof=2.0) == pytest.approx(0.20)
+    # sqrt((0.08 + 0.5) / 3)
+    assert shrunk_sd([0.0, 1.0], prior_sd=0.20, prior_dof=2.0) == pytest.approx(
+        0.4396969, abs=1e-6
+    )
+
+
+def test_interval_hand_computed():
+    lo, hi = interval([0.9, 0.9], beta=2.0, prior_sd=0.20, prior_dof=2.0)
+    assert (lo, hi) == (
+        pytest.approx(0.6690599, abs=1e-6),
+        pytest.approx(1.1309401, abs=1e-6),
+    )
+
+
+def test_clear_leader_with_two_seeds_prunes_a_zero_arm_with_two_seeds():
+    assert _dom({"lead": [0.9, 0.9], "zero": [0.0, 0.0], "mid": [0.5, 0.5]}) == (
+        frozenset({"zero"}),
+        "lead",
+    )
+
+
+def test_weak_leader_does_not_prune():
+    assert _dom({"lead": [0.32, 0.32], "zero": [0.0, 0.0]})[0] == frozenset()
+
+
+@settings(max_examples=100, deadline=None, derandomize=True)
+@given(st.integers(2, 100), st.floats(0.0, 1.0, exclude_min=True))
+def test_lucky_seed_prunes_nothing(m: int, x: float):  # W2 section 3.2
+    values = {"lead": [x], **{f"z{i}": [0.0] for i in range(m - 1)}}
+    assert _dom(values) == (frozenset(), None)
+
+
+@settings(max_examples=100, deadline=None, derandomize=True)
+@given(_equal_lengths(12))
+def test_pruned_arms_and_their_leader_have_the_minimum_seeds(
+    values: dict[str, list[float]],
+):
+    pruned, leader = _dom(values)
+    n = len(next(iter(values.values())))
+    if n < 2:
+        assert (pruned, leader) == (frozenset(), None)  # nobody has the minimum seeds
+    else:
+        assert not pruned or (leader is not None and leader not in pruned)
+
+
+@settings(max_examples=50, deadline=None, derandomize=True)
+@given(_equal_lengths(8), st.integers(1, 40))
+def test_adding_zero_arms_never_prunes_more_of_the_others(
+    values: dict[str, list[float]], extra: int
+):  # the prior does not shrink
+    n = len(next(iter(values.values())))
+    more = {**values, **{f"zero{i}": [0.0] * n for i in range(extra)}}
+    assert _dom(more)[0] & set(values) == _dom(values)[0]
+
+
+def test_keys_with_different_seed_sets_are_an_error():  # comparisons are on common seeds
+    with pytest.raises(ValueError, match="common"):
+        _dom({"a": [0.1, 0.2], "b": [0.3]})
+    with pytest.raises(ValueError, match="common"):
+        dominated(
+            {"a": {0: 0.1, 1: 0.2}, "b": {0: 0.3, 7: 0.4}}, protected=(), **_PRUNE
+        )
+
+
+def test_insertion_order_of_the_seeds_changes_nothing():  # G1
+    a = dominated(
+        {"lead": {0: 0.1, 1: 0.2, 2: 0.3}, "z": {0: 0.0, 1: 0.0, 2: 0.0}},
+        protected=(),
+        **_PRUNE,
+    )
+    b = dominated(
+        {"lead": {2: 0.3, 1: 0.2, 0: 0.1}, "z": {2: 0.0, 1: 0.0, 0: 0.0}},
+        protected=(),
+        **_PRUNE,
+    )
+    assert a == b
+
+
+@settings(max_examples=100, deadline=None, derandomize=True)
+@given(_equal_lengths(8), st.randoms(use_true_random=False))
+def test_dominated_ignores_key_and_seed_insertion_order(
+    values: dict[str, list[float]], rnd: random.Random
+):  # G1: shuffle both the keys and, per key, the seeds
+    seeds = [100 + 7 * i for i in range(len(next(iter(values.values()))))]
+    by_seed = {k: dict(zip(seeds, v, strict=True)) for k, v in values.items()}
+    keys = list(by_seed)
+    rnd.shuffle(keys)
+    shuffled: dict[str, dict[int, float]] = {}
+    for k in keys:
+        order = list(by_seed[k])
+        rnd.shuffle(order)
+        shuffled[k] = {s: by_seed[k][s] for s in order}
+    protected = set(keys[:1])
+    assert dominated(shuffled, protected=protected, **_PRUNE) == dominated(
+        by_seed, protected=protected, **_PRUNE
+    )
+
+
+def test_protected_arms_can_lead_and_are_never_pruned():
+    assert (
+        _dom({"uniform": [0.0, 0.0], "a": [0.9, 0.9]}, protected={"uniform"})[0]
+        == frozenset()
+    )
+    assert _dom({"uniform": [0.9, 0.9], "a": [0.0, 0.0]}, protected={"uniform"}) == (
+        frozenset({"a"}),
+        "uniform",
+    )
