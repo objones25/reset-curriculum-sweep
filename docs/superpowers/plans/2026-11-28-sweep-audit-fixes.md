@@ -28,7 +28,7 @@
   - `eta = 3`, `beta = 2.0`, `prior_sd = 0.20`, `prior_dof = 2.0`, `min_seeds_prune = 2`.
   - `tie_tol = 0.005`, `tie_share = 0.5`. Stratified coverage stays within the quota: no extension, and the ladder keeps `ceil(n / eta)`. A group has at most 8 non-protected methods and 10 score families (family = `arm.score` or `"none"`).
   - Pruning runs only at rung ≥ 1 and at rung checkpoints (spec §4.4); the storm check runs at every checkpoint, on the slot it completes (spec §4.5); an arm becomes `failed` only at the rung's last checkpoint.
-  - `RETRIES = 1`, `INFRA_RETRIES = 2`, `storm_share = 0.25`, `storm_min_results = 8`.
+  - `RETRIES = 1`, `INFRA_RETRIES = 2`, `storm_share = 0.25`, `storm_min_failures = 3`, `storm_min_results = 8`: a checkpoint halts the group when at least 8 arms have a result on its slot and at least `max(3, ceil(0.25 n))` of them had a training failure there.
   - Rank `beta = 1.0`. Plan, promotion and refresh interval `2.0` episode lengths. Exploratory replacement `0.1`. A `buffer_scored` slot is eligible for replacement after 3 fresh outcomes, whatever its trust.
   - `phased`: 4 trajectories. Gate: success `0.02`, rise `0.02`. Confirmation: 8 paired seeds.
 - **Randomness.** Every draw comes from a seeded generator, and the seed is stored with the result it produced. No decision may read an arm's index, its position in a list, or the order of its name. A tie priority is drawn per arm, `decision_rng(tie_seed, group, rung, arm_key)`, never from a position among the other candidates. Means are `math.fsum` over values sorted by base seed.
@@ -556,6 +556,7 @@ Spec §4.2, §4.3, §4.8, §4.9, §4.11 (G2).
       tie_tol: float = 0.005
       tie_share: float = 0.5
       storm_share: float = 0.25
+      storm_min_failures: int = 3
       storm_min_results: int = 8
       tie_seed: int                                    # required: no default
 
@@ -851,15 +852,16 @@ Spec §4.4, §4.5, §4.11 (G1).
   def test_jobs_of_a_halted_group_are_not_live():
       s, job = _halt_with_a_job_in_flight(); assert s.is_live(job) is False
 
-  @pytest.mark.parametrize("n_arms, halts", [(7, False), (8, True)])
-  def test_storm_needs_eight_arms_with_a_result(n_arms, halts):              # ruling R-C, re-review item 5
-      # n_arms arms in all (the two anchors included) finish slot 0; 3 ordinary ones had a training failure there.
-      # 3 / 7 and 3 / 8 are both above 25%, so only the count of 8 arms decides.
-      s = _new(None, _arms_of("pendulum_sparse", n_ordinary=n_arms - 2)); _finish_slot0(s, n_fail=3)
+  @pytest.mark.parametrize("n_arms, n_fail, halts", [(7, 3, False), (8, 2, False), (8, 3, True), (20, 4, False), (20, 5, True)])
+  def test_storm_threshold(n_arms, n_fail, halts):                         # rulings R-C and R-D
+      # n_arms arms in all (the two anchors included) finish slot 0; n_fail ordinary ones had a training failure there.
+      # Halt at max(3, ceil(0.25 n)) among at least 8: 3 of 8, 5 of 20; 7 arms never halt.
+      s = _new(None, _arms_of("pendulum_sparse", n_ordinary=n_arms - 2)); _finish_slot0(s, n_fail=n_fail)
       assert (s.halted_groups() == [("pendulum_sparse", ())]) is halts
 
   def test_failures_on_different_slots_do_not_add_up(tmp_path):              # ruling R-C: per slot, not cumulative
-      # 12 ordinary arms; 2 fail on slot 0 and 2 others on slot 1: 2 / 14 per slot, 4 / 14 over the rung
+      # 12 ordinary arms; 2 fail on slot 0 and 2 others on slot 1: 2 per slot, below max(3, ceil(3.5)) = 4;
+      # 4 over the rung, which a cumulative count would halt on
       s = _new(None, _arms_of("pendulum_sparse", n_ordinary=12)); _run_rung0(s, fail_on={0: 2, 1: 2})
       assert s.halted_groups() == []
 
@@ -905,7 +907,7 @@ Spec §4.4, §4.5, §4.11 (G1).
   - **Seed slots.** A slot is finished when it has an ok result, or `RETRIES + 1` evidence failures, or one `non_finite` failure, or `INFRA_RETRIES + 1` infrastructure failures. After a `training` failure the next attempt is `seed + 1000 × (training attempts so far)`; after an infrastructure failure it is the same seed again (ruling R-B). `killed` results are stored and never counted.
   - **Attempts in the log.** `Job` gains `attempt: int = 0` (the reissues of its (arm, seed) so far). The scheduler writes it into each `results.jsonl` line next to the `RunResult` fields, and keys its records by (arm_id, seed, attempt): a failed and an ok result on one seed are two records. `report` matches a result to the running job by (arm_id, seed), as now (only one attempt of a seed runs at a time); `_check_duplicate` compares with the latest recorded attempt of that key; `_replay_results` reads `attempt`. `RunResult` itself does not change.
   - **After each result for a live arm at its current rung:** nothing is decided on arrival. For each checkpoint `k = 1 .. seeds_per_rung[rung]` of the (group, rung) not yet done whose condition now holds (every live protected arm of the group at the rung has finished all its slots; every other live arm has finished slots `0 .. k-1`; a slot is finished when it has an ok result or no attempt left), in increasing `k`: (a) the storm check on slot `k − 1` alone; (b) at `k = seeds_per_rung[rung]`, every live arm with no ok result at the rung becomes `failed`, one `fail` decision each, and a `uniform` with none halts the group (`anchor_failed`); (c) at rung ≥ 1 and `k >= min_seeds_prune`, `dominated(...)` over the live arms that have an ok result on the slot's own seed (not a training retry) in each of slots `0 .. k-1`, with `{seed % 1000: auc}` of those slots only, and one `prune` decision if it prunes anything, whose candidates are the checkpoint's participants with `n_ok = k` and `score` the mean on those `k` slots (what was compared, not what has arrived since); then mark `(group, rung, k)` done. A result for an arm that is not live is stored and nothing else happens. Nothing else calls `dominated`: the data a checkpoint reads are complete when it runs, so the pruned set does not depend on arrival order (spec §4.4).
-  - **Storm.** At checkpoint `k`, among the group's arms that have a result on slot `k − 1`: halt when at least `storm_min_results` of them have one and the share with a `training` or `non_finite` failure on that slot reaches `storm_share` (spec §4.5, ruling R-C).
+  - **Storm.** At checkpoint `k`, let `n` be the number of the group's arms with a result on slot `k − 1`: halt when `n >= storm_min_results` and the arms with a `training` or `non_finite` failure on that slot number at least `max(storm_min_failures, ceil(storm_share × n))` (spec §4.5, rulings R-C and R-D).
   - **Halt.** Every live arm of the group becomes `halted`; one `halt` decision lists them. An arm that had already failed keeps `failed` and its own record, so each stopped arm has one reason. `_ready_promotions` treats a halted group as closed at every rung. `_is_live` is false for halted arms.
   - **Anchor.** Step (b) above: at the rung's last checkpoint, a `uniform` arm with no ok result halts the group with cause `anchor_failed`, instead of promoting.
   - `report.py` stops calling `anchorless_groups`; a group without a `uniform` row cannot be ranked now, so the `anchored` branch (`:417-427`, `:448`) goes.
@@ -1090,9 +1092,10 @@ Spec §4.3, §4.8, §4.9, §4.10, §4.11 (G1–G4). This task is tests over task
   def isolated_failures(rate: float, seed: int, *, kind: FailureKind = "training") -> FailFn
       # `kind` on each attempt independently with probability `rate`, drawn from
       # decision_rng(seed, arm_key(arm), run_seed, attempt)
-  def failure_storm(share: float, seed: int) -> FailFn
-      # "training" on every attempt of a `share` of the non-protected arms, chosen by decision_rng(seed, arm_key(arm));
-      # protected arms never fail
+  def failure_storm(share: float, seed: int, arms: Sequence[Arm]) -> FailFn
+      # "training" on every attempt of exactly ceil(share * n) of the n non-protected `arms`: those with the lowest
+      # decision_rng(seed, arm_key(arm)) draw, so the storm always reaches the halt threshold (10 of 24 at 0.4,
+      # against max(3, ceil(0.25 * 26)) = 7). Protected arms never fail
   def jobs_and_steps(s: Scheduler) -> tuple[int, int]          # results not "killed", and the sum of their budgets
   def planned_jobs_and_steps(arms: list[Arm]) -> tuple[float, float]
       # from project_ladder(arms, eta=3, n_rungs=3): sum over rungs of totals()[r] * seeds_per_rung[r] (* BUDGETS[r])
@@ -1142,7 +1145,7 @@ Spec §4.3, §4.8, §4.9, §4.10, §4.11 (G1–G4). This task is tests over task
       doomed = next(a for a in arms if a.method == "walk")
       fail = {"none": lambda a, s, n: None, "isolated": isolated_failures(0.05, noise_seed),
               "doomed": lambda a, s, n: "training" if a == doomed else None,
-              "storm": failure_storm(0.4, noise_seed), "infra": _timeouts(0.1, noise_seed)}[failures]
+              "storm": failure_storm(0.4, noise_seed, arms), "infra": _timeouts(0.1, noise_seed)}[failures]
       s = run_sweep(arms, _world(arms, seed=noise_seed, gains=(0.0, 0.6, 1.0), fail=fail), tie_seed=tie_seed)
       stopped = {st.arm.label(): st for st in s.states() if st.status in ("pruned", "failed", "halted")}
       listed = Counter(a for d in s.decisions() for a in d.stopped)
@@ -1198,15 +1201,15 @@ Spec §4.3, §4.8, §4.9, §4.10, §4.11 (G1–G4). This task is tests over task
 
   def test_an_all_zero_sweep_uses_exactly_the_planned_totals():          # G4, ruling R-A
       arms = synthetic_arms(); planned_jobs, planned_steps = planned_jobs_and_steps(arms)
-      # The ladder counts an arm several winners could add (a dense task's uniform and point) as present with
-      # probability 1 - prod(1 - p) (ladder.py:12-15, _merge at :39-41): 0.9998 for each of the 6 dense anchors
-      # here, not 1. So the plan is within 0.01 jobs of an integer, and the sweep must hit that integer.
-      assert abs(planned_jobs - round(planned_jobs)) < 0.01
+      # The ladder counts an arm that several winners could add (each dense task's uniform and point) as present
+      # with probability 1 - prod(1 - p) (ladder.py:12-15, _merge at :39-41): 0.9998 for each of the 6 dense
+      # anchors here, not 1. So the plan falls short of the sweep's exact count by about 0.001 arms at the final
+      # rung, and the totals are compared to within one job (and one final-rung job's steps).
       for i in range(10):
           s = run_sweep(arms, World(quality=lambda arm: 0.0, gains=(0.0, 0.0, 0.0), noise_seed=i), tie_seed=i)
           assert all(d.reason in ("no_evidence", "no_selection") for d in s.decisions() if d.kind == "promotion")
           jobs, steps = jobs_and_steps(s)
-          assert jobs == round(planned_jobs) and steps == round(planned_steps, -2)   # budgets are multiples of 100
+          assert abs(jobs - planned_jobs) < 1 and abs(steps - planned_steps) < BUDGETS[-1]
 
   def test_the_best_arm_reaches_the_final_round_most_of_the_time():
       arms = synthetic_arms(); reached = 0
@@ -1483,7 +1486,7 @@ Spec §9.1, §9.3.
       def load(cls, path: Path) -> GateRecord
 
   def gate_verdict(group: str, runs: Sequence[tuple[str, RunResult]], *,
-                   storm_share: float = 0.25, storm_min_results: int = 8) -> GateVerdict
+                   storm_share: float = 0.25, storm_min_failures: int = 3, storm_min_results: int = 8) -> GateVerdict
   def check_gate(record: GateRecord, *, groups: Sequence[GroupKey], r0_steps: int,
                  settings: Mapping[str, Mapping[str, Any]]) -> tuple[list[GroupKey], list[str]]
       # (groups admitted, problems). Any problem means the sweep must not start.
@@ -1580,7 +1583,8 @@ Spec §9.1, §9.3.
   def test_failure_storm_fails_the_gate(make_result):
       runs = [(f"a{i}", make_result(status="failed", failure_kind="non_finite", error="x")) for i in range(3)] \
            + [(f"b{i}", make_result(best_success=0.5)) for i in range(5)]
-      assert gate_verdict("acrobot", runs).reason == "failure_storm"            # 8 arms, 3 with a failure
+      assert gate_verdict("acrobot", runs).reason == "failure_storm"            # 8 arms, 3 with a failure: max(3, 2) = 3
+      assert gate_verdict("acrobot", runs[1:] + [("b5", make_result(best_success=0.5))]).reason == "learned"   # 2 of 8: no storm
 
   def test_no_ok_runs(make_result):
       v = gate_verdict("g", [("a", make_result(status="failed", failure_kind="timeout", error="x"))])
@@ -1601,7 +1605,7 @@ Spec §9.1, §9.3.
 - [ ] **Step 2: Run.** `uv run pytest tests/sweep/test_pilot.py tests/sweep/test_learnability.py -q`. Expected: FAIL, modules missing.
 - [ ] **Step 3: Implement.**
   - A run passes when `status == "ok"`, `best_success >= GATE_MIN_SUCCESS` and `best_success - success_at_start >= GATE_MIN_RISE`. The verdict's best arm is the passing run with the highest `best_success`, or, when none passes, the ok run with the highest.
-  - The storm rule is task 5's, over arms: at least `storm_min_results` arms with a result, and the share of them with a `training` or `non_finite` failure at least `storm_share`. It is checked before learning.
+  - The storm rule is task 5's, over the pilot's arms (a pilot has one fixed job list, so there is one count, not one per slot): at least `storm_min_results` arms with a result, and at least `max(storm_min_failures, ceil(storm_share × n))` of those `n` with a `training` or `non_finite` failure. It is checked before learning.
   - `PilotScheduler` keeps its results in `pilot_results.jsonl` (one line per result, with the job's group, arm label, variant and seed) and reads the file on construction. A failed result finishes its job.
   - `check_gate`: a group with no verdict is a problem; a failed verdict drops the group; `record.budget_steps > r0_steps` is one problem; a family whose `settings` differ is one problem naming every task of that family.
 - [ ] **Step 4: Run.** Expected: PASS. Then the gate.
@@ -2741,7 +2745,7 @@ Spec §4.11. Tests over tasks 1–8 on whole simulated sweeps: a failure here is
   @settings(max_examples=30, deadline=None)
   def test_no_decision_depends_on_result_arrival_order(tie_seed, noise_seed, arrival_seed, failures):   # G1
       arms = synthetic_arms(); doomed = next(a for a in arms if a.method == "walk")
-      fail = {"isolated": isolated_failures(0.05, noise_seed), "storm": failure_storm(0.4, noise_seed),
+      fail = {"isolated": isolated_failures(0.05, noise_seed), "storm": failure_storm(0.4, noise_seed, arms),
               "doomed": lambda a, s, n: "training" if a == doomed else None}[failures]
       # well separated, so a prune is certain: the "random" arms (and their expansions) at 0.9, every other at 0;
       # at rung 1 a 0.9 leader's lower bound (about 0.67) is far above a zero arm's upper bound (about 0.33)
@@ -2807,7 +2811,7 @@ Spec §4.11. Tests over tasks 1–8 on whole simulated sweeps: a failure here is
   def test_anchors_are_never_behind_in_a_whole_sweep(tie_seed, arrival_seed, failures):   # G5
       arms = synthetic_arms()
       fail = {"none": lambda a, s, n: None, "isolated": isolated_failures(0.05, arrival_seed),
-              "storm": failure_storm(0.4, arrival_seed)}[failures]
+              "storm": failure_storm(0.4, arrival_seed, arms)}[failures]
       seen = [0]
       def check(s, in_flight):
           for (group, rung), issued in _slots_issued(s, in_flight).items():
