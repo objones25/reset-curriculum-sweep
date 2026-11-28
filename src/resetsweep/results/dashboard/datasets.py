@@ -363,6 +363,11 @@ def _run_rows(inputs: _Inputs) -> list[Row]:
     for r in inputs.runs:
         summary = json.loads(r.summary_json)
         first = inputs.derived.first_reward.get(r.wandb_id)
+        uniform_wall_s, uniform_wall_n = None, None
+        if r.kind == "sweep" and r.group_label is not None and r.round is not None:
+            uniform_wall_s, uniform_wall_n = _median(
+                inputs.derived.uniform_wall.get((r.group_label, r.round), [])
+            )
         url = (
             None
             if inputs.wandb_project is None
@@ -409,6 +414,8 @@ def _run_rows(inputs: _Inputs) -> list[Row]:
                 "env_steps_per_s": derived.env_steps_per_s(r),
                 "side_model": derived.side_model(r),
                 "auc_equal_wall": inputs.derived.auc_equal_wall.get(r.wandb_id),
+                "uniform_wall_s": uniform_wall_s,
+                "uniform_wall_s_seeds": uniform_wall_n,
                 "created_at": r.created_at,
             }
         )
@@ -838,7 +845,8 @@ _ARM_ROUND_COLUMNS_TEXT: Final = (
     "(see `reached_share`). Prefer `first_reward_after_start`.\n"
     "`first_reward_applicable`: false on a dense-reward task group "
     "(`sweep.arms.DENSE_TASKS`), where every policy is paid at once; the two columns "
-    "below are then null. No `_seeds` column.\n"
+    "below are then null. Null when the arm-round has no ok run, or none whose eval "
+    "curve says whether the reward was reached. No `_seeds` column.\n"
     "`first_reward_after_start`: env steps charged at the first evaluation after step 0 "
     "in which any eval episode reached the reward, from the stored eval curve. A seed "
     "that never did is left out of the median: compare `first_reward_after_start_seeds` "
@@ -854,7 +862,10 @@ _ARM_ROUND_COLUMNS_TEXT: Final = (
     "`side_ms_per_update`: `side/wall_ms_per_update`, the side model's wall time per "
     "update; null for an arm that does not log it.\n"
     "`uniform_wall_s`: the median `wall_s` of the ok runs of `uniform` in the same task "
-    "group and round; null when it has none with a wall time. No `_seeds` column.\n"
+    "group and round; null when it has none with a wall time.\n"
+    "`uniform_wall_s_seeds`: how many uniform runs that median is over. At 1 the "
+    "reference is a single run, and `wall_vs_uniform`, `auc_equal_wall` and "
+    "`uniform_wall_s` of the row rest on it alone.\n"
     "`wall_vs_uniform`: the arm-round's median `wall_s` / `uniform_wall_s`. No `_seeds` "
     'column. Wall time on a shared GPU is noisy; see "Wall-time spread of uniform" '
     "for how far identical uniform runs differ in this export.\n"
@@ -871,7 +882,10 @@ _ARM_ROUND_COLUMNS_TEXT: Final = (
     "with H the final `ic/sampling_entropy` and Hb the binary entropy: the share of the "
     "pool the draws effectively fall on. Only for buffer_scored, visited_count, "
     "own_success and phased; null for the other methods, which draw their pool uniformly, "
-    "so that it would be 1 by construction.\n"
+    "so that it would be 1 by construction. For own_success in frontier order the "
+    "entropy is over the candidates (one state per stored trajectory) while "
+    "`method/buffer_size` counts every stored state, so the share reads low: it is at "
+    "most trajectories / stored states even when the draw is even.\n"
     "`turnover`: `method/replaced_total` / `method/buffer_size`, how many times over the "
     "pool was replaced; null for a method that does not count replacements.\n"
     "`never_replaced_share`: the share of seeds with `method/replaced_total` = 0.\n"
@@ -899,7 +913,8 @@ _ARM_ROUND_COLUMNS_TEXT: Final = (
 _RUN_COLUMNS_TEXT: Final = (
     "Beside what was stored at ingest, per sweep run (null for a tuning run):\n"
     "`first_reward_applicable`: false on a dense-reward task group "
-    "(`sweep.arms.DENSE_TASKS`); the two columns below are then null.\n"
+    "(`sweep.arms.DENSE_TASKS`); the two columns below are then null. Null, with both, "
+    "when no evaluation of the run logged whether the reward was reached.\n"
     "`reward_at_start`: the evaluation at step 0, before any training, already reached "
     "the reward; null when the eval curve does not say.\n"
     "`first_reward_after_start`: env steps charged at the first evaluation after step 0 "
@@ -912,7 +927,11 @@ _RUN_COLUMNS_TEXT: Final = (
     "`auc_equal_wall`: for an ok run, its AUC over equal wall-clock time against the "
     "median wall time of `uniform`'s ok runs in the same task group and round; an "
     "approximation that assumes a constant cost per step (see `arm_rounds`). Null "
-    "without such a uniform run, a wall time or two evaluations."
+    "without such a uniform run, a wall time or two evaluations.\n"
+    "`uniform_wall_s`: that median wall time of `uniform`, the time the run is scored "
+    "over.\n"
+    "`uniform_wall_s_seeds`: how many uniform runs it is the median of. At 1 the "
+    "reference is a single run."
 )
 _PRUNING_COLUMNS_TEXT: Final = (
     "Round 1 ranks arms by `sweep.stats.rung0_key`: IQM AUC, then the share of runs "
@@ -925,12 +944,16 @@ _PRUNING_COLUMNS_TEXT: Final = (
     "tie-breakers ordered them.\n"
     "`r0_tied_reward_at_start_share`: over the ok runs of those tied arms whose eval "
     "curve says, the share with reward already at step 0. Null without tied arms.\n"
-    "`r0_tied_distinct_tiebreaks`: how many different (share reached, median steps to "
-    "first reward) pairs the tied arms have, as stored; 1 means these two tie-breakers "
-    "told none of them apart.\n"
-    "`r0_tiebreak`: `not needed` (no AUC tie), `uninformative` (ties, and more than half "
-    "of the tied arms' runs had reward at step 0, so reaching the reward says little "
-    "about the arm), or `informative`."
+    "`r0_tied_distinct_tiebreaks`: how many different tie-break keys the tied arms "
+    "have, as stored: (share reached, median steps to first reward), and the share of "
+    "start states that ever succeeded when every arm of the group reports one (the "
+    "scheduler drops it otherwise, as `rung0_group_keys` does). 1 means the tie-breakers "
+    "told none of the tied arms apart.\n"
+    "`r0_tiebreak`: `not needed` (no AUC tie); `uninformative` (the tied arms all have "
+    "the same key, so their order came from the label alone); `misleading` (the keys "
+    "differ, but more than half of the tied arms' runs had reward at step 0, so the "
+    "order came from a signal an untrained policy already produces); or `informative` "
+    "(the keys differ and at most half of those runs had reward at step 0)."
 )
 
 
@@ -1012,13 +1035,15 @@ def _end_columns(
     found: _Derived,
     *,
     uniform_wall_s: float | None,
+    uniform_wall_n: int,
     plain_wall_s: float | None,
 ) -> Row:
     """The columns `_arm_round_rows` adds from an arm-round's ok runs (documented in the
     meta entry "Columns the export adds"): medians, each with `<column>_seeds`; shares of
     the seeds; the first reward with the step-0 evaluation set apart; the IQM of the
     equal-wall-clock AUC; and the wall time against uniform (`uniform_wall_s`: its median
-    in the same group and round) and against the same method without a side model
+    in the same group and round, over `uniform_wall_n` runs) and against the same method
+    without a side model
     (`plain_wall_s`: the median over those arms' ok runs, None when there are none)."""
     summaries = [json.loads(r.summary_json) for r in ok_runs]
     per_run: dict[str, list[float | None]] = {
@@ -1042,7 +1067,9 @@ def _end_columns(
     flags["reward_at_start_share"] = [f.at_start for f in firsts]
     for column, values in flags.items():
         out[column], out[f"{column}_seeds"] = _share(values)
-    out["first_reward_applicable"] = all(f.applicable for f in firsts)
+    applicable = {f.applicable for f in firsts} - {None}
+    # None without an ok run, and when no run's eval curve says: never a guess.
+    out["first_reward_applicable"] = all(applicable) if applicable else None
     equal = [
         found.auc_equal_wall[r.wandb_id]
         for r in ok_runs
@@ -1052,6 +1079,7 @@ def _end_columns(
     out["auc_equal_wall_seeds"] = len(equal)
     wall = out["wall_s"]
     out["uniform_wall_s"] = uniform_wall_s
+    out["uniform_wall_s_seeds"] = uniform_wall_n
     out["wall_vs_uniform"] = (
         None if wall is None or not uniform_wall_s else wall / uniform_wall_s
     )
@@ -1074,8 +1102,12 @@ def _uniform_spread_text(uniform_wall: Mapping[tuple[str, int], list[float]]) ->
         for walls in uniform_wall.values()
         if len(walls) >= 2
     ]
-    thin = len(uniform_wall) - len(cvs)
-    thin_text = f"{thin} cell{'' if thin == 1 else 's'} have a single uniform run"
+    single = sum(len(walls) == 1 for walls in uniform_wall.values())
+    empty = sum(len(walls) == 0 for walls in uniform_wall.values())
+    thin_text = (
+        f"{single} cell{' has' if single == 1 else 's have'} a single uniform run with "
+        f"a wall time and {empty} cell{' has' if empty == 1 else 's have'} none"
+    )
     if not cvs:
         return (
             "No task group and round has 2 ok uniform runs with a wall time "
@@ -1146,13 +1178,14 @@ def _arm_round_rows(inputs: _Inputs) -> _Built:
         )
         cell = (row["group"], row["round"])
         out["step_budget"] = by_id[row["wandb_ids"][0]].step_budget
-        uniform_wall_s, _ = _median(found.uniform_wall.get(cell, []))
+        uniform_wall_s, uniform_wall_n = _median(found.uniform_wall.get(cell, []))
         plain_wall_s, _ = _median(plain_wall.get((row["method"], *cell), []))
         out.update(
             _end_columns(
                 found.ok_runs[row["arm"], row["round"]],
                 found,
                 uniform_wall_s=uniform_wall_s,
+                uniform_wall_n=uniform_wall_n,
                 plain_wall_s=plain_wall_s,
             )
         )
@@ -1162,15 +1195,17 @@ def _arm_round_rows(inputs: _Inputs) -> _Built:
     )
 
 
-_UNINFORMATIVE_SHARE: Final = 0.5
+_STEP_0_SHARE: Final = 0.5
 
 
 def _tiebreak_columns(arm_rows: Sequence[Row], found: _Derived) -> Row:
     """Whether Round 1's ranking of one task group leaned on tie-breakers that could not
     tell arms apart (`_PRUNING_COLUMNS_TEXT`). `arm_rows` are the group's `arm_rounds` rows
     at round 0 with an ok seed. The tie-breakers are computed as `sweep.stats.rung0_key`
-    does, from what was stored: the share of ok runs that reached the reward and the
-    median steps to the first reward, a run that never reached it counting as infinite."""
+    does, from what was stored: the share of ok runs that reached the reward, the median
+    steps to the first reward (a run that never reached it counting as infinite) and,
+    when every arm of the group has one, the mean share of start states that ever
+    succeeded."""
     iqms = Counter(row["iqm_auc"] for row in arm_rows)
     tied = [row for row in arm_rows if iqms[row["iqm_auc"]] > 1]
     at_start = [
@@ -1179,6 +1214,12 @@ def _tiebreak_columns(arm_rows: Sequence[Row], found: _Derived) -> Row:
         for r in found.ok_runs[row["arm"], row["round"]]
     ]
     share, _ = _share(at_start)
+
+    def ever(row: Row) -> list[float]:
+        return [v for v in row["ever_succeeded_share_ok"] if v is not None]
+
+    # `rung0_group_keys`: the ever-succeeded share counts only when every arm has one.
+    with_ever = all(ever(row) for row in arm_rows)
     keys = {
         (
             sum(row["reached_ok"]) / len(row["reached_ok"]),
@@ -1190,13 +1231,16 @@ def _tiebreak_columns(arm_rows: Sequence[Row], found: _Derived) -> Row:
                     ]
                 )
             ),
+            sum(ever(row)) / len(ever(row)) if with_ever else None,
         )
         for row in tied
     }
     if not tied:
         verdict = "not needed"
-    elif share is not None and share > _UNINFORMATIVE_SHARE:
+    elif len(keys) == 1:
         verdict = "uninformative"
+    elif share is not None and share > _STEP_0_SHARE:
+        verdict = "misleading"
     else:
         verdict = "informative"
     return {

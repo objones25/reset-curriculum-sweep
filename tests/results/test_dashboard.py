@@ -1284,7 +1284,7 @@ def test_arm_rounds_meta_documents_every_added_column(end_values):
     text = _meta(doc)["Columns the export adds"]["value"]
     # `ok_seeds` is the analysis table's own list of seeds, not a count the export adds.
     added = [c for c in doc["rows"][0] if c.endswith("_seeds") and c != "ok_seeds"]
-    assert len(added) == 24
+    assert len(added) == 25  # `uniform_wall_s_seeds` among them
     for count in added:
         assert f"`{count.removesuffix('_seeds')}`" in text
     assert "`<column>_seeds`" in text
@@ -1802,6 +1802,10 @@ def test_arm_rounds_has_the_corrected_first_reward_medians(tmp_path: Path):
     uniform = one_row(docs["arm_rounds"]["rows"], arm="maze/uniform/-")
     assert uniform["reward_at_start_share"] is None
     assert uniform["reward_at_start_share_seeds"] == 0
+    assert uniform["first_reward_applicable"] is None
+    assert uniform["first_reward_after_start"] is None
+    per_run = [r for r in docs["runs"]["rows"] if r["arm"] == "maze/uniform/-"]
+    assert {r["first_reward_applicable"] for r in per_run} == {None}
     text = _meta(docs["arm_rounds"])["Columns the export adds"]["value"]
     assert "`first_reward_after_start`" in text and "`reward_at_start_share`" in text
 
@@ -1852,13 +1856,35 @@ def test_pruning_audit_says_whether_the_round_1_tie_breakers_could_tell_arms_apa
     assert maze["r0_auc_tied_arms"] == 3  # the three arms at AUC 0
     assert maze["r0_tied_reward_at_start_share"] == pytest.approx(2 / 3)
     assert maze["r0_tied_distinct_tiebreaks"] == 2  # (1, 0 steps) twice, (1, 15,000)
-    assert maze["r0_tiebreak"] == "uninformative"
+    # They did order the tied arms, on a signal most of whose runs got from step 0.
+    assert maze["r0_tiebreak"] == "misleading"
     claw = one_row(docs["pruning_audit"]["rows"], group="claw")
     assert (claw["r0_auc_tied_arms"], claw["r0_tiebreak"]) == (0, "not needed")
     assert claw["r0_tied_reward_at_start_share"] is None
     meta = _meta(docs["pruning_audit"])
-    assert "`r0_tiebreak`" in meta["Columns the export adds"]["value"]
+    text = meta["Columns the export adds"]["value"]
+    line = next(x for x in text.split("\n") if x.startswith("`r0_tiebreak`"))
+    for verdict in ("not needed", "uninformative", "misleading", "informative"):
+        assert f"`{verdict}`" in line
     assert "def _tiebreak_columns" in meta["Export step"]["value"]
+
+
+def test_pruning_tie_breakers_that_told_no_tied_arm_apart_are_uninformative(
+    tmp_path: Path,
+):
+    runs, reached = _first_reward_runs()
+    # Every run stored "reached at step 0": the tied arms have one and the same key.
+    runs = [
+        dataclasses.replace(r, reached_reward=1.0, steps_to_first_reward=0.0)
+        for r in runs
+    ]
+    reached[runs[2].wandb_id] = [1.0, 0.0, 0.0, 0.25, 0.0]
+    docs = _derived_export(tmp_path, runs, reached)
+    maze = one_row(docs["pruning_audit"]["rows"], group="maze")
+    assert maze["r0_auc_tied_arms"] == 3
+    assert maze["r0_tied_reward_at_start_share"] == 1.0
+    assert maze["r0_tied_distinct_tiebreaks"] == 1
+    assert maze["r0_tiebreak"] == "uninformative"
 
 
 def test_pruning_tie_breakers_are_informative_when_few_runs_start_with_reward(
@@ -1867,9 +1893,20 @@ def test_pruning_tie_breakers_are_informative_when_few_runs_start_with_reward(
     runs, reached = _first_reward_runs()
     reached[runs[0].wandb_id] = [0.0, 0.0, 0.0, 0.0, 0.0]
     reached[runs[1].wandb_id] = [0.0, 0.0, 0.5, 1.0, 1.0]
+    # Stored as the evaluations say: uniform never reached it, `rnd` first at 10,000.
+    runs[0] = dataclasses.replace(
+        runs[0], reached_reward=0.0, steps_to_first_reward=None
+    )
+    runs[1] = dataclasses.replace(
+        runs[1], reached_reward=1.0, steps_to_first_reward=10_000.0
+    )
+    runs[2] = dataclasses.replace(
+        runs[2], reached_reward=1.0, steps_to_first_reward=15_000.0
+    )
     docs = _derived_export(tmp_path, runs, reached)
     maze = one_row(docs["pruning_audit"]["rows"], group="maze")
     assert maze["r0_tied_reward_at_start_share"] == 0.0
+    assert maze["r0_tied_distinct_tiebreaks"] == 3  # never, at 10,000, at 15,000
     assert maze["r0_tiebreak"] == "informative"
 
 
@@ -1987,6 +2024,8 @@ def test_arm_rounds_has_the_effective_pool_share_for_weighted_pools_only(quantit
     for method in ("buffer_scored", "visited_count", "own_success", "phased"):
         assert method in line
     assert "uniformly" in line  # why it is null for the other methods
+    # own_success in frontier order: few candidates over all stored states reads low.
+    assert "frontier" in line and "reads low" in line
 
 
 def test_arm_rounds_has_the_share_of_inert_seeds(quantities):
@@ -2048,6 +2087,7 @@ def test_wall_vs_uniform_compares_within_the_same_group_and_round(tmp_path: Path
     for (task, round), wall in cells.items():
         row = one_row(rows, arm=f"{task}/walk[p_task=0.5]/rnd", round=round)
         assert row["uniform_wall_s"] == wall, (task, round)
+        assert row["uniform_wall_s_seeds"] == 3
         assert row["wall_vs_uniform"] == pytest.approx(3.0), (task, round)
 
 
@@ -2068,11 +2108,15 @@ def test_arm_rounds_meta_reports_the_wall_time_spread_of_uniform_it_computed(
     runs += [
         _d(r, wall_s=5.0) for r in uniform_runs([0.3], task="arm_sparse")
     ]  # one run
+    # A uniform run with no wall time is not a run the reference rests on.
+    runs += [_d(r, wall_s=None) for r in uniform_runs([0.3], task="pendulum_sparse")]
     docs = _derived_export(tmp_path, runs, {})
     text = _meta(docs["arm_rounds"])["Wall-time spread of uniform"]["value"]
     median_cv = (0.1 + math.sqrt(800) / 100) / 2
     assert f"{100 * median_cv:.1f}%" in text  # 19.1%
-    assert "2 group-round cells" in text and "1 cell" in text
+    assert "2 group-round cells" in text
+    assert "1 cell has a single uniform run" in text
+    assert "1 cell has none" in text
     assert "9%" not in _meta(docs["arm_rounds"])["Columns the export adds"]["value"]
 
 
@@ -2148,3 +2192,50 @@ def test_auc_equal_wall_meta_says_it_is_an_approximation(quantities):
     assert "start-up" in line and "`_runtime`" in line
     runs_text = _meta(quantities["runs"])["Columns the export adds"]["value"]
     assert "`auc_equal_wall`" in runs_text and "`first_reward_after_start`" in runs_text
+
+
+def test_the_number_of_uniform_runs_behind_the_reference_is_exported(tmp_path: Path):
+    """`uniform_wall_s`, `wall_vs_uniform` and `auc_equal_wall` rest on uniform's ok runs of
+    the cell; a reader must see when that is a single run."""
+    runs = _wall_runs()  # maze: one uniform run
+    runs += [
+        _d(r, wall_s=w)
+        for r, w in zip(
+            uniform_runs(SEP_LOW, task="claw"), (8.0, 10.0, 30.0), strict=True
+        )
+    ]
+    runs += [_d(r, wall_s=20.0) for r in walk_runs("rnd", SEP_HIGH, task="claw")]
+    runs += [
+        _d(r, wall_s=20.0) for r in walk_runs("rnd", SEP_HIGH, task="arm_sparse")
+    ]  # no uniform
+    docs = _derived_export(tmp_path, runs, {r.wandb_id: [None] * 5 for r in runs})
+    arms = {r["arm"]: r for r in docs["arm_rounds"]["rows"]}
+    one = arms["maze/walk[p_task=0.5]/rnd"]
+    assert (one["uniform_wall_s"], one["uniform_wall_s_seeds"]) == (10.0, 1)
+    assert arms["maze/uniform/-"]["uniform_wall_s_seeds"] == 1
+    three = arms["claw/walk[p_task=0.5]/rnd"]
+    assert (three["uniform_wall_s"], three["uniform_wall_s_seeds"]) == (10.0, 3)
+    none = arms["arm_sparse/walk[p_task=0.5]/rnd"]
+    assert (none["uniform_wall_s"], none["uniform_wall_s_seeds"]) == (None, 0)
+    assert none["wall_vs_uniform"] is None and none["auc_equal_wall"] is None
+    per_run = {r["wandb_id"]: r for r in docs["runs"]["rows"]}
+    for run in runs:
+        row = per_run[run.wandb_id]
+        arm = arms[run.arm_label]
+        assert row["uniform_wall_s"] == arm["uniform_wall_s"]
+        assert row["uniform_wall_s_seeds"] == arm["uniform_wall_s_seeds"]
+    for doc in (docs["arm_rounds"], docs["runs"]):
+        text = _meta(doc)["Columns the export adds"]["value"]
+        line = next(
+            x for x in text.split("\n") if x.startswith("`uniform_wall_s_seeds`")
+        )
+        assert "single run" in line
+
+
+def test_an_arm_round_with_no_ok_run_has_no_first_reward_applicability(tmp_path: Path):
+    failed = _d(make_run("walk", "rnd", method_kw=HALF, seed=0, status="not_ok"))
+    runs = [*(_d(r) for r in uniform_runs(SEP_LOW)), failed]
+    docs = _derived_export(tmp_path, runs, {})
+    row = one_row(docs["arm_rounds"]["rows"], arm=WALK)
+    assert row["seeds_ok"] == 0
+    assert row["first_reward_applicable"] is None

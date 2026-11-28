@@ -73,8 +73,19 @@ def test_reward_at_start_is_unknown_without_a_step_0_evaluation_or_its_flag():
     assert first_reward([(100, 1.0)], dense=False).at_start is None
     assert first_reward([(100, 1.0)], dense=False).after_start == 100
     got = first_reward([(0, None), (100, None), (200, 0.5)], dense=False)
-    assert (got.at_start, got.after_start) == (None, 200)
-    assert first_reward([], dense=False) == first_reward([(0, None)], dense=False)
+    assert (got.applicable, got.at_start, got.after_start) == (True, None, 200)
+
+
+@pytest.mark.parametrize(
+    "points", [[], [(0, None)], [(0, None), (100, None), (200, None)]]
+)
+def test_a_curve_with_no_reached_value_says_nothing_about_the_first_reward(
+    points: list[tuple[int, float | None]],
+):
+    # "Never reached the reward" would be a claim; nothing was logged to make it from.
+    got = first_reward(points, dense=False)
+    assert (got.applicable, got.at_start, got.after_start) == (None, None, None)
+    assert first_reward(points, dense=True).applicable is False
 
 
 def test_on_a_dense_reward_task_first_reward_does_not_apply():

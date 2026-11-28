@@ -90,11 +90,13 @@ def _ratio(top: float | None, bottom: float | None) -> float | None:
 class FirstReward:
     """When a run's evaluations first reached the reward, the step-0 evaluation set apart.
     `applicable` is False on a dense-reward task, where every policy is paid at once and
-    both values are None. `at_start`: the evaluation at env step 0, before any training,
-    already reached the reward (None when it was not logged). `after_start`: the env steps
-    of the first evaluation past step 0 that reached it, None when none did."""
+    both values are None; it is None, with both values, when no evaluation of the run
+    logged whether the reward was reached, so that nothing can be said. `at_start`: the
+    evaluation at env step 0, before any training, already reached the reward (None when
+    it was not logged). `after_start`: the env steps of the first evaluation past step 0
+    that reached it, None when none did."""
 
-    applicable: bool
+    applicable: bool | None
     at_start: bool | None
     after_start: int | None
 
@@ -114,6 +116,9 @@ def first_reward(
     reward at step 0 on some tasks, which says nothing about the curriculum."""
     if dense:
         return FirstReward(applicable=False, at_start=None, after_start=None)
+    if all(reached is None for _, reached in points):
+        # Not "never reached": the run has no evaluation that says either way.
+        return FirstReward(applicable=None, at_start=None, after_start=None)
     start = next((reached for steps, reached in points if steps == 0), None)
     after = next(
         (steps for steps, reached in points if steps > 0 and reached and reached > 0),
