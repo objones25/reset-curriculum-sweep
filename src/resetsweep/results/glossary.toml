@@ -55,11 +55,12 @@ short = "Reward is paid only while the goal condition holds, so most early episo
 explain = """
 The sparse tasks pay 1 for each control step in which the success condition holds, minus a
 small action cost (`ramp_deceptive` has no action cost). Until some episode reaches the
-goal there is no positive reward to learn from. The shortlist's first finding is that
-scores computed from reward or success cannot tell start states apart during that phase:
-they are identical while every return is zero. That is its argument, not a measured result.
-The dense tasks instead pay a shaped reward at every step, such as height or negative
-distance to the goal.
+goal there is no positive reward to learn from. The shortlist's first finding is that,
+with a pure success reward, scores computed from reward or success cannot tell start
+states apart during that phase. That is its argument, not a measured result, and it notes
+that penalty terms weaken it: here the action cost makes returns differ slightly, which
+`slope` (`signed`, `abs`) and `critic_loss` read. The dense tasks instead pay a shaped
+reward at every step, such as height or negative distance to the goal.
 """
 
 [concept.ppo]
@@ -96,7 +97,8 @@ probabilities: by default the weight is (1/rank) to the power 10, so the top-ran
 gets about a thousand times the weight of the second, before the method mixes in its
 staleness and rehearsal terms. `walk`, `ball` and `genetic` use the ranking to decide
 which start states to keep and which to replace. A start state with too few outcomes is
-untrusted: it gets the median of the trusted scores and is not culled.
+untrusted: it gets the median of the trusted scores, and `walk`, `ball` and `genetic`
+neither cull it nor use it as a parent.
 """
 
 [concept.control]
@@ -124,9 +126,10 @@ across rounds; only its step budget and number of seeds change.
 title = "Configuration"
 short = "An arm without its task: a method, its settings and a score. Used to compare across tasks."
 explain = """
-`walk[p_task=0.5]/slope[form=abs]` is a configuration. It can be an arm on many tasks.
-The "in general" results count, for each configuration, its verdicts over the task groups
-and average its normalised score over the groups where it reached the final round.
+`walk[p_task=0.5]/slope[form=abs]` is a configuration. It can be an arm on many tasks. The
+"in general" results count, for each configuration, its verdicts over the task groups and
+take the IQM of its normalised score over the groups where it is on the final-round
+leaderboard and the group has a normalised scale.
 """
 
 [concept.task_group]
@@ -159,8 +162,9 @@ each task group about the top third of non-control arms move on; the rest are pr
 Round 2 uses three times the step budget and up to 3 seeds, and adds `p_task` and task
 variants of the survivors. The final round uses nine times the first budget and up to 5
 seeds, and adds `inverted` controls and dense-task copies. Budgets differ between rounds,
-so numbers from different rounds are never averaged or ranked together. The code and the
-database number the rounds 0, 1 and 2 and call them rungs.
+so numbers from different rounds are never averaged or ranked together. Round 1, Round 2
+and the Final round are rounds 0, 1 and 2 in the code and the database, which call them
+rungs.
 """
 
 [concept.pruning]
@@ -207,7 +211,8 @@ explain = """
 Given when at least 3 seeds per side are compared, the exact permutation test on the
 difference of mean AUC has a Benjamini-Hochberg adjusted p-value of at most 0.10, and the
 arm's mean is the higher one. It counts as a finding only at the final round with
-authoritative statuses; elsewhere it is shown as provisional.
+authoritative statuses; elsewhere it is shown as provisional. In a paired contrast it is a
+finding only if both arms are also still live.
 """
 
 [concept.verdict_worse]
@@ -216,7 +221,8 @@ short = "The arm's AUC is lower than `uniform`'s and the corrected permutation t
 explain = """
 The mirror image of "better": at least 3 seeds per side, a Benjamini-Hochberg adjusted
 p-value of at most 0.10, and the arm's mean AUC is the lower one. It counts as a finding
-only at the final round with authoritative statuses.
+only at the final round with authoritative statuses, and in a paired contrast only if both
+arms are also still live.
 """
 
 [concept.verdict_no_clear_difference]
@@ -292,7 +298,7 @@ that the arm hurts nor that it doesn't.
 
 [concept.evidence_claim]
 title = "claim"
-short = "Evidence level of the final round: up to 5 seeds per arm, the only basis for better or worse."
+short = "Evidence level of the final round: up to 5 seeds per arm, the only basis for stating better or worse as a finding."
 explain = """
 Each result row carries the evidence level of the round its numbers come from. "claim" is
 the final round. A verdict there is stated as a finding only when the arm statuses are
@@ -439,7 +445,7 @@ short = "An arm's IQM AUC rescaled within its task group: `uniform` = 0, the gro
 explain = """
 (arm - uniform) / (best - uniform), on IQM AUC, within one task group and one round.
 Negative means worse than `uniform`. It puts tasks of different difficulty on one scale so
-a configuration can be averaged across task groups. Two cautions. When the best arm is
+a configuration can be combined across task groups. Two cautions. When the best arm is
 only slightly above `uniform` the scale stretches small gaps, so the raw difference is
 shown beside it. And the best arm is 1 by construction, having been picked from the same
 runs. A group has no normalised score when no arm beats `uniform` or when it has no
@@ -483,7 +489,8 @@ explain = """
 Testing many arms against `uniform` makes some small p-values likely by chance. The
 Benjamini-Hochberg procedure adjusts each p-value for the number of tests in its family;
 it is designed to limit the expected share of false alarms among the comparisons flagged.
-A family is every tested arm of one task group at one round. A verdict of better or worse
+A family is every tested arm of one task group at one round; the paired-contrast tables
+form their own family per contrast type, group and round. A verdict of better or worse
 needs an adjusted p of at most 0.10. The correction is per task group, not across the
 whole sweep, so across many groups some flagged differences can still be chance.
 """
@@ -503,12 +510,12 @@ source = "arXiv:2304.01315 — Empirical Design in Reinforcement Learning"
 title = "p_task"
 short = "Share of resets sent to the task's own start; the rest go to the method's start states."
 explain = """
-Each reset independently goes to the task start with probability `p_task`. At 1.0 a
-method behaves like `uniform`; at 0.0 it never trains from the task start, although it is
-still evaluated there. The default is 0.5, the share the shortlist takes from the cited
-paper. `visited` runs 0, 0.2, 0.5, 0.8 and 1.0 from round 1; other methods run 0.5, and
-0.2 and 0.8 are added for those that reach round 2. `uniform` and `point` have no
-`p_task`.
+Each reset independently goes to the task start with probability `p_task`. At 1.0 a method
+behaves like `uniform`; at 0.0 it never trains from the task start, although it is still
+evaluated there. The default is 0.5, which the sweep design takes from the cited paper's
+50% restart share as reported in the shortlist. `visited` runs 0, 0.2, 0.5, 0.8 and 1.0
+from round 1; other methods run 0.5, and 0.2 and 0.8 are added for those that reach round
+2. `uniform` and `point` have no `p_task`.
 """
 source = "arXiv:2602.20809 — Regret-Guided Search Control for Efficient Learning in AlphaZero"
 
@@ -550,10 +557,12 @@ ranked separately. See the entry of the score for what each form computes.
 title = "temperature"
 short = "For `critic_value`: how sharply sampling concentrates on the highest-scored start states."
 explain = """
-Sampling probabilities are a softmax of the score divided by its largest possible value
-and by the temperature. The sweep uses 0.01. The code documents this as the cited paper's
-rule with beta = 1 / temperature, and the shortlist reports beta of 90 to 130 in that
-paper. Smaller values concentrate sampling more.
+Sampling probabilities are a softmax of the score divided by Vmax (the largest possible
+return) and by the temperature. The sweep uses 0.01. It only matters under
+`buffer_scored`; `walk`, `ball` and `genetic` use the score's ranking, which the
+temperature does not change. The code documents this as the cited paper's rule with beta =
+1 / temperature, and the shortlist reports beta of 90 to 130 in that paper. Smaller values
+concentrate sampling more.
 """
 source = "arXiv:2405.02481 — Proximal Curriculum with Task Correlations for Deep Reinforcement Learning"
 
@@ -667,13 +676,13 @@ source = "arXiv:2004.12919 — First return, then explore"
 title = "own_success"
 short = "Restart from states along the agent's own first successful trajectories."
 explain = """
-When a training episode that began at the task start reaches reward, its states up to the
-first reward are stored as a trajectory; up to 16 are kept and never overwritten. From
-then on a reset outside the `p_task` share restarts from a stored state, chosen by the
-`order` setting and, if given, the `steps_to_reward` score. Before any success every reset
-goes to the task start, so the method does nothing. The cited papers restart along
-demonstrations; using the agent's own successes instead is the shortlist's proposal, which
-it marks as untested.
+When a training episode that began at the task start reaches reward, its states (sampled
+every 8 steps) up to the first reward are stored as a trajectory; up to 16 are kept and
+never overwritten. From then on a reset outside the `p_task` share restarts from a stored
+state, chosen by the `order` setting and, if given, the `steps_to_reward` score. Before
+any success every reset goes to the task start, so the method does nothing. The cited
+papers restart along demonstrations; using the agent's own successes instead is the
+shortlist's proposal, which it marks as untested.
 """
 source = "arXiv:1807.06919 — Backplay: \"Man muss immer umkehren\"; arXiv:1812.03381 — Learning Montezuma's Revenge from a Single Demonstration"
 
@@ -701,9 +710,9 @@ The population has one start state per 4 environments, which always restart from
 start states with a trusted score, the top 20% are kept and the rest replaced. Each
 replacement is the state reached after 20 control steps of random actions from a kept
 parent; better-ranked parents are chosen more often. Walk steps are charged to the budget.
-An invalid child is walked again, up to 8 times, then replaced by a task start. The
-shortlist reports that both cited papers grow start sets by random-action walks, the
-second from a known goal state; here walks start from the population itself.
+A child is tried up to 8 times in total, then replaced by a task start. The shortlist
+reports that both cited papers grow start sets by random-action walks, the second from a
+known goal state; here walks start from the population itself.
 """
 source = "arXiv:1707.05300 — Reverse Curriculum Generation for Reinforcement Learning; arXiv:2610.03395 — Bidirectional Voronoi-biased Exploration Curriculum for Reinforcement Learning"
 
@@ -714,10 +723,10 @@ explain = """
 Same population as `walk`. Every 20 PPO updates, if the trusted scores differ enough
 (relative spread of at least 0.1), the top 20% are kept and the rest replaced. A
 replacement is drawn uniformly inside a ball around a kept parent, in start-box
-coordinates scaled to 0-1 over positions and velocities; the radius runs from 0.02 for
-the best parent to 0.3 for the worst kept one. The new point was never visited by the
-agent, so it must lie in the start box and pass the task's validity check; it is redrawn
-up to 8 times, then replaced by a task start. The optional hold-rollout screening is off
+coordinates scaled to 0-1 over positions and velocities; the radius runs from 0.02 for the
+best parent to 0.3 for the worst kept one. The new point was never visited by the agent,
+so it must lie in the start box and pass the task's validity check; it is tried up to 8
+times in total, then replaced by a task start. The optional hold-rollout screening is off
 in the sweep. The definition is this project's own.
 """
 
@@ -756,10 +765,11 @@ short = "High for start states whose recent success rate is intermediate: neithe
 explain = """
 p is the start state's success rate over its last 100 episodes. Form `pq` scores p(1 - p),
 highest at p = 0.5. Form `sgs` uses the cited paper's weight (p + eps)^0.5 x (1 - p +
-eps)^0.5, with its target success rate of 0.5, and samples by a softmax with temperature
-2 instead of by rank. Both forms are the same for every start state until one of them
-has a success. The shortlist suspects a weakness, which `maze_coinflip` is built to
-test: a start state whose outcome is pure chance keeps looking worth training on.
+eps)^0.5, with its target success rate of 0.5. Under `buffer_scored`, `sgs` sampling is a
+softmax with temperature 2, not by rank; the population methods only use the ranking. Both
+forms are the same for every start state until one of them has a success. The shortlist
+suspects a weakness, which `maze_coinflip` is built to test: a start state whose outcome
+is pure chance keeps looking worth training on.
 """
 source = "arXiv:2610.12465 — A Balanced Data Diet: Addressing the Exploration Bottleneck in Mega-Scale RL for Robot Control"
 
@@ -808,9 +818,10 @@ short = "High where the critic values the start state at about half the best pos
 explain = """
 V x (Vmax - V), where V is PPO's value estimate at the start state and Vmax is the
 discounted return of an episode paid the largest reward at every step. It is largest at V
-= Vmax / 2. Sampling is a softmax with the `temperature` setting, not by rank. The sweep
-never runs it on the dense tasks: the `arm_dense` and `claw` rewards are mostly negative,
-where the formula loses its meaning. The shortlist identifies the formula as an ablation in the cited paper.
+= Vmax / 2. Under `buffer_scored`, sampling is a softmax with the `temperature` setting,
+not by rank; the population methods only use the ranking. The sweep never runs it on the
+dense tasks: the `arm_dense` and `claw` rewards are mostly negative, where the formula
+loses its meaning. The shortlist identifies the formula as an ablation in the cited paper.
 """
 source = "arXiv:2405.02481 — Proximal Curriculum with Task Correlations for Deep Reinforcement Learning"
 
@@ -887,9 +898,11 @@ title = "inverted"
 short = "Control: another score with its ranking reversed, so the least promising start states rank first."
 explain = """
 The score is the largest value of the inner score minus that score, so the order is
-reversed and nothing else changes. Which score is reversed is given by `inner` and
-`inner_kw`. It is added only in the final round, for scored pairs that reached it, so the
-control is run only where a comparison will be made.
+reversed. Under `buffer_scored` the reversed score is always sampled by rank, also when
+the inner score (`success_band[form=sgs]`, `critic_value`) samples by softmax, so for
+those two the sampling rule changes as well. Which score is reversed is given by `inner`
+and `inner_kw`. It is added only in the final round, for scored pairs that reached it, so
+the control is run only where a comparison will be made.
 """
 tests_for = """
 Whether the direction of a score matters. If the reversed score does as well as the

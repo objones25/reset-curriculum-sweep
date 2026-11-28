@@ -209,6 +209,18 @@ def test_concepts_and_metrics_a_newcomer_needs_are_present(glossary: Glossary) -
     assert missing == []
 
 
+def test_round_entry_maps_reader_round_names_to_the_code_numbers(
+    glossary: Glossary,
+) -> None:
+    # Readers see "Round 1 / Round 2 / Final round"; the code and database say 0, 1, 2.
+    assert analysis.FINAL_ROUND == 2
+    assert sorted(analysis.EVIDENCE) == [0, 1, 2]
+    assert (
+        "Round 1, Round 2 and the Final round are rounds 0, 1 and 2 in the code and the "
+        "database"
+    ) in glossary.entries["concept:round"].explain
+
+
 # --- shape of every entry ---------------------------------------------------------------------
 
 
