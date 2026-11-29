@@ -705,3 +705,37 @@ def test_resets_through_a_real_ledger_are_each_noted_once(make_ctx: MakeCtx) -> 
     assert all(w["resets/task"] + w["resets/pool"] == 8.0 for w in windows[1:])
     assert m.diagnostics()["trajectories"] == 1.0
     assert int(m._versions.slot.max()) >= 2  # pyright: ignore[reportPrivateUsage] # refreshes ran
+
+
+def test_a_refresh_empties_the_trajectorys_frontier_window(make_ctx: MakeCtx) -> None:
+    m = _full(make_ctx, max_trajectories=1, order="frontier", window=3)  # slots 0, 1
+    m.reset(torch.tensor([6, 7]), None)  # both start at the frontier, slot 1
+    m.reset(
+        torch.tensor([6, 7]), _outcomes([6, 7], ic_ids=[1, 1], success=[True, True])
+    )
+    _advance(m.ctx, 2.0)
+    _episode(
+        m, env=3, success=True, offers_at=[8, 16]
+    )  # refresh: frontier slot 1 again
+    _, start = m.reset(torch.tensor([6]), None)
+
+    # A kept window would now hold 3 successes (rate 1 >= advance) and move back to 0.
+    _, ids = m.reset(torch.tensor([6]), _outcomes([6], ic_ids=[1], success=[True]))
+
+    assert start.tolist() == [1]
+    assert ids.tolist() == [1]
+
+
+def test_a_refresh_clears_the_success_bits_of_the_replaced_trajectory(
+    make_ctx: MakeCtx,
+) -> None:
+    m = _full(make_ctx, max_trajectories=1)  # slots 0, 1
+    _, ids = m.reset(torch.tensor([6]), None)
+    m.reset(torch.tensor([6]), _outcomes([6], ic_ids=ids.tolist(), success=[True]))
+    before = m.diagnostics()["never_succeeded_share"]
+    _advance(m.ctx, 2.0)
+
+    _episode(m, env=3, success=True, offers_at=[8, 16])
+
+    assert before == 0.5
+    assert m.diagnostics()["never_succeeded_share"] == 1.0
