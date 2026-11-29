@@ -6,6 +6,7 @@ import pytest
 import torch
 from torch import Tensor
 
+from resetsweep.methods._population import PLAN_EVERY_EPISODES_DEFAULT, PopulationMixin
 from resetsweep.methods.base import MethodContext
 from resetsweep.methods.proposal import Ball, Genetic, knn_novelty
 from resetsweep.methods.walk import Walk
@@ -35,6 +36,14 @@ def _no_cells(k: int) -> RolloutStats:
         start_features=torch.zeros(k, 3),
         ic_versions=torch.full((1, 1), -1),
     )
+
+
+def _update(method: PopulationMixin, k: int) -> None:
+    """One `update` with a plan due: the clock is moved on by one plan interval first."""
+    ctx = method.ctx
+    steps = int(PLAN_EVERY_EPISODES_DEFAULT * ctx.task.max_steps) * ctx.num_envs
+    ctx.counter.add_train(steps)
+    method.update(1, _no_cells(k))
 
 
 def _states(qpos: list[float], qvel: list[float]) -> StartStates:
@@ -70,7 +79,7 @@ def test_ball_children_within_radius_and_valid(
     method.replace(torch.arange(4), _states([0.0, 0.5, 3.0, 1.0], [0.0, 0.0, 0.0, 7.5]))
     score.lp = torch.tensor([0.0, 1.0, 3.0, 2.0])  # IC 2 (angle 3.0) is the only parent
 
-    method.update(0, _no_cells(4))
+    _update(method, 4)
     table = method.ic_states()
 
     children = table.index(torch.tensor([0, 1, 3]))
@@ -92,7 +101,7 @@ def test_ball_invalid_children_fall_back_to_task_start(
         ctx.task, "is_valid", lambda s: torch.zeros(s.n, dtype=torch.bool)
     )
 
-    method.update(0, _no_cells(4))
+    _update(method, 4)
     table = method.ic_states()
 
     replaced = torch.tensor([0, 1, 3])
@@ -117,7 +126,7 @@ def test_ball_children_stay_inside_start_box_even_when_is_valid_accepts_all(
         ctx.task, "is_valid", lambda s: torch.ones(s.n, dtype=torch.bool)
     )
 
-    method.update(0, _no_cells(4))
+    _update(method, 4)
 
     unit = _norm(method.ic_states())
     assert bool(((unit >= 0.0) & (unit <= 1.0)).all())
@@ -134,7 +143,7 @@ def test_genetic_replaces_bottom_p_with_children_of_top_p(
     method.replace(torch.arange(10), _states(angles, [0.0] * 10))
     score.lp = torch.arange(10, dtype=torch.float32)  # ICs 0, 1 worst; 8, 9 best
 
-    method.update(0, _no_cells(10))
+    _update(method, 10)
     table = method.ic_states()
 
     parents = _norm(table.index(torch.tensor([8, 9])))
@@ -167,7 +176,7 @@ def _mean_child_novelty(
         torch.zeros(1, 1), torch.zeros(1, 1), torch.zeros(1, 0)
     )
 
-    method.update(0, _no_cells(40))
+    _update(method, 40)
 
     children = method.ic_states().index(torch.arange(20))
     features = ctx.task.state_features(children.qpos, children.qvel, children.extra)
@@ -197,38 +206,6 @@ def test_knn_novelty_is_mean_distance_to_k_nearest() -> None:
 
 
 @pytest.mark.parametrize("cls", [Ball, Genetic])
-def test_no_cull_when_scores_flat(
-    cls: type[Ball] | type[Genetic], make_ctx: MakeCtx, fixed_score: MakeScore
-) -> None:
-    torch.manual_seed(0)
-    method, score, _ = _build(cls, make_ctx, fixed_score, spread_threshold=0.1)
-    before = method.ic_states()
-    score.lp = torch.tensor([1.0, 1.02, 0.99, 1.01])  # spread 0.03 / median 1.0 < 0.1
-
-    method.update(0, _no_cells(4))
-
-    assert torch.equal(method.ic_states().qpos, before.qpos)
-    assert score.forgotten == []
-
-
-@pytest.mark.parametrize("cls", [Ball, Genetic])
-def test_no_cull_when_fewer_than_two_ics_trusted(
-    cls: type[Ball] | type[Genetic], make_ctx: MakeCtx, fixed_score: MakeScore
-) -> None:
-    torch.manual_seed(0)
-    # threshold 0 so only the trusted-count rule can stop the cull
-    method, score, _ = _build(cls, make_ctx, fixed_score, spread_threshold=0.0)
-    before = method.ic_states()
-    score.lp = torch.tensor([0.0, 5.0, 0.0, 0.0])
-    score.trusted = torch.tensor([False, True, False, False])
-
-    method.update(0, _no_cells(4))
-
-    assert torch.equal(method.ic_states().qpos, before.qpos)
-    assert score.forgotten == []
-
-
-@pytest.mark.parametrize("cls", [Ball, Genetic])
 def test_screening_charges_screen_steps(
     cls: type[Ball] | type[Genetic], make_ctx: MakeCtx, fixed_score: MakeScore
 ) -> None:
@@ -239,7 +216,7 @@ def test_screening_charges_screen_steps(
     )
     score.lp = torch.tensor([0.0, 1.0, 2.0, 3.0])  # 2 children
 
-    method.update(0, _no_cells(4))
+    _update(method, 4)
 
     # Task starts hang still, so their children pass on the first try; 0.5 s is 10 control
     # steps of 0.05 s each.
@@ -264,7 +241,7 @@ def test_screening_uses_task_speed_bound_not_default(
     method.replace(torch.arange(4), _states([0.0] * 4, [6.0] * 4))
     score.lp = torch.tensor([0.0, 1.0, 2.0, 3.0])
 
-    method.update(0, _no_cells(4))
+    _update(method, 4)
 
     assert method.ic_states().qvel[:2, 0].tolist() == pytest.approx(
         [6.0, 6.0], abs=0.01
@@ -310,7 +287,7 @@ def test_untrusted_ics_are_never_culled(
     score.lp = torch.tensor([0.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0])
     score.trusted = torch.tensor([True] * 4 + [False] * 4)
 
-    method.update(0, _no_cells(8))
+    _update(method, 8)
 
     assert torch.equal(method.ic_states().qpos[4:], before.qpos[4:])
     # 4 trusted: walk/ball keep ceil(0.5 * 4) = 2, genetic culls min(ceil(0.5 * 4), 2) = 2
@@ -338,7 +315,7 @@ def test_parents_drawn_only_from_trusted_ics(
 
     monkeypatch.setattr(ctx.rollouts, "random_walk", spy)
 
-    method.update(0, _no_cells(8))
+    _update(method, 8)
 
     # kept: trusted ICs 3 and 2 (angles 0.6 and 0.4)
     parent_angles = starts_seen[0].qpos[:, 0]
@@ -358,9 +335,9 @@ def test_children_survive_until_measured(
     score.untrust_on_forget = True
     score.lp = torch.arange(8, dtype=torch.float32)  # 0-3 replaced at the first update
 
-    method.update(0, _no_cells(8))
+    _update(method, 8)
     children = method.ic_states().index(torch.arange(4))
-    method.update(20, _no_cells(8))
+    _update(method, 8)
 
     assert torch.equal(method.ic_states().qpos[:4], children.qpos)
     assert score.forgotten == [[0, 1, 2, 3], [4, 5]]
@@ -397,7 +374,7 @@ def test_flat_box_dim_is_never_moved_by_ball_noise(
     method.replace(torch.arange(4), _states([0.0, 0.0, 2.0, 0.0], [0.0] * 4))
     score.lp = torch.tensor([0.0, 1.0, 3.0, 2.0])
 
-    method.update(0, _no_cells(4))
+    _update(method, 4)
     table = method.ic_states()
 
     # Children are near the parent at angle 2.0 (not task-start fallbacks near 0) and
@@ -435,7 +412,7 @@ def test_worse_parent_gets_larger_sigma(
     )
     score.lp = torch.arange(16, dtype=torch.float32)
 
-    method.update(0, _no_cells(16))
+    _update(method, 16)
     table = method.ic_states()
 
     corners = _norm(table.index(torch.tensor([15, 8])))  # A (better), B (worse)
@@ -466,7 +443,7 @@ def test_worse_parent_gets_larger_radius(
     )
     score.lp = torch.arange(8, dtype=torch.float32)
 
-    method.update(0, _no_cells(8))
+    _update(method, 8)
     table = method.ic_states()
 
     parents = _norm(table.index(torch.tensor([7, 6])))

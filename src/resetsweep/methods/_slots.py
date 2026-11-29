@@ -32,6 +32,17 @@ def vector_steps(ctx: MethodContext) -> int:
     return ctx.counter.train // ctx.num_envs
 
 
+def interval_vsteps(episodes: float, max_steps: int, *, name: str) -> int:
+    """`episodes` episode lengths of `max_steps` in whole vector steps, rounded up, at least
+    1. The count is read as the decimal it prints as (`Fraction(str(x))`): 0.1 episodes of a
+    100-step task is 10 vector steps, where the binary float 0.1 (just above 1/10) would give
+    11. `name` is the setting's name, for the error on a count that is not positive and
+    finite."""
+    if not (math.isfinite(episodes) and episodes > 0.0):
+        raise ValueError(f"{name} must be positive and finite, got {episodes}")
+    return max(1, math.ceil(Fraction(str(episodes)) * max_steps))
+
+
 class ICVersions:
     """Version of each IC slot and of each env's episode-start IC, on device.
 
@@ -172,11 +183,6 @@ class SlotBuffer(Visited):
             )
         if not 0.0 < promote_frac <= 1.0:
             raise ValueError(f"promote_frac must be in (0, 1], got {promote_frac}")
-        if not (math.isfinite(promote_every_episodes) and promote_every_episodes > 0.0):
-            raise ValueError(
-                f"promote_every_episodes must be positive and finite, got "
-                f"{promote_every_episodes}"
-            )
         if ctx.score.capacity != ic_capacity:
             raise ValueError(
                 f"score capacity {ctx.score.capacity} must equal ic_capacity {ic_capacity}"
@@ -184,8 +190,9 @@ class SlotBuffer(Visited):
         self._score: Score = ctx.score
         self._ic_capacity = ic_capacity
         self._replace_max = math.ceil(promote_frac * ic_capacity)
-        interval = Fraction(str(promote_every_episodes)) * ctx.task.max_steps
-        self._interval_vsteps = max(1, math.ceil(interval))
+        self._interval_vsteps = interval_vsteps(
+            promote_every_episodes, ctx.task.max_steps, name="promote_every_episodes"
+        )
         self._last_promotion_vsteps = 0
         self._ic_size = 0  # filled slots are the prefix [0, _ic_size)
         d = ctx.device

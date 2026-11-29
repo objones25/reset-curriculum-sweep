@@ -16,9 +16,23 @@ Contract (train.py relies on it):
 - The method drives its score: `reset` records outcomes (stale ones dropped) and `update`
   calls `score.observe_rollout` (stale cells dropped). train.py must not call either.
 - `update(it, stats)` needs `stats.ic_versions` (ValueError if None), stacked from
-  `episode_versions()` once per step. Every `update_every` iterations the subclass's plan
-  runs: it names the slots to replace and proposes one child per slot. Plans rank, cull
-  and pick parents among trusted ICs only (`_ranked`); untrusted ICs stay until measured.
+  `episode_versions()` once per step. A plan is due once `plan_every_episodes *
+  task.max_steps` vector steps (`_slots.interval_vsteps`, `_slots.vector_steps`) have
+  passed since the last plan that changed the population; the first waits one interval
+  from the start, and a due plan that changes nothing leaves the mark, so the next `update`
+  tries again (the clock of `SlotBuffer`, spec 5.2-5.3). `it` is not read.
+- A due plan (spec 5.3), the same in every subclass:
+  - *informative score* (`_informative`: at least 2 trusted slots and `spread_ok` at
+    `spread_threshold`): the subclass's `_plan` runs; it names the slots to replace and
+    proposes one child per slot. Score plans rank, cull and pick parents among trusted ICs
+    only (`_ranked`); untrusted ICs stay until measured.
+  - *flat or untrusted score*: exploratory replacement. Of the `n` slots with at least one
+    fresh full outcome since they were filled, `ceil(EXPLORE_FRAC * n)` are drawn as
+    targets and as many parents uniformly from the other `n - m`, all by `ctx.gen`, and
+    each target gets `_explore(parent)`: the subclass's own proposal at its widest setting.
+    Targets are chosen by outcome count, never by trust, so a flat and an untrusted score
+    behave alike. With fewer than 2 such slots the plan is skipped.
+  Each attempt is counted once, by kind and cause (`diagnostics`).
 - Children go through `_children`: a candidate is kept only when it is finite, inside
   `task.start_box` and accepted by `task.is_valid`, and (when `screen_seconds > 0`) passes
   a zero-action hold screen with `speed_max` = the largest |qvel| bound of `start_box`.
@@ -26,26 +40,46 @@ Contract (train.py relies on it):
 - Replacing a slot bumps its version (`ICVersions`), clears its ever-succeeded bit and calls
   `score.forget`; outcomes and cells from episodes that started on the old IC become -1.
 
-Host syncs: `reset` adds none beyond `mix_task_start`'s. `update` syncs freely, but only on
-update iterations, which is also the only place rollouts and screens run.
+Host syncs: `reset` adds none beyond `mix_task_start`'s. `update` syncs freely, but only
+when a plan is due (the clock is a host-side count), which is also the only place rollouts
+and screens run.
 """
 
 import math
 from collections.abc import Callable
-from typing import ClassVar
+from typing import ClassVar, Final, Literal, get_args
 
 import torch
 from torch import Tensor
 
-from resetsweep.methods._slots import ICVersions
-from resetsweep.methods.base import MethodBase, MethodContext, mix_task_start, to_device
+from resetsweep.methods._slots import ICVersions, interval_vsteps, vector_steps
+from resetsweep.methods.base import (
+    MethodBase,
+    MethodContext,
+    mix_task_start,
+    spread_ok,
+    to_device,
+)
 from resetsweep.scores.base import Score
 from resetsweep.tasks.base import canonicalize
 from resetsweep.types import InvalidStartState, Outcomes, RolloutStats, StartStates
 
 R_DEFAULT = 4
-UPDATE_EVERY_DEFAULT = 20
 TRIES_DEFAULT = 8
+SPREAD_THRESHOLD_DEFAULT: Final = 0.1
+PLAN_EVERY_EPISODES_DEFAULT: Final = 2.0
+EXPLORE_FRAC: Final = 0.1
+
+# Plan counters (spec 5.3; W4 section 11, instrument 3), one per (kind, cause). Each plan
+# attempt adds 1 to exactly one; `plans_explore` and `plans_skipped` are their causes' sums.
+PlanReason = Literal[
+    "score",
+    "explore_untrusted",
+    "explore_flat",
+    "skipped_too_few_measured",
+    "skipped_score_plan_empty",
+]
+PLAN_REASONS: Final[tuple[PlanReason, ...]] = get_args(PlanReason)
 
 # Spec section 5.4: these methods take S1, S3, S4, S5, S7 (classifier, RND) and the controls.
 POPULATION_SCORES = frozenset(
@@ -77,7 +111,7 @@ def population_size(num_envs: int, *, R: int = R_DEFAULT) -> int:
 
 class PopulationMixin(MethodBase):
     """K ICs shared by R envs each, IC versioning and the child filter; see the module
-    docstring. Subclasses implement `_plan`."""
+    docstring. Subclasses implement `_plan` and `_explore`."""
 
     accepts_scores: ClassVar[frozenset[str]] = POPULATION_SCORES
 
@@ -86,9 +120,10 @@ class PopulationMixin(MethodBase):
         ctx: MethodContext,
         *,
         R: int,
-        update_every: int,
+        plan_every_episodes: float,
         tries: int,
         screen_seconds: float,
+        spread_threshold: float,
     ) -> None:
         if ctx.score is None:
             raise ValueError(f"{self.name} needs a score; ctx.score is None")
@@ -98,17 +133,21 @@ class PopulationMixin(MethodBase):
                 f"score capacity {ctx.score.capacity} must equal K = {k} "
                 f"(num_envs // R = {ctx.num_envs} // {R})"
             )
-        if update_every < 1 or tries < 1:
-            raise ValueError(
-                f"update_every and tries must be at least 1, got {update_every}, {tries}"
-            )
+        if tries < 1:
+            raise ValueError(f"tries must be at least 1, got {tries}")
+        if spread_threshold < 0:
+            raise ValueError(f"spread_threshold must be >= 0, got {spread_threshold}")
         if screen_seconds < 0:
             raise ValueError(f"screen_seconds must be >= 0, got {screen_seconds}")
         super().__init__(ctx)
         self._score: Score = ctx.score
         self._r = R
         self._k = k
-        self._update_every = update_every
+        self._interval_vsteps = interval_vsteps(
+            plan_every_episodes, ctx.task.max_steps, name="plan_every_episodes"
+        )
+        self._last_plan_vsteps = 0
+        self._spread_threshold = spread_threshold
         self._tries = tries
         self._screen_seconds = screen_seconds
         d = ctx.device
@@ -119,6 +158,8 @@ class PopulationMixin(MethodBase):
         self._nq = self._qpos.shape[1]
         self._versions = ICVersions(k, ctx.num_envs, d, owner=self.name)
         self._ever = torch.zeros(k + 1, dtype=torch.bool, device=d)
+        # fresh full outcomes per slot since it was filled; row k collects ignored rows
+        self._n_outcomes = torch.zeros(k + 1, dtype=torch.long, device=d)
         box = ctx.task.start_box
         self._low = box.low.to(d, torch.float32)
         self._high = box.high.to(d, torch.float32)
@@ -135,6 +176,7 @@ class PopulationMixin(MethodBase):
             )
         self._replaced_total = 0
         self._fallback_total = 0
+        self._plans: dict[PlanReason, int] = dict.fromkeys(PLAN_REASONS, 0)
 
     # Method protocol -----------------------------------------------------------------
 
@@ -161,12 +203,18 @@ class PopulationMixin(MethodBase):
         return states, ids
 
     def update(self, it: int, stats: RolloutStats) -> dict[str, float]:
+        del it
         self._score.observe_rollout(self._versions.current_cells(stats))
-        if it % self._update_every == 0:
-            plan = self._plan()
+        now = vector_steps(self.ctx)
+        if now - self._last_plan_vsteps >= self._interval_vsteps:
+            reason, plan = self._due_plan()
+            self._plans[reason] += 1
             if plan is not None:
                 targets, propose = plan
                 self._write(targets, self._children(targets.numel(), propose))
+                # The interval runs from the last plan that changed the population: a
+                # skipped one does not push the next back a whole interval.
+                self._last_plan_vsteps = now
         return {}
 
     def episode_versions(self) -> Tensor:
@@ -182,7 +230,12 @@ class PopulationMixin(MethodBase):
         success since they entered the population. `stale_outcome_share`: cumulative share
         of IC-started outcomes dropped because the IC was replaced. `replaced_total`:
         slots replaced so far (children and `replace` calls); `fallback_total`: children
-        that fell back to a task start after `tries` rejected proposals."""
+        that fell back to a task start after `tries` rejected proposals. Plan attempts so
+        far, each in exactly one counter: `plans_score`; `plans_explore_untrusted` (fewer
+        than 2 trusted slots) and `plans_explore_flat` (the spread test failed), summed in
+        `plans_explore`; `plans_skipped_too_few_measured` (exploring, but fewer than 2
+        slots with a fresh outcome) and `plans_skipped_score_plan_empty` (informative, but
+        `_plan` returned None), summed in `plans_skipped`."""
         p_task = self.ctx.p_task
         entropy = -p_task * math.log(p_task) if p_task > 0 else 0.0
         if p_task < 1:
@@ -194,7 +247,17 @@ class PopulationMixin(MethodBase):
             "stale_outcome_share": self._versions.stale_share(),
             "replaced_total": float(self._replaced_total),
             "fallback_total": float(self._fallback_total),
+            **self._plan_counts(),
         }
+
+    def _plan_counts(self) -> dict[str, float]:
+        p = self._plans
+        counts = {f"plans_{reason}": float(n) for reason, n in p.items()}
+        counts["plans_explore"] = float(p["explore_untrusted"] + p["explore_flat"])
+        counts["plans_skipped"] = float(
+            p["skipped_too_few_measured"] + p["skipped_score_plan_empty"]
+        )
+        return counts
 
     def replace(self, slots: Tensor, states: StartStates) -> None:
         """Put `states` into population `slots` (bump versions, `score.forget`). Raises
@@ -212,11 +275,58 @@ class PopulationMixin(MethodBase):
             )
         self._write(slots.to(self.ctx.device), states)
 
-    # Subclass hook ---------------------------------------------------------------------
+    # Subclass hooks --------------------------------------------------------------------
 
     def _plan(self) -> tuple[Tensor, ProposeFn] | None:
-        """Slots to replace (ascending) and a proposer of one child per slot, or None."""
+        """The score plan, run only when `_informative()`: slots to replace (ascending) and
+        a proposer of one child per slot, or None."""
         raise NotImplementedError
+
+    def _explore(self, parents: Tensor) -> StartStates:
+        """One child per slot of `parents`, by the method's proposal at its widest setting
+        (exploratory replacement, spec 5.3)."""
+        raise NotImplementedError
+
+    # Plan choice (spec 5.3) --------------------------------------------------------------
+
+    def _informative(self) -> bool:
+        """At least 2 trusted slots and the spread test (`spread_ok`) passes."""
+        lp, trusted = self._score.values(torch.arange(self._k, device=self.ctx.device))
+        return spread_ok(lp, trusted, self._spread_threshold)
+
+    def _due_plan(self) -> tuple[PlanReason, tuple[Tensor, ProposeFn] | None]:
+        """The plan for a due interval and its counter (`PLAN_REASONS`); one path for every
+        subclass."""
+        if self._informative():
+            plan = self._plan()
+            return ("score" if plan is not None else "skipped_score_plan_empty"), plan
+        _, trusted = self._score.values(torch.arange(self._k, device=self.ctx.device))
+        cause: PlanReason = (
+            "explore_untrusted" if int(trusted.sum()) < 2 else "explore_flat"
+        )
+        plan = self._explore_plan()
+        return (cause if plan is not None else "skipped_too_few_measured"), plan
+
+    def _explore_plan(self) -> tuple[Tensor, ProposeFn] | None:
+        """Exploratory replacement: `ceil(EXPLORE_FRAC * n)` of the `n` slots with a fresh
+        outcome, drawn by `ctx.gen`, each a child of a parent drawn uniformly from the other
+        measured slots. None when fewer than 2 slots are measured."""
+        gen, d = self.ctx.gen, self.ctx.device
+        measured = (self._n_outcomes[: self._k] > 0).nonzero(as_tuple=True)[0]
+        n = measured.numel()
+        if n < 2:
+            return None
+        m = math.ceil(EXPLORE_FRAC * n)
+        perm = measured[torch.randperm(n, generator=gen, device=d)]
+        rest = perm[m:]
+        parents = rest[torch.randint(rest.numel(), (m,), generator=gen, device=d)]
+        order = torch.argsort(perm[:m])  # ascending targets, each keeping its parent
+        targets, parents = perm[:m][order], parents[order]
+
+        def propose(rows: Tensor) -> StartStates:
+            return self._explore(parents[rows])
+
+        return targets, propose
 
     # Helpers for subclasses --------------------------------------------------------------
 
@@ -345,6 +455,7 @@ class PopulationMixin(MethodBase):
         self._extra[slots] = states.extra
         self._versions.bump(slots)
         self._ever[slots] = False
+        self._n_outcomes[slots] = 0
         self._score.forget(slots)
         self._replaced_total += slots.numel()
 
@@ -357,3 +468,4 @@ class PopulationMixin(MethodBase):
         successes.index_add_(0, slot, outcomes.success.long())
         self._ever |= successes > 0
         self._ever[self._k] = False
+        self._n_outcomes.index_add_(0, slot, torch.ones_like(slot))

@@ -21,16 +21,17 @@ TASKS_UNDER_TEST = ("pendulum_sparse", "maze")
 # Small overrides so every method works at 32 envs, keyed by method. They only add keys the
 # arm leaves unset. Constraints they satisfy:
 # - population methods (walk, ball, genetic) need num_envs // R >= 2: R = 4 gives K = 8;
-#   update_every=1 makes the plan (rollouts, screens) run inside the two iterations;
+#   plan_every_episodes=0.01 (one vector step on pendulum) makes the plan (rollouts,
+#   screens) due at every update inside the two iterations;
 # - buffer_scored and visited_count need capacity >= num_envs and ic_capacity <= capacity;
 # - own_success keeps its default table (max_trajectories=16), which is small already.
 METHOD_OVERRIDES: dict[str, dict[str, Any]] = {
     "visited": {"capacity": 64},
     "buffer_scored": {"capacity": 64, "ic_capacity": 32},
     "visited_count": {"capacity": 64, "ic_capacity": 32},
-    "walk": {"R": 4, "update_every": 1, "walk_steps": 4},
-    "ball": {"R": 4, "update_every": 1},
-    "genetic": {"R": 4, "update_every": 1},
+    "walk": {"R": 4, "plan_every_episodes": 0.01, "walk_steps": 4},
+    "ball": {"R": 4, "plan_every_episodes": 0.01},
+    "genetic": {"R": 4, "plan_every_episodes": 0.01},
 }
 
 PPO = PPOConfig(

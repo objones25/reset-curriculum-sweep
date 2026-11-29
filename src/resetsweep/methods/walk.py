@@ -7,26 +7,30 @@ output is unfiltered (`Rollouts.random_walk`), so every child still goes through
 population filter (finite, inside `start_box`, `task.is_valid`); a rejected child is walked
 again from the same parent, up to `tries` times, then falls back to the task start.
 
-Every `update_every` iterations, among the `n` trusted ICs only: the top
-`ceil(keep_top * n)` by score are kept and the other trusted ICs are replaced (ours:
-`keep_top` is the share kept, which is also the parent pool). Untrusted ICs (including
-children not yet measured) are never culled and never parents; with fewer than 2 trusted
-ICs nothing is replaced. Each replaced IC gets a parent drawn from the kept ones with weight
-`rank^-parent_power` (rank 1 = best; 0 makes the draw uniform), and its child is the state
-after `walk_steps` control steps of uniform random actions held for `action_hold` steps.
-Every walk step is charged to the step counter as kind "walk". There is no spread rule
-here (the spec gives it to `ball` and `genetic` only). The `p_task` share of resets goes to
-the task start before any IC is chosen (`mix_task_start`); every other reset restarts from
-the env's own IC, trusted or not, because measuring untrusted ICs is how they become
-trusted. Walk has no separate `base_frac` setting.
+A plan is due every `plan_every_episodes` episode lengths (`PopulationMixin`). When the
+score is informative (at least 2 trusted ICs and the relative spread reaches
+`spread_threshold`, as in `ball` and `genetic`; spec 5.3), among the `n` trusted ICs only:
+the top `ceil(keep_top * n)` by score are kept and the other trusted ICs are replaced
+(ours: `keep_top` is the share kept, which is also the parent pool). Untrusted ICs
+(including children not yet measured) are never culled and never parents. Each replaced
+IC gets a parent drawn from the kept ones with weight `rank^-parent_power` (rank 1 = best;
+0 makes the draw uniform). When the score is flat or untrusted, the plan is the
+population's exploratory replacement (spec 5.3), whose children are walks too. A child is
+the state after `walk_steps` control steps of uniform random actions held for
+`action_hold` steps. Every walk step is charged to the step counter as kind "walk". The
+`p_task` share of resets goes to the task start before any IC is chosen
+(`mix_task_start`); every other reset restarts from the env's own IC, trusted or not,
+because measuring untrusted ICs is how they become trusted. Walk has no separate
+`base_frac` setting.
 """
 
 from torch import Tensor
 
 from resetsweep.methods._population import (
+    PLAN_EVERY_EPISODES_DEFAULT,
     R_DEFAULT,
+    SPREAD_THRESHOLD_DEFAULT,
     TRIES_DEFAULT,
-    UPDATE_EVERY_DEFAULT,
     PopulationMixin,
     ProposeFn,
 )
@@ -49,8 +53,9 @@ class Walk(PopulationMixin):
         action_hold: int = 5,
         parent_power: float = 1.0,
         keep_top: float = 0.2,
-        update_every: int = UPDATE_EVERY_DEFAULT,
+        plan_every_episodes: float = PLAN_EVERY_EPISODES_DEFAULT,
         tries: int = TRIES_DEFAULT,
+        spread_threshold: float = SPREAD_THRESHOLD_DEFAULT,
     ) -> None:
         if walk_steps < 1 or action_hold < 1:
             raise ValueError(
@@ -61,7 +66,12 @@ class Walk(PopulationMixin):
         if not 0.0 < keep_top <= 1.0:
             raise ValueError(f"keep_top must be in (0, 1], got {keep_top}")
         super().__init__(
-            ctx, R=R, update_every=update_every, tries=tries, screen_seconds=0.0
+            ctx,
+            R=R,
+            plan_every_episodes=plan_every_episodes,
+            tries=tries,
+            screen_seconds=0.0,
+            spread_threshold=spread_threshold,
         )
         self._walk_steps = walk_steps
         self._action_hold = action_hold
@@ -78,8 +88,12 @@ class Walk(PopulationMixin):
         targets, parents, _ = plan
 
         def propose(rows: Tensor) -> StartStates:
-            return self.ctx.rollouts.random_walk(
-                self._rows(parents[rows]), self._walk_steps, self._action_hold
-            )
+            return self._explore(parents[rows])
 
         return targets, propose
+
+    def _explore(self, parents: Tensor) -> StartStates:
+        """A walk from each parent; walk has one setting, so explore and plan walk alike."""
+        return self.ctx.rollouts.random_walk(
+            self._rows(parents), self._walk_steps, self._action_hold
+        )

@@ -417,7 +417,12 @@ def test_run_stops_at_step_budget_including_extra_steps() -> None:
     budget = 200
     spec = _spec(
         method="walk",
-        method_kw={"R": 2, "update_every": 1, "walk_steps": 5, "keep_top": 0.5},
+        method_kw={
+            "R": 2,
+            "plan_every_episodes": 0.01,
+            "walk_steps": 5,
+            "keep_top": 0.5,
+        },
         score="random",
         step_budget=budget,
     )
