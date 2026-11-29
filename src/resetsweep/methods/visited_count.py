@@ -19,8 +19,11 @@ with probability proportional to the `visit_count` score's lp, 1 / sqrt(count + 
 - `embedding`: ring neighbours within `radius` in the embedding of an internal
   `step_distance` model (2407.08464), trained on consecutive visited states of one episode.
 
-Cost: counts are recomputed right after each promotion (every `update_every` updates),
-never in `reset`. A neighbour count is chunked `torch.cdist` of the IC table against the
+Promotion and its interval follow `SlotBuffer` (spec 5.2): at most once every
+`promote_every_episodes` episode lengths, every slot eligible, the lowest draw probability
+first with ties in a random order.
+
+Cost: counts are recomputed right after each promotion, never in `reset`. A neighbour count is chunked `torch.cdist` of the IC table against the
 ring on device, O(ic_capacity * ring) per recompute. `reset` draws by inverse CDF from a
 table rebuilt at the same time, O(k log ic_capacity) for k resetting envs; the IC table
 itself only changes at promotion, so the draw table never points at a replaced state.
@@ -35,6 +38,7 @@ from torch import Tensor
 
 from resetsweep.methods._slots import (
     IC_CAPACITY_DEFAULT,
+    PROMOTE_EVERY_EPISODES_DEFAULT,
     PROMOTE_FRAC_DEFAULT,
     SlotBuffer,
 )
@@ -88,7 +92,7 @@ class VisitedCount(SlotBuffer):
         min_fill: int | None = None,
         count: CountRule = "neighbour",
         radius: float = 0.5,
-        update_every: int = 1,
+        promote_every_episodes: float = PROMOTE_EVERY_EPISODES_DEFAULT,
         ic_capacity: int = IC_CAPACITY_DEFAULT,
         promote_frac: float = PROMOTE_FRAC_DEFAULT,
     ) -> None:
@@ -107,7 +111,7 @@ class VisitedCount(SlotBuffer):
             min_fill=min_fill,
             ic_capacity=ic_capacity,
             promote_frac=promote_frac,
-            update_every=update_every,
+            promote_every_episodes=promote_every_episodes,
         )
         self._visit_score: VisitCount = score
         self._rule: CountRule = count

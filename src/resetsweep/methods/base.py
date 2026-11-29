@@ -38,6 +38,7 @@ METHODS = make_registry("method")
 P_TASK_DEFAULT = 0.5
 P_TASK_SWEEP = (0.0, 0.2, 0.5, 0.8, 1.0)
 TASK_START_IC_ID = -1
+SPREAD_EPS = 1e-8
 
 DrawFn = Callable[[Tensor], tuple[StartStates, Tensor]]
 """A pool draw for the rows `mix_task_start` sends to the pool: given those rows' env ids
@@ -189,6 +190,17 @@ def mix_task_start(
     inverse = torch.empty_like(order)
     inverse[order] = torch.arange(n, device=ctx.device)
     return StartStates.cat(parts).index(inverse), torch.cat(ids)[inverse]
+
+
+def spread_ok(lp: Tensor, trusted: Tensor, threshold: float) -> bool:
+    """Cull only when at least 2 ICs are trusted and their relative spread
+    `(max - min) / max(|median|, 1e-8)` reaches `threshold` (2503.19037 L298-312
+    analogue: no selection while all scores are near equal)."""
+    values = lp[trusted]
+    if values.numel() < 2:
+        return False
+    scale = max(abs(float(values.median())), SPREAD_EPS)
+    return float(values.max() - values.min()) / scale >= threshold
 
 
 def _check_draw(states: StartStates, ic_ids: Tensor, k: int) -> None:

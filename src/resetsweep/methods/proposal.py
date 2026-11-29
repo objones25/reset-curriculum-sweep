@@ -47,7 +47,7 @@ from resetsweep.methods._population import (
     PopulationMixin,
     ProposeFn,
 )
-from resetsweep.methods.base import METHODS, MethodContext
+from resetsweep.methods.base import METHODS, MethodContext, spread_ok
 from resetsweep.types import StartStates
 
 
@@ -111,7 +111,7 @@ class Ball(PopulationMixin):
 
     def _plan(self) -> tuple[Tensor, ProposeFn] | None:
         order, lp, trusted = self._ranked()
-        if not self._spread_ok(lp, trusted, self._spread_threshold):
+        if not spread_ok(lp, trusted, self._spread_threshold):
             return None
         plan = self._keep_plan(
             order, keep_top=self._keep_top, parent_power=self._parent_power
@@ -186,7 +186,7 @@ class Genetic(PopulationMixin):
 
     def _plan(self) -> tuple[Tensor, ProposeFn] | None:
         order, lp, trusted = self._ranked()
-        if not self._spread_ok(lp, trusted, self._spread_threshold):
+        if not spread_ok(lp, trusted, self._spread_threshold):
             return None
         n = order.numel()  # trusted slots only (see `_ranked`)
         m = min(math.ceil(self._p * n), n // 2)

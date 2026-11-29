@@ -46,7 +46,6 @@ from resetsweep.types import InvalidStartState, Outcomes, RolloutStats, StartSta
 R_DEFAULT = 4
 UPDATE_EVERY_DEFAULT = 20
 TRIES_DEFAULT = 8
-SPREAD_EPS = 1e-8
 
 # Spec section 5.4: these methods take S1, S3, S4, S5, S7 (classifier, RND) and the controls.
 POPULATION_SCORES = frozenset(
@@ -235,17 +234,6 @@ class PopulationMixin(MethodBase):
         ]
         order = perm[torch.argsort(lp[perm], descending=True, stable=True)]
         return order, lp, trusted
-
-    @staticmethod
-    def _spread_ok(lp: Tensor, trusted: Tensor, threshold: float) -> bool:
-        """Cull only when at least 2 ICs are trusted and their relative spread
-        `(max - min) / max(|median|, 1e-8)` reaches `threshold` (2503.19037 L298-312
-        analogue: no selection while all scores are near equal)."""
-        values = lp[trusted]
-        if values.numel() < 2:
-            return False
-        scale = max(abs(float(values.median())), SPREAD_EPS)
-        return float(values.max() - values.min()) / scale >= threshold
 
     def _keep_plan(
         self, order: Tensor, *, keep_top: float, parent_power: float

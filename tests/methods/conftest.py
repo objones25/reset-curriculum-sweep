@@ -31,9 +31,10 @@ def make_ctx(pendulum: Task) -> Callable[..., MethodContext]:
         p_task: float = P_TASK_DEFAULT,
         num_envs: int = NUM_ENVS,
         score: Score | None = None,
+        seed: int = 0,
     ) -> MethodContext:
         task = task or pendulum
-        gen = torch.Generator().manual_seed(0)
+        gen = torch.Generator().manual_seed(seed)
         counter = StepCounter(budget=10**9)
         rollouts = Rollouts(task, device="cpu", counter=counter, gen=gen, nworld_max=16)
         return MethodContext(

@@ -9,8 +9,17 @@ PLR (papers/text/2010.03934_prioritized-level-replay.txt):
   episodes sampled so far and C_i is the episode count at which l_i was last sampled.
 - Algorithm 4, L1787/L1802/L1812/L1817: c <- c + 1 per sampled episode, C_i <- c when l_i is
   sampled, and a newly added level starts with C_i = 0.
-Here a level is an IC-table slot: a newly promoted slot gets C_i = 0, every reset row (task
-start or table) adds 1 to c, and a drawn slot gets C_i = c.
+Here a level is an IC-table slot: every reset row (task start or table) adds 1 to c, a drawn
+slot gets C_i = c, and a newly promoted slot also gets C_i = c (spec 5.2), not PLR's 0, which
+gave a new slot the largest staleness weight at once.
+
+Replacement (spec 5.2, `SlotBuffer`): a slot is eligible once it has `min_count` fresh full
+outcomes since it was filled, whatever its trust, so a slot lives at least 3 of its own
+episodes and an untrusted score cannot freeze the table. Eligible slots go lowest score
+part P_S first, ties at random, when the score is informative (at least 2 trusted slots and
+`spread_ok(lp, trusted, 0.1)`); otherwise in a random order (exploratory replacement, spec
+5.3). The staleness and rehearsal terms shape the draw only; they no longer choose what is
+replaced.
 """
 
 import torch
@@ -18,15 +27,17 @@ from torch import Tensor
 
 from resetsweep.methods._slots import (
     IC_CAPACITY_DEFAULT,
+    PROMOTE_EVERY_EPISODES_DEFAULT,
     PROMOTE_FRAC_DEFAULT,
     SlotBuffer,
 )
-from resetsweep.methods.base import METHODS, MethodContext
+from resetsweep.methods.base import METHODS, MethodContext, spread_ok
 from resetsweep.methods.visited import CAPACITY_DEFAULT
 from resetsweep.scores.base import median_fill
 from resetsweep.types import Outcomes, StartStates
 
 REHEARSAL_SUCCESS_MAX = 0.5  # "recent success below 0.5" (plan, Task 16)
+SPREAD_THRESHOLD = 0.1  # spec 5.3: the population methods' spread test, same threshold
 
 
 @METHODS.register("buffer_scored")
@@ -80,7 +91,7 @@ class BufferScored(SlotBuffer):
         lanes: int = 1,
         ic_capacity: int = IC_CAPACITY_DEFAULT,
         promote_frac: float = PROMOTE_FRAC_DEFAULT,
-        update_every: int = 1,
+        promote_every_episodes: float = PROMOTE_EVERY_EPISODES_DEFAULT,
     ) -> None:
         if not 0.0 <= staleness_coef <= 1.0:
             raise ValueError(f"staleness_coef must be in [0, 1], got {staleness_coef}")
@@ -98,7 +109,7 @@ class BufferScored(SlotBuffer):
             min_fill=min_fill,
             ic_capacity=ic_capacity,
             promote_frac=promote_frac,
-            update_every=update_every,
+            promote_every_episodes=promote_every_episodes,
         )
         self._rho = staleness_coef
         self._discount = discount
@@ -140,15 +151,33 @@ class BufferScored(SlotBuffer):
             self._ever[ids] & (self._count[ids] > 0) & (recent < REHEARSAL_SUCCESS_MAX)
         )
 
-    def _probs(self, size: int) -> Tensor:
-        ids = torch.arange(size, device=self.ctx.device)
+    def _score_part(self, ids: Tensor, trusted: Tensor) -> Tensor:
+        """P_S over `ids` (step 2 of the class docstring)."""
+        size = ids.numel()
         uniform = torch.full((size,), 1.0 / size, device=self.ctx.device)
-        trusted = self._trusted(ids)
         p_s = torch.zeros(size, device=self.ctx.device)
         trusted_ids = ids[trusted]
         if trusted_ids.numel() > 0:
             p_s[trusted_ids] = self._score.probs(trusted_ids)
-        p_s = _normalise_or(median_fill(p_s, trusted), uniform)
+        return _normalise_or(median_fill(p_s, trusted), uniform)
+
+    def _eligible(self, size: int) -> Tensor:
+        return self._count[:size] >= self._min_count
+
+    def _replace_priority(self, size: int) -> Tensor | None:
+        """P_S when the score is informative, else None (random replacement). Trusted slots
+        are eligible ones (trust needs `min_count` outcomes too)."""
+        ids = torch.arange(size, device=self.ctx.device)
+        lp, _ = self._score.values(ids)
+        trusted = self._trusted(ids)
+        if not spread_ok(lp, trusted, SPREAD_THRESHOLD):  # also False below 2 trusted
+            return None
+        return self._score_part(ids, trusted)
+
+    def _probs(self, size: int) -> Tensor:
+        ids = torch.arange(size, device=self.ctx.device)
+        uniform = torch.full((size,), 1.0 / size, device=self.ctx.device)
+        p_s = self._score_part(ids, self._trusted(ids))
         p_c = _normalise_or((self._episodes - self._stamp[ids]).float(), uniform)
         p = (1.0 - self._rho) * p_s + self._rho * p_c
         forgotten = self._forgotten(ids).float()
@@ -177,7 +206,7 @@ class BufferScored(SlotBuffer):
         self._count[targets] = 0
         self._disc_count[targets] = 0.0
         self._disc_success[targets] = 0.0
-        self._stamp[targets] = 0
+        self._stamp[targets] = self._episodes
 
 
 def _normalise_or(weights: Tensor, fallback: Tensor) -> Tensor:

@@ -26,7 +26,7 @@ TASKS_UNDER_TEST = ("pendulum_sparse", "maze")
 # - own_success keeps its default table (max_trajectories=16), which is small already.
 METHOD_OVERRIDES: dict[str, dict[str, Any]] = {
     "visited": {"capacity": 64},
-    "buffer_scored": {"capacity": 64, "ic_capacity": 32, "update_every": 1},
+    "buffer_scored": {"capacity": 64, "ic_capacity": 32},
     "visited_count": {"capacity": 64, "ic_capacity": 32},
     "walk": {"R": 4, "update_every": 1, "walk_steps": 4},
     "ball": {"R": 4, "update_every": 1},

@@ -1,4 +1,6 @@
-from collections.abc import Callable, Sequence
+import math
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any
 
 import pytest
 import torch
@@ -12,6 +14,7 @@ from resetsweep.scores.success_band import SuccessBand
 from resetsweep.types import Outcomes, RolloutStats
 
 MakeCtx = Callable[..., MethodContext]
+MakeScore = Callable[[int], Any]  # conftest.FixedScore
 
 
 def _offer(method: BufferScored, qpos_values: Sequence[float]) -> None:
@@ -80,7 +83,7 @@ def _build(
     return method, score
 
 
-def _filled(make_ctx: MakeCtx, **settings: object) -> tuple[BufferScored, Score]:
+def _filled_small(make_ctx: MakeCtx, **settings: object) -> tuple[BufferScored, Score]:
     """A method whose 8-slot IC table was filled from an 8-state ring at update 0."""
     method, score = _build(make_ctx, **settings)  # pyright: ignore[reportArgumentType] # typed settings passed through
     _offer(method, [0.1 * i for i in range(1, 9)])
@@ -106,6 +109,29 @@ def _count(score: Score, slot: int) -> int:
     return int(score.table.count(torch.tensor([slot]))[0])
 
 
+def _advance(ctx: MethodContext, episodes: float) -> None:
+    """Count `episodes` episode lengths of vector steps as training steps."""
+    ctx.counter.add_train(int(episodes * ctx.task.max_steps) * ctx.num_envs)
+
+
+def _measure(
+    method: BufferScored,
+    slots: Iterable[int],
+    n: int,
+    *,
+    env_ids: Iterable[int] | None = None,
+) -> None:
+    """Give each of `slots` `n` fresh full outcomes through `reset`: before each round, the
+    env reporting for a slot is marked as having started its episode on that slot's current
+    version (what a reset onto the slot would have recorded)."""
+    ids = torch.tensor(list(slots), dtype=torch.long)
+    envs = torch.arange(ids.numel()) if env_ids is None else torch.tensor(list(env_ids))
+    assert envs.numel() == ids.numel()
+    for _ in range(n):
+        method._versions.start(envs, ids)  # pyright: ignore[reportPrivateUsage] # episodes started on `slots`
+        method.reset(envs, _outcomes(envs.tolist(), ids, [False] * ids.numel()))
+
+
 def test_resets_use_task_start_until_first_promotion(make_ctx: MakeCtx) -> None:
     torch.manual_seed(0)
     method, _ = _build(make_ctx)
@@ -121,7 +147,7 @@ def test_resets_use_task_start_until_first_promotion(make_ctx: MakeCtx) -> None:
 
 def test_ic_ids_are_table_slots_and_ic_states_is_the_table(make_ctx: MakeCtx) -> None:
     torch.manual_seed(0)
-    method, _ = _filled(make_ctx, capacity=16, ic_capacity=4)
+    method, _ = _filled_small(make_ctx, capacity=16, ic_capacity=4)
 
     states, ids = method.reset(torch.arange(8), None)
     table = method.ic_states()
@@ -133,7 +159,7 @@ def test_ic_ids_are_table_slots_and_ic_states_is_the_table(make_ctx: MakeCtx) ->
 
 def test_staleness_raises_probability_of_unvisited_ic(make_ctx: MakeCtx) -> None:
     torch.manual_seed(0)
-    method, _ = _filled(make_ctx, ic_capacity=4, staleness_coef=0.3)
+    method, _ = _filled_small(make_ctx, ic_capacity=4, staleness_coef=0.3)
 
     _, drawn = method.reset(torch.tensor([0, 1]), None)
 
@@ -149,7 +175,7 @@ def test_staleness_raises_probability_of_unvisited_ic(make_ctx: MakeCtx) -> None
 
 def test_staleness_coef_zero_ignores_staleness(make_ctx: MakeCtx) -> None:
     torch.manual_seed(0)
-    method, _ = _filled(make_ctx, ic_capacity=4, staleness_coef=0.0)
+    method, _ = _filled_small(make_ctx, ic_capacity=4, staleness_coef=0.0)
 
     method.reset(torch.tensor([0, 1]), None)
 
@@ -158,7 +184,7 @@ def test_staleness_coef_zero_ignores_staleness(make_ctx: MakeCtx) -> None:
 
 def _two_slots_with_outcomes(make_ctx: MakeCtx) -> tuple[BufferScored, int, int]:
     """slot_a gets 2 outcomes (1 success), slot_b 3 (1 success); min_count is 3."""
-    method, _ = _filled(
+    method, _ = _filled_small(
         make_ctx, min_count=3, lanes=4, staleness_coef=0.0, rehearsal=0.0
     )
     _, ids = method.reset(torch.arange(8), None)
@@ -191,7 +217,7 @@ def test_untrusted_slots_get_the_median_trusted_probability(make_ctx: MakeCtx) -
 
 def test_score_part_ranks_only_trusted_slots(make_ctx: MakeCtx) -> None:
     torch.manual_seed(0)
-    method, _ = _filled(
+    method, _ = _filled_small(
         make_ctx, min_count=3, lanes=4, staleness_coef=0.0, rehearsal=0.0
     )
     _, ids = method.reset(torch.arange(8), None)
@@ -213,7 +239,9 @@ def test_score_part_ranks_only_trusted_slots(make_ctx: MakeCtx) -> None:
 def _forgotten_probs(make_ctx: MakeCtx, *, rehearsal: float) -> tuple[Tensor, int]:
     """Slot probabilities after one slot succeeded once and then failed five times."""
     torch.manual_seed(0)
-    method, _ = _filled(make_ctx, lanes=8, staleness_coef=0.0, rehearsal=rehearsal)
+    method, _ = _filled_small(
+        make_ctx, lanes=8, staleness_coef=0.0, rehearsal=rehearsal
+    )
     _, ids = method.reset(torch.arange(8), None)
     _report(method, [0, 1, 2, 3, 4, 5], ids[:6], [True] + [False] * 5)
     return method.slot_probs(), int(ids[0])
@@ -233,7 +261,7 @@ def test_rehearsal_share_goes_to_forgotten_ics(make_ctx: MakeCtx) -> None:
 
 def test_rehearsal_ignores_slots_still_succeeding(make_ctx: MakeCtx) -> None:
     torch.manual_seed(0)
-    method, _ = _filled(make_ctx, lanes=8, staleness_coef=0.0, rehearsal=0.3)
+    method, _ = _filled_small(make_ctx, lanes=8, staleness_coef=0.0, rehearsal=0.3)
     _, ids = method.reset(torch.arange(8), None)
 
     _report(method, [0, 1, 2], ids[:3], [True, True, False])  # recent success 2/3
@@ -254,49 +282,19 @@ def test_lanes_assigns_same_ic_to_lane_group(make_ctx: MakeCtx) -> None:
     assert torch.equal(states.qpos[:, 0], method.ic_states().qpos[ids, 0])
 
 
-def test_promotion_replaces_lowest_probability_slots(make_ctx: MakeCtx) -> None:
-    torch.manual_seed(0)
-    method, _ = _filled(
-        make_ctx, ic_capacity=4, promote_frac=0.5, staleness_coef=1.0, rehearsal=0.0
-    )
-    # Pure staleness: slots drawn at the latest episode count have the lowest probability.
-    _, drawn = method.reset(torch.tensor([0, 1, 2, 3, 4, 5, 6]), None)
-    probs = method.slot_probs()
-    lowest = set(torch.argsort(probs, stable=True)[:2].tolist())
-    before = method.ic_states().qpos.clone()
-    versions = method.ic_versions()
-
-    method.update(1, _stats(4))
-
-    changed = set((method.ic_versions() != versions).nonzero()[:, 0].tolist())
-    assert changed == lowest
-    assert len(set(drawn.tolist())) >= 2
-    kept = [i for i in range(4) if i not in lowest]
-    assert torch.equal(method.ic_states().qpos[kept], before[kept])
-
-
-def test_promotion_only_every_update_every_iterations(make_ctx: MakeCtx) -> None:
-    torch.manual_seed(0)
-    method, _ = _filled(make_ctx, ic_capacity=4, promote_frac=1.0, update_every=2)
-    versions = method.ic_versions()
-
-    method.update(1, _stats(4))
-    after_odd = method.ic_versions()
-    method.update(2, _stats(4))
-
-    assert torch.equal(after_odd, versions)
-    assert bool((method.ic_versions() > versions).all())
-
-
 def test_replaced_slot_is_forgotten_in_score(make_ctx: MakeCtx) -> None:
     torch.manual_seed(0)
-    method, score = _filled(make_ctx, ic_capacity=4, lanes=4, promote_frac=1.0)
+    # min_count 2: the 2 outcomes make the slot eligible, and it alone (spec 5.2).
+    method, score = _filled_small(
+        make_ctx, ic_capacity=4, lanes=4, promote_frac=1.0, min_count=2
+    )
     _, ids = method.reset(torch.arange(4), None)
     slot = int(ids[0])
     _report(method, [0, 1], ids[:2], [True, False])
     recorded = _count(score, slot)
+    _advance(method.ctx, 2.0)
 
-    method.update(1, _stats(4))  # promote_frac 1.0 replaces every slot
+    method.update(1, _stats(4))  # promote_frac 1.0 replaces every eligible slot
 
     assert recorded == 2
     assert _count(score, slot) == 0
@@ -304,20 +302,23 @@ def test_replaced_slot_is_forgotten_in_score(make_ctx: MakeCtx) -> None:
 
 def test_outcome_from_replaced_slot_is_dropped(make_ctx: MakeCtx) -> None:
     torch.manual_seed(0)
-    method, score = _filled(make_ctx, ic_capacity=4, lanes=4, promote_frac=1.0)
+    method, score = _filled_small(make_ctx, ic_capacity=4, lanes=4, promote_frac=1.0)
+    _measure(method, slots=range(4), n=3, env_ids=range(4, 8))  # 12 fresh outcomes
     _, ids = method.reset(torch.arange(4), None)
     slot = int(ids[0])
+    _advance(method.ctx, 2.0)
 
     method.update(1, _stats(4))  # the state envs 0-3 started from is replaced
     _report(method, [0, 1, 2], ids[:3], [True, False, True])
 
     assert _count(score, slot) == 0
-    assert method.diagnostics()["stale_outcome_share"] == 1.0
+    # Its 3 outcomes are the only stale ones, next to the 12 fresh ones measured first.
+    assert method.diagnostics()["stale_outcome_share"] == pytest.approx(3 / 15)
 
 
 def test_outcome_from_kept_slot_is_recorded(make_ctx: MakeCtx) -> None:
     torch.manual_seed(0)
-    method, score = _filled(make_ctx, ic_capacity=4, lanes=4)
+    method, score = _filled_small(make_ctx, ic_capacity=4, lanes=4)
     _, ids = method.reset(torch.arange(4), None)
 
     _report(method, [0, 1, 2], ids[:3], [True, False, True])
@@ -334,12 +335,13 @@ def test_rollout_cells_from_replaced_slot_are_dropped(make_ctx: MakeCtx) -> None
         num_envs=2,
         ic_capacity=1,
         score=score,
-        update_every=2,
         promote_frac=1.0,
     )
     _offer(method, [0.1, 0.2])
     method.update(0, _stats(1))  # fills the single IC slot
+    _measure(method, slots=[0], n=3, env_ids=[1])  # slot 0 becomes eligible
     method.reset(torch.tensor([0]), None)  # env 0 starts on slot 0
+    _advance(method.ctx, 2.0)
     method.update(2, _stats(1))  # slot 0 replaced while env 0's episode runs on
     method.reset(torch.tensor([1]), None)  # env 1 starts on the new occupant
     versions = method.episode_versions()  # [old, new]
@@ -350,7 +352,7 @@ def test_rollout_cells_from_replaced_slot_are_dropped(make_ctx: MakeCtx) -> None
         adv=torch.tensor([[5.0, 1.0], [5.0, 1.0]]),  # env 0 (old occupant) adv 5
     )
 
-    method.update(3, stats)  # odd iteration: observe only, no promotion
+    method.update(3, stats)  # within the interval: observe only, no promotion
 
     lp, trusted = score.values(torch.tensor([0]))
     assert int(versions[0]) != int(versions[1])
@@ -376,8 +378,9 @@ def test_update_requires_ic_versions(make_ctx: MakeCtx) -> None:
 
 
 def _simulate_turnover(method: BufferScored, *, num_envs: int, updates: int) -> None:
-    """Pendulum-like run: every tick (8 env steps) all envs offer a state; episodes last 13
-    ticks (104 steps), staggered; an update every 16 ticks. Successes are coin flips."""
+    """Pendulum-like run: every tick (8 vector steps, counted) all envs offer a state;
+    episodes last 13 ticks (104 steps), staggered; an update every 16 ticks. Successes are
+    coin flips."""
     gen = torch.Generator().manual_seed(1)
     left = torch.randint(1, 14, (num_envs,), generator=gen)
     ids = torch.full((num_envs,), -1)
@@ -390,6 +393,7 @@ def _simulate_turnover(method: BufferScored, *, num_envs: int, updates: int) -> 
             torch.zeros(num_envs, 0),
             torch.full((num_envs,), 13) - left,
         )
+        method.ctx.counter.add_train(8 * num_envs)
         left -= 1
         done = (left == 0).nonzero()[:, 0]
         success = torch.rand(done.numel(), generator=gen) < 0.5
@@ -437,7 +441,7 @@ def test_requires_a_score(make_ctx: MakeCtx) -> None:
         ("rehearsal", -0.1),
         ("lanes", 0),
         ("promote_frac", 0.0),
-        ("update_every", 0),
+        ("promote_every_episodes", 0.0),
     ],
 )
 def test_rejects_out_of_range_settings(
@@ -450,3 +454,317 @@ def test_rejects_out_of_range_settings(
 def test_rejects_ic_capacity_above_ring_capacity(make_ctx: MakeCtx) -> None:
     with pytest.raises(ValueError, match="ic_capacity"):
         _build(make_ctx, capacity=8, ic_capacity=16)
+
+
+# Replacement (spec 5.2): a 16-slot table, 4 slots per promotion, a FixedScore. --------------
+
+_K = 16
+
+
+def _filled(make_ctx: MakeCtx, fixed_score: MakeScore, seed: int = 0) -> BufferScored:
+    """A method whose 16-slot table was filled at update 0 from a 32-state ring, on a
+    `FixedScore` that trusts every slot (lp 0) until a test sets it."""
+    ctx = make_ctx(num_envs=_K, p_task=0.0, score=fixed_score(_K), seed=seed)
+    method = BufferScored(ctx, capacity=32, ic_capacity=_K, promote_frac=0.25)
+    _offer(method, [0.01 * i for i in range(1, 33)])
+    method.update(0, _stats(_K))
+    assert method.diagnostics()["buffer_size"] == _K
+    return method
+
+
+def _fixed(method: BufferScored) -> Any:
+    """The method's `conftest.FixedScore`, whose `lp` and `trusted` the tests set."""
+    score = method.ctx.score
+    assert score is not None and hasattr(score, "trusted")
+    return score
+
+
+def _trust(method: BufferScored, slots: Sequence[int], lp: Sequence[float]) -> None:
+    score = _fixed(method)
+    score.trusted[list(slots)] = True
+    score.lp[list(slots)] = torch.tensor(lp)
+
+
+def _trust_all(method: BufferScored, lp: Tensor | None = None) -> None:
+    score = _fixed(method)
+    score.trusted[:] = True
+    if lp is not None:
+        score.lp = lp.clone().float()
+
+
+def _untrust_all(method: BufferScored) -> None:
+    _fixed(method).trusted[:] = False
+
+
+def _draw_once(method: BufferScored) -> Tensor:
+    """One reset of 8 envs from the table: the drawn slots get the latest staleness stamp."""
+    _, ids = method.reset(torch.arange(8), None)
+    return ids
+
+
+def _changed(method: BufferScored, before: Tensor) -> list[int]:
+    return (method.ic_versions() != before).nonzero().flatten().tolist()
+
+
+def _promote_after(method: BufferScored, episodes: float, it: int = 1) -> list[int]:
+    v = method.ic_versions().clone()
+    _advance(method.ctx, episodes)
+    method.update(it, _stats(_K))
+    return _changed(method, v)
+
+
+def test_no_promotion_before_two_episode_lengths(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    m = _filled(make_ctx, fixed_score)
+    _trust_all(m)
+    _measure(m, slots=range(16), n=3)  # F16: every slot eligible first
+    v = m.ic_versions().clone()
+
+    _advance(m.ctx, 1.9)
+    m.update(1, _stats(_K))
+    assert torch.equal(m.ic_versions(), v)
+    _advance(m.ctx, 0.2)
+    m.update(2, _stats(_K))
+    assert (m.ic_versions() != v).sum() == 4
+
+
+def test_only_slots_with_three_fresh_outcomes_are_replaced_lowest_score_first(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    m = _filled(make_ctx, fixed_score)
+    _trust_all(m, lp=torch.zeros(16))
+    _trust(m, slots=[1, 3, 5, 7, 9, 11], lp=[0.9, 0.1, 0.8, 0.2, 0.7, 0.3])
+    _measure(m, slots=[1, 3, 5, 7, 9, 11], n=3)
+    _measure(m, slots=[0, 2], n=2)
+
+    changed = _promote_after(m, 2.0)
+
+    assert changed == [3, 7, 9, 11]  # the 4 lowest of the 6 eligible
+
+
+def test_fewer_eligible_than_the_quota_replaces_fewer(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    m = _filled(make_ctx, fixed_score)
+    _trust_all(m, lp=torch.arange(16.0))
+    _measure(m, slots=[4, 12], n=3)
+
+    assert _promote_after(m, 2.0) == [4, 12]
+
+
+def test_an_untrusted_score_does_not_freeze_the_table(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    # review 1 worst case 2: the inverse of the plan's former
+    # test_no_trusted_slot_replaces_nothing
+    replaced: set[tuple[int, ...]] = set()
+    for seed in range(8):
+        m = _filled(make_ctx, fixed_score, seed=seed)
+        _untrust_all(m)
+        _measure(m, slots=range(16), n=3)
+        changed = _promote_after(m, 2.0)
+        assert (
+            len(changed) == 4
+        )  # ceil(0.25 * 16), the same count as an informative score
+        replaced.add(tuple(changed))
+    assert len(replaced) >= 2  # a random choice, not slots 0-3 every time
+
+
+def test_a_flat_score_replaces_at_random_too(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    firsts: set[tuple[int, ...]] = set()
+    for seed in range(8):
+        m = _filled(make_ctx, fixed_score, seed=seed)
+        _trust_all(m, lp=torch.zeros(16))
+        _measure(m, slots=range(16), n=3)
+        changed = _promote_after(m, 2.0)
+        assert len(changed) == 4
+        firsts.add(tuple(changed))
+    assert len(firsts) >= 2
+
+
+def test_a_score_below_the_spread_threshold_replaces_at_random(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    # Distinct but nearly equal: relative spread 0.015 / 1.0075 < 0.1, so the score is flat
+    # (spec 5.3) although its ranks are strict; treated as informative it would always
+    # replace slots 0-3.
+    replaced: set[tuple[int, ...]] = set()
+    for seed in range(8):
+        m = _filled(make_ctx, fixed_score, seed=seed)
+        _trust_all(m, lp=1.0 + 0.001 * torch.arange(16.0))
+        _measure(m, slots=range(16), n=3)
+        changed = _promote_after(m, 2.0)
+        assert len(changed) == 4
+        replaced.add(tuple(changed))
+    assert len(replaced) >= 2
+
+
+def test_make_ctx_seed_gives_different_generators(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    # review 1 weak test 4
+    draws = {float(torch.rand(1, generator=make_ctx(seed=s).gen)) for s in range(4)}
+    default = float(torch.rand(1, generator=make_ctx().gen))
+    assert len(draws) == 4
+    assert default == float(torch.rand(1, generator=make_ctx(seed=0).gen))
+
+
+def _replacement_sequence(
+    make_ctx: MakeCtx, fixed_score: MakeScore, seed: int
+) -> list[list[int]]:
+    """The slots replaced at each of 4 promotions under an untrusted score."""
+    m = _filled(make_ctx, fixed_score, seed=seed)
+    _untrust_all(m)
+    sequence: list[list[int]] = []
+    for it in range(1, 5):
+        _measure(m, slots=range(16), n=3)
+        sequence.append(_promote_after(m, 2.0, it))
+    return sequence
+
+
+def test_the_replacement_order_is_a_function_of_the_seed(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    torch.manual_seed(0)
+    first = _replacement_sequence(make_ctx, fixed_score, seed=3)
+    torch.manual_seed(1)  # the global generator must not matter
+    again = _replacement_sequence(make_ctx, fixed_score, seed=3)
+    other = _replacement_sequence(make_ctx, fixed_score, seed=4)
+
+    assert all(len(step) == 4 for step in first)
+    assert first == again
+    assert first != other
+
+
+def test_just_drawn_slots_are_not_the_ones_replaced(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    m = _filled(make_ctx, fixed_score)
+    _trust_all(m, lp=torch.arange(16.0))
+    _measure(m, slots=range(16), n=3)
+    drawn = _draw_once(m)  # stamps the drawn slots
+
+    assert drawn.numel() == 8
+    assert _promote_after(m, 2.0) == [0, 1, 2, 3]  # by score, whatever was drawn
+
+
+def test_the_longest_undrawn_slots_are_replaced_when_they_score_lowest(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    # The audit's freeze: with staleness in the replacement order, slots not drawn for long
+    # carry the highest staleness weight and are never replaced. Here the stalest slots
+    # score lowest, so the score alone must pick them.
+    m = _filled(make_ctx, fixed_score)
+    _measure(m, slots=range(16), n=3)
+    _draw_once(m)
+    stalest_first = torch.argsort(m._stamp[:_K], stable=True)  # pyright: ignore[reportPrivateUsage] # the staleness stamps C_i
+    lp = torch.empty(_K)
+    lp[stalest_first] = torch.arange(16.0)
+    _trust_all(m, lp=lp)
+
+    assert _promote_after(m, 2.0) == sorted(stalest_first[:4].tolist())
+
+
+def test_a_new_slot_starts_with_no_staleness_weight(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    m = _filled(make_ctx, fixed_score)
+    _trust_all(m, lp=torch.arange(16.0))
+    _measure(m, slots=range(16), n=3)
+
+    new = torch.tensor(_promote_after(m, 2.0))
+
+    assert new.numel() == 4
+    assert torch.all(m._stamp[new] == m._episodes)  # pyright: ignore[reportPrivateUsage] # C_i = c at promotion
+
+
+def _run_and_record_counts_at_replacement(
+    make_ctx: MakeCtx, fixed_score: MakeScore, promotions: int
+) -> list[int]:
+    """A fake episode stream: each iteration every env finishes an episode on the slot it
+    started from (a coin-flip success), then a quarter episode length passes and `update`
+    runs. Returns, for every replaced slot, its fresh-outcome count just before."""
+    m = _filled(make_ctx, fixed_score)
+    gen = torch.Generator().manual_seed(7)
+    envs = torch.arange(_K)
+    _, ids = m.reset(envs, None)
+    counts: list[int] = []
+    done = 0
+    for it in range(1, 2001):
+        _trust_all(m, lp=torch.rand(_K, generator=gen))
+        success = (torch.rand(_K, generator=gen) < 0.5).tolist()
+        _, ids = m.reset(envs, _outcomes(envs.tolist(), ids, success))
+        _advance(m.ctx, 0.25)
+        before = m.ic_versions().clone()
+        fresh = m._count[:_K].clone()  # pyright: ignore[reportPrivateUsage] # fresh outcomes per slot
+        m.update(it, _stats(_K))
+        changed = m.ic_versions() != before
+        if bool(changed.any()):
+            counts.extend(fresh[changed].tolist())
+            done += 1
+            if done == promotions:
+                return counts
+    raise AssertionError(f"only {done} of {promotions} promotions in 2000 iterations")
+
+
+def test_a_replaced_slot_had_at_least_three_of_its_own_episodes(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    # 60 promotions on a fake episode stream; record each slot's fresh-outcome count at the
+    # moment it is replaced.
+    counts = _run_and_record_counts_at_replacement(make_ctx, fixed_score, promotions=60)
+    assert counts and min(counts) >= 3
+
+
+def test_slot_lifetime_is_reported_in_episodes(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    m = _filled(make_ctx, fixed_score)
+    _trust_all(m, lp=torch.arange(16.0))
+    _measure(m, slots=range(16), n=3)
+    before = m.diagnostics()["slot_lifetime_episodes"]
+
+    assert len(_promote_after(m, 2.0)) == 4
+    assert math.isnan(before)
+    assert m.diagnostics()["slot_lifetime_episodes"] == pytest.approx(2.0)
+
+
+def test_update_every_is_no_longer_accepted(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    ctx = make_ctx(num_envs=8, p_task=0.0, score=fixed_score(8))
+
+    with pytest.raises(TypeError, match="update_every"):
+        BufferScored(ctx, capacity=8, ic_capacity=8, update_every=1)  # pyright: ignore[reportCallIssue] # the removed name must raise
+
+
+def test_resets_through_a_real_ledger_are_each_noted_once(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    # VecEnv's order on a real ledger: settle, reset, close_reset. The first reset meets an
+    # empty table (FALLBACK); later ones are served by it (POOL, p_task 0) while promotions
+    # replace slots. `take` raises ResetLedgerError on any missed or doubled note.
+    ctx = make_ctx(num_envs=_K, p_task=0.0, score=fixed_score(_K))
+    m = BufferScored(ctx, capacity=32, ic_capacity=_K, promote_frac=0.25, min_count=1)
+    ledger, envs = ctx.resets, torch.arange(_K)
+    _, ids = m.reset(envs, None)
+    ledger.close_reset(envs)
+    _offer(m, [0.01 * i for i in range(1, 33)])
+    m.update(0, _stats(_K))
+    windows = [ledger.take()]
+    for it in range(1, 9):
+        outcomes = _outcomes(envs.tolist(), ids, [it % 2 == 0] * _K)
+        ledger.settle(outcomes)
+        _, ids = m.reset(envs, outcomes)
+        ledger.close_reset(envs)
+        _advance(ctx, 1.0)
+        m.update(it, _stats(_K))
+        windows.append(ledger.take())
+
+    assert (windows[0]["resets/fallback"], windows[0]["resets/pool"]) == (16.0, 0.0)
+    assert all(w["resets/pool"] == 16.0 for w in windows[1:])
+    assert all(w["resets/fallback"] == 0.0 for w in windows[1:])
+    assert m.diagnostics()["slot_lifetime_episodes"] >= 2.0  # replacements ran

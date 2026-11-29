@@ -6,6 +6,8 @@ Not a method itself (the leading underscore keeps `METHODS.load` from importing 
 
 import dataclasses
 import math
+from fractions import Fraction
+from typing import Final
 
 import torch
 from torch import Tensor
@@ -22,6 +24,12 @@ from resetsweep.types import Outcomes, ResetLedger, RolloutStats, StartStates
 
 IC_CAPACITY_DEFAULT = 1024
 PROMOTE_FRAC_DEFAULT = 0.1
+PROMOTE_EVERY_EPISODES_DEFAULT: Final = 2.0
+
+
+def vector_steps(ctx: MethodContext) -> int:
+    """Vector steps of training so far: train env steps over the env count."""
+    return ctx.counter.train // ctx.num_envs
 
 
 class ICVersions:
@@ -102,7 +110,7 @@ class SlotBuffer(Visited):
     Why two tables: at sweep scale a ring slot lives `capacity * visit_every / num_envs` steps
     (65536 * 8 / 4096 = 128), shorter than many episodes, so ring slots as ICs would lose most
     outcomes to staleness and never reach a minimum count. The IC table changes only at
-    promotion, once every `update_every` updates.
+    promotion, at most once every `promote_every_episodes` episode lengths.
 
     Contract (Tasks 17-19 rely on it):
 
@@ -114,18 +122,30 @@ class SlotBuffer(Visited):
     - `update(it, stats)` needs `stats.ic_versions` (raises ValueError if None): train.py
       stacks `episode_versions()` once per step next to the ic ids. Cells whose IC was replaced
       after their episode started become `-1` before the score sees them; outcomes get the
-      same treatment in `reset`. Then, every `update_every` iterations, promotion runs.
+      same treatment in `reset`. Then promotion runs if it is due.
+    - Interval (spec 5.2): promotion is due once `promote_every_episodes * task.max_steps`
+      vector steps (`vector_steps`, read from the step counter) have passed since the last
+      promotion that changed the table. The interval is rounded up to whole vector steps, exactly (`Fraction`), so
+      2.0 episodes of a 100-step task is 200 vector steps with no float drift. The first fill
+      is not delayed: while the table has empty slots, every `update` fills them.
     - Promotion: empty slots are filled first, all at once, from distinct ring states drawn
       uniformly (ours: an empty slot holds nothing to lose). Once full, up to
-      `ceil(promote_frac * ic_capacity)` slots with the lowest current draw probability are
-      replaced by uniform ring draws. PLR replaces `l_min = argmin P_replay(l)` when its
-      level buffer is full (papers/text/2010.03934_prioritized-level-replay.txt L1015-1027);
-      unlike PLR, which replaces only if the new level scores higher, a candidate here has no
-      score yet, so it replaces unconditionally (ours). Replaced slots get `score.forget`,
-      a version bump and fresh per-slot state.
+      `ceil(promote_frac * ic_capacity)` slots are replaced by uniform ring draws, chosen
+      among the eligible slots (`_eligible`): a random permutation of them by `ctx.gen`,
+      stable-sorted by `_replace_priority` (lowest first) when that is given. Equal
+      priorities therefore fall in a random order, never by slot index; with no priority (an
+      uninformative score) the choice is uniformly random: exploratory replacement (spec 5.2,
+      5.3). PLR replaces `l_min = argmin P_replay(l)` when its level buffer is full
+      (papers/text/2010.03934_prioritized-level-replay.txt L1015-1027); here the staleness
+      term no longer chooses (spec 5.2), and unlike PLR, which replaces only if the new level
+      scores higher, a candidate here has no score yet, so it replaces unconditionally
+      (ours). Replaced slots get `score.forget`, a version bump and fresh per-slot state.
+    - `slot_lifetime_episodes` (diagnostics): mean life of the replaced slots, from fill to
+      replacement, in episode lengths (`task.max_steps` vector steps); NaN before any.
 
-    Subclasses implement `_probs(size)` and may hook `_on_write`, `_on_outcomes`,
-    `_on_reset`, `_on_draw`, `_on_promote` and `_after_promotion`.
+    Subclasses implement `_probs(size)`, may override `_eligible` and `_replace_priority`,
+    and may hook `_on_write`, `_on_outcomes`, `_on_reset`, `_on_draw`, `_on_promote` and
+    `_after_promotion`.
     """
 
     _lanes: int = 1
@@ -138,7 +158,7 @@ class SlotBuffer(Visited):
         min_fill: int | None = None,
         ic_capacity: int = IC_CAPACITY_DEFAULT,
         promote_frac: float = PROMOTE_FRAC_DEFAULT,
-        update_every: int = 1,
+        promote_every_episodes: float = PROMOTE_EVERY_EPISODES_DEFAULT,
     ) -> None:
         if ctx.score is None:
             raise ValueError(f"{self.name} needs a score; ctx.score is None")
@@ -149,8 +169,11 @@ class SlotBuffer(Visited):
             )
         if not 0.0 < promote_frac <= 1.0:
             raise ValueError(f"promote_frac must be in (0, 1], got {promote_frac}")
-        if update_every < 1:
-            raise ValueError(f"update_every must be at least 1, got {update_every}")
+        if not (math.isfinite(promote_every_episodes) and promote_every_episodes > 0.0):
+            raise ValueError(
+                f"promote_every_episodes must be positive and finite, got "
+                f"{promote_every_episodes}"
+            )
         if ctx.score.capacity != ic_capacity:
             raise ValueError(
                 f"score capacity {ctx.score.capacity} must equal ic_capacity {ic_capacity}"
@@ -158,7 +181,9 @@ class SlotBuffer(Visited):
         self._score: Score = ctx.score
         self._ic_capacity = ic_capacity
         self._replace_max = math.ceil(promote_frac * ic_capacity)
-        self._update_every = update_every
+        interval = Fraction(promote_every_episodes) * ctx.task.max_steps
+        self._interval_vsteps = max(1, math.ceil(interval))
+        self._last_promotion_vsteps = 0
         self._ic_size = 0  # filled slots are the prefix [0, _ic_size)
         d = ctx.device
         self._ic_qpos = torch.zeros(ic_capacity, self._qpos.shape[1], device=d)
@@ -166,6 +191,9 @@ class SlotBuffer(Visited):
         self._ic_extra = torch.zeros(ic_capacity, self._extra.shape[1], device=d)
         self._versions = ICVersions(ic_capacity, ctx.num_envs, d, owner=self.name)
         self._ever = torch.zeros(ic_capacity + 1, dtype=torch.bool, device=d)
+        self._filled_at = torch.zeros(ic_capacity, dtype=torch.long, device=d)  # vsteps
+        self._lifetime_vsteps_total = 0
+        self._replaced_total = 0
 
     def offer_visited(
         self,
@@ -205,9 +233,12 @@ class SlotBuffer(Visited):
         return states, ids
 
     def update(self, it: int, stats: RolloutStats) -> dict[str, float]:
+        del it
         self._score.observe_rollout(self._versions.current_cells(stats))
-        if it % self._update_every == 0:
-            self._promote()
+        now = vector_steps(self.ctx)
+        due = now - self._last_promotion_vsteps >= self._interval_vsteps
+        if self._ic_size < self._ic_capacity or due:
+            self._promote(now)
         return {}
 
     def episode_versions(self) -> Tensor:
@@ -232,7 +263,9 @@ class SlotBuffer(Visited):
         `sampling_entropy`: nats over the task-start atom (p_task) plus each filled IC
         ((1 - p_task) * slot_probs); 0.0 before the first promotion. `never_succeeded_share`:
         filled ICs with no success since promoted (NaN when empty). `stale_outcome_share`:
-        cumulative share of IC-started outcomes dropped because the IC was replaced."""
+        cumulative share of IC-started outcomes dropped because the IC was replaced.
+        `slot_lifetime_episodes`: mean fill-to-replacement life of every replaced slot so
+        far, in episode lengths (NaN before the first replacement)."""
         size = self._ic_size
         entropy = 0.0
         if size > 0:
@@ -242,12 +275,17 @@ class SlotBuffer(Visited):
             entropy -= p_task * math.log(p_task) if p_task > 0 else 0.0
         never = float((~self._ever[:size]).float().mean()) if size > 0 else float("nan")
         stale = self._versions.stale_share()
+        lifetime = float("nan")
+        if self._replaced_total > 0:
+            per_episode = self._replaced_total * self.ctx.task.max_steps
+            lifetime = self._lifetime_vsteps_total / per_episode
         return {
             "sampling_entropy": entropy,
             "buffer_size": float(size),
             "ring_size": float(int(self._size)),
             "never_succeeded_share": never,
             "stale_outcome_share": stale,
+            "slot_lifetime_episodes": lifetime,
         }
 
     def _draw_ics(self, k: int) -> tuple[StartStates, Tensor]:
@@ -263,21 +301,28 @@ class SlotBuffer(Visited):
     def _ic_rows(self, idx: Tensor) -> StartStates:
         return StartStates(self._ic_qpos[idx], self._ic_qvel[idx], self._ic_extra[idx])
 
-    def _promote(self) -> None:
+    def _promote(self, now: int) -> None:
+        """Fill empty slots, or replace eligible ones; `now` is the current vector step."""
         ring = int(self._size)
         if ring < self._min_fill:
             return
+        gen, device = self.ctx.gen, self.ctx.device
         if self._ic_size < self._ic_capacity:
             m = min(self._ic_capacity - self._ic_size, ring)
-            targets = torch.arange(
-                self._ic_size, self._ic_size + m, device=self.ctx.device
-            )
+            targets = torch.arange(self._ic_size, self._ic_size + m, device=device)
             self._ic_size += m
         else:
-            m = min(self._replace_max, ring)
-            order = torch.argsort(self._probs(self._ic_size), stable=True)
-            targets = order[:m]
-        gen, device = self.ctx.gen, self.ctx.device
+            targets = self._replacement_targets(min(self._replace_max, ring))
+            m = targets.numel()
+            if m == 0:
+                return
+            lives = now - self._filled_at[targets]
+            self._lifetime_vsteps_total += int(lives.sum())
+            self._replaced_total += m
+        # The interval runs from the last promotion that changed the table: one that found
+        # no eligible slot does not push the next back a whole interval.
+        self._last_promotion_vsteps = now
+        self._filled_at[targets] = now
         candidates = torch.randperm(ring, generator=gen, device=device)[:m]
         self._ic_qpos[targets] = self._qpos[candidates]
         self._ic_qvel[targets] = self._qvel[candidates]
@@ -287,6 +332,20 @@ class SlotBuffer(Visited):
         self._score.forget(targets)
         self._on_promote(targets, candidates)
         self._after_promotion()
+
+    def _replacement_targets(self, quota: int) -> Tensor:
+        """Up to `quota` eligible slots of the full table, in replacement order: a random
+        permutation (`ctx.gen`), stable-sorted by `_replace_priority` when it is given."""
+        size = self._ic_size
+        eligible = self._eligible(size).nonzero(as_tuple=True)[0]
+        perm = torch.randperm(
+            eligible.numel(), generator=self.ctx.gen, device=self.ctx.device
+        )
+        order = eligible[perm]
+        priority = self._replace_priority(size)
+        if priority is not None:
+            order = order[torch.argsort(priority[order], stable=True)]
+        return order[:quota]
 
     def _track(self, outcomes: Outcomes) -> None:
         successes = torch.zeros_like(self._ever, dtype=torch.long)
@@ -303,6 +362,16 @@ class SlotBuffer(Visited):
 
     def _probs(self, size: int) -> Tensor:
         raise NotImplementedError
+
+    def _eligible(self, size: int) -> Tensor:
+        """`(size,)` bool: which filled slots may be replaced now. Default: all."""
+        return torch.ones(size, dtype=torch.bool, device=self.ctx.device)
+
+    def _replace_priority(self, size: int) -> Tensor | None:
+        """`(size,)` replacement priority, lowest replaced first, or None when the score is
+        uninformative: the eligible slots are then replaced in a random order (exploratory
+        replacement, spec 5.2-5.3). Default: the draw distribution `_probs(size)`."""
+        return self._probs(size)
 
     def _on_write(
         self, env_ids: Tensor, slot: Tensor, qpos: Tensor, qvel: Tensor, extra: Tensor
