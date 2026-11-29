@@ -3,13 +3,14 @@
 A failure here is an integration bug between a method, a score, a task and `train.run`.
 """
 
+import dataclasses
 import math
 from typing import Any
 
 import pytest
 
 from resetsweep.metrics import NullSink
-from resetsweep.ppo.update import PPOConfig
+from resetsweep.ppo.update import START_CONFIG, PPOConfig
 from resetsweep.sweep.arms import Arm, arm_space
 from resetsweep.train import RunSpec, run
 
@@ -109,3 +110,47 @@ def test_every_rung0_method_score_pair_runs_two_iterations(task: str) -> None:
                 f"{task}: {arm.label()}: PPO metrics missing or not finite: {sink.ppo}"
             )
     assert failures == []
+
+
+class _LastSink(NullSink):
+    """A `NullSink` that keeps the latest value of every metric."""
+
+    def __init__(self) -> None:
+        self.last: dict[str, float] = {}
+
+    def log(self, step: int, data: dict[str, float]) -> None:
+        del step
+        self.last.update(data)
+
+
+@pytest.mark.slow
+def test_phased_runs_through_its_switch_on_a_real_reset_ledger() -> None:
+    # `run` takes the reset ledger every iteration and raises `ResetLedgerError` (status
+    # "error") when a reset is missed or noted twice. One stored success after 0.1 episode
+    # lengths makes the switch land inside the run (seed 3, 60 iterations).
+    iterations = 60
+    spec = RunSpec(
+        task="pendulum_sparse",
+        task_kw={},
+        method="phased",
+        method_kw={"min_trajectories": 1, "min_explore_episodes": 0.1},
+        score=None,
+        score_kw={},
+        seed=3,
+        step_budget=NUM_ENVS * ROLLOUT_LEN * iterations,
+        num_envs=NUM_ENVS,
+        rollout_len=ROLLOUT_LEN,
+        ppo=dataclasses.replace(START_CONFIG, minibatch_size=64),
+        eval_every_steps=NUM_ENVS * ROLLOUT_LEN * iterations,
+        eval_n=4,
+        device="cpu",
+    )
+    sink = _LastSink()
+
+    result = run(spec, sink)
+
+    assert result.error is None
+    assert result.status == "ok"
+    assert sink.last["method/phase"] == 1.0
+    assert math.isfinite(sink.last["method/switch_step"])
+    assert sink.last["method/trajectories_stored"] >= 1.0

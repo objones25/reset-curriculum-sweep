@@ -12,6 +12,7 @@ from resetsweep import train
 from resetsweep.fingerprint import fingerprint_rows
 from resetsweep.methods._population import population_size
 from resetsweep.methods.own_success import table_capacity
+from resetsweep.methods.phased import Phased
 from resetsweep.methods.uniform import Uniform
 from resetsweep.ppo.networks import ActorCritic
 from resetsweep.ppo.normalizer import RunningNorm
@@ -763,9 +764,12 @@ def test_vmax_is_rejected_for_a_task_with_no_positive_reward() -> None:
 def test_ic_success_capacity_is_read_after_the_rollout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Final-review minor. phased switches tables when the first reward arrives, inside a
-    # rollout; per-IC success must use the table in force after that rollout. pendulum_dense
-    # pays reward on the first steps, so the switch happens in iteration 0.
+    # Final-review minor. phased switches tables inside a rollout; per-IC success must use
+    # the table in force after that rollout. The switch needs four stored successes, which
+    # no run this short reaches, so it is forced at the first reset after training starts.
+    monkeypatch.setattr(
+        Phased, "_ready_to_switch", lambda self: self.ctx.counter.total > 0
+    )
     seen: list[int] = []
     real = train._ic_success
 

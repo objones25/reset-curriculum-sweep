@@ -845,7 +845,7 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
             first_reward_step=first_reward,
         )
         obs, first_reward = roll.next_obs, roll.first_reward_step
-        # After the rollout: phased switches tables inside it, at its first reward.
+        # After the rollout: phased switches tables inside it, at its switch.
         table = method.ic_states()
         capacity = table.n if table is not None else 0
         adv, returns = compute_gae(

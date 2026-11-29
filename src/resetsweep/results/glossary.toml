@@ -804,18 +804,20 @@ own.
 
 [method.phased]
 title = "phased"
-short = "`visited_count` until the first reward is seen, then `own_success` for the rest of the run."
+short = "`visited_count` until four successes are stored, then `own_success` for the rest of the run."
 family = "Restart along its own successes"
 points = [
-  "Next start: as `visited_count` until a training episode reaches reward, then as `own_success` for the rest of the run.",
+  "Next start: as `visited_count` until 4 successes are stored and 2 episode lengths have passed, then as `own_success`.",
   "Needs a score: no. It builds its own: `visit_count` first, then a p(1 - p) success-band score.",
-  "Note: the switch is permanent. The trajectory that triggers it is stored even though `visited_count` chose its start.",
+  "Note: the switch is permanent. A reward without success does not count; with under 4 successes it never switches.",
 ]
 explain = """
-Before any training episode reaches reward, resets follow `visited_count` with the neighbour
-count. At the first rewarded episode the method switches for good to `own_success` with the
-`frontier` order and a p(1 - p) success-band score over the stored trajectory states; the
-rewarded trajectory is captured even though `visited_count` chose its start. It builds both
+Until `own_success` holds 4 stored successes and 2 episode lengths of training have passed,
+resets follow `visited_count` with the neighbour count, while every successful trajectory is
+captured even though `visited_count` chose its start. Then the method switches for good to
+`own_success` with the `frontier` order and a p(1 - p) success-band score over the stored
+trajectory states. A reward without success does not count, so the exploit phase is never
+empty. It builds both
 scores itself, so the arm has no score. This is the "suggested build" of this project's design
 note, which labels it its own proposal: it states that nothing in the papers shows the
 combination works.
