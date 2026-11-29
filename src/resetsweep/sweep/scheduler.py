@@ -63,7 +63,8 @@ Decisions (all binding rulings unless marked "ours"):
   ``decision_id = (group_label(group), rung)`` and `tie_seed`, one per arm, so no arm index,
   list position, name order or arrival order enters a promotion (G1). Cut arms are `pruned`
   with the stop reason of the selection's reason; a group with no arm on the rung closes
-  without a record.
+  without a record. Ready groups close in `group_label` order, so the decision log and the
+  order in which expansions are added do not follow the arm list either.
 - Decision log (spec 4.8). Every promotion appends one `decisions.Decision` (reason, quota and
   its base, every candidate's score, ok seeds and seed failures, the tied, promoted and stopped
   sets, the methods and score families coverage left out, `tie_seed`, the result count). Arms
@@ -774,7 +775,9 @@ class Scheduler:
     def _ready_promotions(self) -> list[tuple[GroupKey, int]]:
         rung0_done = all((g, 0) in self._promoted_out for g in self._rung0_groups)
         ready: list[tuple[GroupKey, int]] = []
-        for group in self._groups():
+        # Groups close in label order, not in the order their arms were added: the decision
+        # log, and the order in which expansions are added, then do not follow the arm list.
+        for group in sorted(self._groups(), key=group_label):
             for rung in range(self._last_rung):
                 if (group, rung) in self._promoted_out:
                     continue

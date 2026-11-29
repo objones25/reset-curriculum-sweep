@@ -68,3 +68,44 @@ def test_from_json_refuses_missing_and_extra_fields() -> None:
         ValueError, match=r"missing \['tie_seed'\], extra \['surprise'\]"
     ):
         decision_from_json(row)
+
+
+@pytest.mark.parametrize("row", [[], "x", None], ids=["list", "str", "none"])
+def test_from_json_refuses_a_row_that_is_not_an_object(row: Any) -> None:
+    with pytest.raises(TypeError, match="not an object"):
+        decision_from_json(row)
+
+
+def test_from_json_refuses_a_candidate_that_is_not_an_object() -> None:
+    row = decision_to_json(FULL)
+    row["candidates"] = [["maze/walk[p_task=0.5]/rnd", 0.25, 3, 0]]
+
+    with pytest.raises(TypeError, match="candidate record is a list, not an object"):
+        decision_from_json(row)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("group", 3, TypeError),
+        ("rung", "1", TypeError),
+        ("rung", True, TypeError),
+        ("rung", 1.0, TypeError),
+        ("rung", -1, ValueError),
+        ("tie_seed", "7", TypeError),
+        ("tie_seed", -1, ValueError),
+        ("n_results", None, TypeError),
+        ("n_results", -2, ValueError),
+        ("quota", "3", TypeError),
+        ("leader", 5, TypeError),
+        ("tied", "maze/a/-", TypeError),
+        ("promoted", [1], TypeError),
+    ],
+)
+def test_from_json_refuses_a_field_of_the_wrong_type(
+    field: str, value: Any, error: type[Exception]
+) -> None:
+    row = {**decision_to_json(FULL), field: value}
+
+    with pytest.raises(error, match=field):
+        decision_from_json(row)

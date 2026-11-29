@@ -39,6 +39,7 @@ from resetsweep.sweep.scheduler import (
     Scheduler,
     SchedulerConfig,
     StaleResultError,
+    arm_key,
     group_of,
     spec_for,
     ucb_bounds,
@@ -1624,3 +1625,141 @@ def test_rung_results_returns_only_that_rungs_results(tmp_path: Path) -> None:
     assert sorted((r.auc, r.seed) for r in rung1) == [(0.7, 0), (0.7, 1), (0.7, 2)]
     assert s.rung_results(V00_A, 2) == []
     assert s.rung_budgets == BUDGETS
+
+
+# --- G1 through Scheduler.promotions() (review of e991c10, item 1) ---------------------------
+#
+# Three rung-0 groups, one per outcome of a cut (each group's rung-0 promotion has one reason,
+# so two groups cannot reach all three):
+#   evidence    acrobot: 9 ordinary arms at 0.9, 0.8, ..., 0.1 (one per bucket), quota 3;
+#   tie_draw    arm_sparse: 12 ordinary arms, quota 4 and tie_share * quota = 2: three above
+#               (0.9, 0.8, 0.7), two tied in bucket 100 (0.5 and 0.5001) for 1 place, the
+#               other seven all zero;
+#   no_evidence pendulum_sparse: 9 ordinary arms, all zero.
+# Rung 0 only, where the legacy per-result _prune never runs (it is rung >= 1), so nothing
+# had to be bypassed.
+
+_G1_TASKS = {"acrobot_swingup_sparse": 9, "arm_sparse": 12, "pendulum_sparse": 9}
+_G1_AUCS = {
+    "acrobot_swingup_sparse": [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1],
+    "arm_sparse": [0.9, 0.8, 0.7, 0.5, 0.5001] + [0.0] * 7,
+    "pendulum_sparse": [0.0] * 9,
+}
+
+
+def _g1_arms() -> tuple[list[Arm], dict[str, float]]:
+    """The arms in a fixed order (by arm_key) and each arm's AUC by arm_key."""
+    arms: list[Arm] = []
+    auc: dict[str, float] = {}
+    for task, n in _G1_TASKS.items():
+        pool = sorted((a for a in arm_space("rung0") if a.task == task), key=arm_key)
+        ordinary = [a for a in pool if a.method not in PROTECTED_METHODS][:n]
+        arms += [a for a in pool if a.method in PROTECTED_METHODS] + ordinary
+        auc.update(
+            {arm_key(a): v for a, v in zip(ordinary, _G1_AUCS[task], strict=True)}
+        )
+    return arms, auc
+
+
+def _renamed_label(arm: Arm) -> str:
+    """A display label whose sort order is unrelated to the real one."""
+    real = (
+        f"{arm.task}/{arm.method}{list(arm.method_kw)}/{arm.score}{list(arm.score_kw)}"
+    )
+    return hashlib.sha256(real.encode()).hexdigest()[:12] + "|" + real
+
+
+def _g1_outcome(
+    *, order_seed: int | None, arrival_seed: int | None
+) -> tuple[list[tuple[str, int, str, str | None]], list[Decision], set[str]]:
+    """Run rung 0 of the three groups and close it. Returns the statuses and the decisions,
+    each arm named by arm_key, with n_results dropped, and the labels the log used."""
+    arms, auc = _g1_arms()
+    if order_seed is not None:
+        random.Random(order_seed).shuffle(arms)
+    s = _new(None, arms)
+    jobs = s.next_jobs(10_000, max_rung=0)
+    assert len(jobs) == 2 * len(arms)  # every rung-0 slot is issued
+    if arrival_seed is not None:
+        random.Random(arrival_seed).shuffle(jobs)
+    for job in jobs:
+        s.report(_result(job, auc.get(arm_key(job.arm), 0.0)))
+    s.promotions()
+    key_of = {st.arm.label(): arm_key(st.arm) for st in s.states()}
+
+    def keys(labels: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(sorted(key_of[x] for x in labels))
+
+    decisions = [
+        replace(
+            d,
+            n_results=0,
+            candidates=tuple(
+                sorted(
+                    (replace(c, arm=key_of[c.arm]) for c in d.candidates),
+                    key=lambda c: c.arm,
+                )
+            ),
+            tied=keys(d.tied),
+            promoted=keys(d.promoted),
+            stopped=keys(d.stopped),
+        )
+        for d in s.decisions()
+    ]
+    states = sorted(
+        (arm_key(st.arm), st.rung, st.status, st.stop_reason) for st in s.states()
+    )
+    logged = {c.arm for d in s.decisions() for c in d.candidates}
+    return states, decisions, logged
+
+
+def _g1_variants(monkeypatch: pytest.MonkeyPatch, variant: str, seed: int):
+    if variant in ("renamed", "all"):
+        monkeypatch.setattr(Arm, "label", _renamed_label)
+    shuffle = variant in ("arm_order", "all")
+    arrive = variant in ("arrival", "all")
+    return _g1_outcome(
+        order_seed=seed if shuffle else None,
+        arrival_seed=seed + 100 if arrive else None,
+    )
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("variant", ["arm_order", "arrival", "renamed", "all"])
+def test_no_promotion_depends_on_arm_order_arrival_order_or_labels(
+    monkeypatch: pytest.MonkeyPatch, variant: str, seed: int
+) -> None:  # G1 at scheduler level
+    base_states, base_decisions, _ = _g1_outcome(order_seed=None, arrival_seed=None)
+    reasons = {d.group: d.reason for d in base_decisions if d.rung == 0}
+    assert reasons == {
+        "acrobot_swingup_sparse": "evidence",
+        "arm_sparse": "tie_draw",
+        "pendulum_sparse": "no_evidence",
+    }  # guard: the scenario reached all three outcomes
+
+    states, decisions, logged = _g1_variants(monkeypatch, variant, seed)
+
+    renamed = variant in ("renamed", "all")
+    assert all(
+        ("|" in x) is renamed for x in logged
+    )  # guard: the log used the labels given
+    assert states == base_states
+    assert decisions == base_decisions
+
+
+def test_an_arm_cut_in_a_tie_draw_is_stopped_with_cut_tie_draw() -> None:
+    arms, auc = _g1_arms()
+    s = _new(None, arms)
+    _step(s, 10_000, lambda job: auc.get(arm_key(job.arm), 0.0))
+    s.promotions()
+    d = next(d for d in s.decisions() if d.group == "arm_sparse" and d.rung == 0)
+    (loser,) = set(d.tied) - set(
+        d.promoted
+    )  # one of the two tied arms took the one place
+    by_label = {st.arm.label(): st for st in s.states()}
+    assert d.reason == "tie_draw"
+    assert (by_label[loser].status, by_label[loser].stop_reason) == (
+        "pruned",
+        "cut_tie_draw",
+    )
+    assert {by_label[x].stop_reason for x in d.stopped} == {"cut_tie_draw"}

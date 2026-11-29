@@ -331,11 +331,17 @@ def _positive_float(env: Mapping[str, str], name: str) -> float:
     return value
 
 
+def _ascii_digits(text: str) -> bool:
+    """Only 0-9: `str.isdigit` also accepts "²" (which `int` rejects) and other scripts'
+    digits (which `int` reads), so neither reaches `int` here."""
+    return text.isascii() and text.isdigit()
+
+
 def _positive_int(env: Mapping[str, str], name: str, default: int | None) -> int | None:
     raw = env.get(name)
     if raw is None or raw == "":
         return default
-    if not raw.strip().isdigit() or int(raw) < 1:
+    if not _ascii_digits(raw.strip()) or int(raw) < 1:
         raise SettingsError(f"{name} must be a positive integer")
     return int(raw)
 
@@ -347,9 +353,9 @@ def _int_list(
     if raw is None or raw == "":
         return default
     parts = [p.strip() for p in raw.split(",")]
-    if not all(p.isdigit() and int(p) >= 1 for p in parts) or len(set(parts)) != len(
-        parts
-    ):
+    if not all(_ascii_digits(p) and int(p) >= 1 for p in parts) or len(
+        set(parts)
+    ) != len(parts):
         raise SettingsError(
             f"{name} must be distinct comma-separated positive integers"
         )
@@ -364,7 +370,7 @@ def _tie_seed(env: Mapping[str, str]) -> int | None:
     if raw is None or raw == "":
         return None
     text = raw.strip()
-    if not text.isdigit() or int(text) >= _TIE_SEED_MAX:
+    if not _ascii_digits(text) or int(text) >= _TIE_SEED_MAX:
         raise SettingsError("SWEEP_TIE_SEED must be a non-negative integer below 2**64")
     return int(text)
 

@@ -12,10 +12,13 @@ never disagree with them.
   for promotions (`selection.Reason`), `dominated` for prunes, `failure` for arm failures and
   `halt` for halts. Each stopped arm carries a `StopReason` that belongs to the reason of the
   decision that stopped it (G3).
-- **The codec is strict.** `decision_from_json` refuses a row with missing or extra fields or a
-  kind or reason outside its literal, so a row of another version is never misread.
+- **The codec is strict.** `decision_from_json` refuses a row with missing or extra fields, a
+  kind or reason outside its literal (ValueError), a row or candidate record that is not an
+  object, or a field of the wrong JSON type (TypeError: strings, lists of strings, and
+  non-negative ints that are not bools), so a row of another version is never misread.
 """
 
+import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Literal, get_args
@@ -69,15 +72,16 @@ _CANDIDATE_FIELDS = frozenset(f.name for f in fields(CandidateRecord))
 
 
 def decision_to_json(d: Decision) -> dict[str, Any]:
-    """A JSON-ready dict; tuples become lists."""
-    return asdict(d)
+    """A JSON-ready dict: tuples become lists, as `json.loads` gives them back."""
+    return json.loads(json.dumps(asdict(d), allow_nan=False))
 
 
-def decision_from_json(row: Mapping[str, Any]) -> Decision:
-    """The `Decision` a `decision_to_json` row encodes. Raises ValueError on a row with other
-    fields, or a kind or reason outside its literal; TypeError on a row that is not an object."""
-    _check_keys(row, _FIELDS, "decision")
-    kind, reason = row["kind"], row["reason"]
+def decision_from_json(row: object) -> Decision:
+    """The `Decision` a `decision_to_json` row encodes. Raises TypeError on a row or candidate
+    record that is not an object, or a field of the wrong JSON type; ValueError on a row with
+    other fields, a negative count, or a kind or reason outside its literal."""
+    fields_ = _check_keys(row, _FIELDS, "decision")
+    kind, reason = fields_["kind"], fields_["reason"]
     if kind not in get_args(Kind):
         raise ValueError(f"decision kind {kind!r} is not one of {get_args(Kind)}")
     if reason not in get_args(ReasonClass):
@@ -85,35 +89,96 @@ def decision_from_json(row: Mapping[str, Any]) -> Decision:
             f"decision reason {reason!r} is not one of {get_args(ReasonClass)}"
         )
     candidates: list[CandidateRecord] = []
-    for c in row["candidates"]:
-        _check_keys(c, _CANDIDATE_FIELDS, "candidate record")
-        candidates.append(CandidateRecord(**c))
+    for c in _list(fields_, "candidates"):
+        rec = _check_keys(c, _CANDIDATE_FIELDS, "candidate record")
+        score = rec["score"]
+        number = isinstance(score, float | int) and not isinstance(score, bool)
+        if not (score is None or number):
+            raise TypeError(
+                f"candidate record score must be a number or null, got {score!r}"
+            )
+        candidates.append(
+            CandidateRecord(
+                arm=_str(rec, "arm"),
+                score=None if score is None else float(score),
+                n_ok=_count(rec, "n_ok"),
+                seed_failures=_count(rec, "seed_failures"),
+            )
+        )
+    causes: list[tuple[str, int]] = []
+    for pair in _list(fields_, "causes"):
+        if not (isinstance(pair, list) and len(pair) == 2):  # pyright: ignore[reportUnknownArgumentType] # JSON value, checked here
+            raise TypeError(f"causes entries must be [kind, count] pairs, got {pair!r}")
+        kind_, n = pair  # pyright: ignore[reportUnknownVariableType] # checked below
+        causes.append(
+            (_str({"causes": kind_}, "causes"), _count({"causes": n}, "causes"))
+        )
     return Decision(
         kind=kind,
-        group=row["group"],
-        rung=row["rung"],
+        group=_str(fields_, "group"),
+        rung=_count(fields_, "rung"),
         reason=reason,
-        quota=row["quota"],
-        quota_base=row["quota_base"],
-        uncovered_methods=tuple(row["uncovered_methods"]),
-        uncovered_families=tuple(row["uncovered_families"]),
+        quota=_optional_count(fields_, "quota"),
+        quota_base=_optional_count(fields_, "quota_base"),
+        uncovered_methods=_strs(fields_, "uncovered_methods"),
+        uncovered_families=_strs(fields_, "uncovered_families"),
         candidates=tuple(candidates),
-        tied=tuple(row["tied"]),
-        promoted=tuple(row["promoted"]),
-        stopped=tuple(row["stopped"]),
-        duplicates=tuple(tuple(c) for c in row["duplicates"]),
-        causes=tuple((str(k), int(n)) for k, n in row["causes"]),
-        leader=row["leader"],
-        tie_seed=row["tie_seed"],
-        n_results=row["n_results"],
+        tied=_strs(fields_, "tied"),
+        promoted=_strs(fields_, "promoted"),
+        stopped=_strs(fields_, "stopped"),
+        duplicates=tuple(
+            _strs({"duplicates": c}, "duplicates") for c in _list(fields_, "duplicates")
+        ),
+        causes=tuple(causes),
+        leader=None if fields_["leader"] is None else _str(fields_, "leader"),
+        tie_seed=_count(fields_, "tie_seed"),
+        n_results=_count(fields_, "n_results"),
     )
 
 
-def _check_keys(row: Mapping[str, Any], want: frozenset[str], what: str) -> None:
+def _check_keys(row: object, want: frozenset[str], what: str) -> Mapping[str, Any]:
     if not isinstance(row, Mapping):
         raise TypeError(f"{what} is a {type(row).__name__}, not an object")
-    if row.keys() != want:
+    keys = {str(k) for k in row}  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType] # JSON object keys
+    if keys != want:
         raise ValueError(
-            f"{what} fields differ: missing {sorted(want - row.keys())}, "
-            f"extra {sorted(row.keys() - want)}"
+            f"{what} fields differ: missing {sorted(want - keys)}, "
+            f"extra {sorted(keys - want)}"
         )
+    return row  # pyright: ignore[reportUnknownVariableType] # a JSON object: str keys, checked above
+
+
+def _str(row: Mapping[str, Any], name: str) -> str:
+    value = row[name]
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string, got {value!r}")
+    return value
+
+
+def _count(row: Mapping[str, Any], name: str) -> int:
+    """A non-negative int (not a bool, not a float)."""
+    value = row[name]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {value!r}")
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0, got {value}")
+    return value
+
+
+def _optional_count(row: Mapping[str, Any], name: str) -> int | None:
+    return None if row[name] is None else _count(row, name)
+
+
+def _list(row: Mapping[str, Any], name: str) -> list[Any]:
+    value = row[name]
+    if not isinstance(value, list):
+        raise TypeError(f"{name} must be a list, got {value!r}")
+    return value  # pyright: ignore[reportUnknownVariableType] # a JSON array
+
+
+def _strs(row: Mapping[str, Any], name: str) -> tuple[str, ...]:
+    items = _list(row, name)
+    bad = [x for x in items if not isinstance(x, str)]
+    if bad:
+        raise TypeError(f"{name} must be a list of strings, got {bad!r} in it")
+    return tuple(items)

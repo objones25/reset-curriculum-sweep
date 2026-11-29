@@ -172,6 +172,28 @@ def test_settings_read_sweep_tie_seed(tmp_path: Path) -> None:
         load_settings(_env(tmp_path, SWEEP_TIE_SEED="-3"))
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("SWEEP_ROLLOUT_LEN", "\u00b2"),  # "²": str.isdigit() is True, int() raises
+        ("SWEEP_EVAL_N", "1\u0663"),  # an Arabic-Indic digit
+        ("SWEEP_NUM_ENVS_GRID", "64,\u00b2"),
+        ("SWEEP_TIE_SEED", "\u00b2"),
+    ],
+)
+def test_settings_reject_non_ascii_digits_as_bad_settings(
+    tmp_path: Path, name: str, value: str
+) -> None:
+    with pytest.raises(SettingsError, match=f"^{name} must be"):
+        load_settings(_env(tmp_path, **{name: value}))
+
+
+def test_main_returns_2_on_a_non_ascii_digit(
+    tmp_path: Path, clock: Any, pool_factory: Any
+) -> None:
+    assert _run(_env(tmp_path, SWEEP_ROLLOUT_LEN="\u00b2"), clock, pool_factory) == 2
+
+
 def test_settings_reject_unknown_wandb_mode(tmp_path: Path) -> None:
     with pytest.raises(SettingsError, match="^WANDB_MODE must be one of"):
         load_settings(_env(tmp_path, WANDB_MODE="dryrun"))
