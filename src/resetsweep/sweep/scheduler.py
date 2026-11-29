@@ -113,9 +113,11 @@ Decisions (all binding rulings unless marked "ours"):
   candidates).
 - Protected arms (`uniform`, `point`) are never pruned and are promoted to every rung outside
   the quota, so the normalisation anchor reaches the final rung with the same seed count.
-- rung1_expand: promotion out of rung 0 calls ``arm_space("rung1_expand", survivors=winners)``
-  (the quota winners; protected arms are not survivors) and adds every arm the scheduler does
-  not already have at rung 1 with status `active`.
+- rung1_expand: promotion out of rung 0 calls ``arm_space("rung1_expand", survivors=winners,
+  variants=config.allowed_variants)`` (the quota winners; protected arms are not survivors)
+  and adds every arm the scheduler does not already have at rung 1 with status `active`. A
+  task variant is expanded only if the learnability gate passed its group (spec 9.2;
+  `allowed_variants`, saved with the config; None expands every variant).
 - final_expand (spec 5.4, final-review ruling C2a): promotion into the final rung calls
   ``arm_space("final_expand", survivors=winners)`` and adds every arm the scheduler does not
   already have (inverted controls, dense-task copies and their anchors) directly at the final
@@ -189,9 +191,11 @@ from resetsweep.sweep.arms import (
     DENSE_TASKS,
     SPARSE_TASKS,
     Arm,
+    GroupKey,
     Kw,
     arm_space,
     group_label,
+    variant_groups,
 )
 from resetsweep.sweep.decisions import (
     CandidateRecord,
@@ -218,7 +222,6 @@ _log = logging.getLogger(__name__)
 
 Status = Literal["active", "promoted", "pruned", "final", "failed", "halted"]
 ArmIdOf = Callable[[Arm, int], str]
-GroupKey = tuple[str, Kw]  # (task, task_kw)
 # One pending slot in the allocation: (priority, arm_key, arm index, seed, attempt).
 _Entry = tuple[float, str, int, int, int]
 
@@ -336,6 +339,12 @@ class SchedulerConfig:
     storm_min_failures: int = 3
     storm_min_results: int = 8
     tie_seed: int  # required: the seed of every tie priority (spec 4.3)
+    # The task-variant groups the learnability gate passed (spec 9.2): rung 1 expands only
+    # these. None: every variant (a smoke run, or a scheduler built without a gate).
+    allowed_variants: tuple[GroupKey, ...] | None = None
+    # sha256 of the gate record the sweep started with (main), so a resume can refuse
+    # another gate; None without a gate.
+    gate_sha256: str | None = None
 
     def __post_init__(self) -> None:
         _check_config(self)
@@ -486,6 +495,31 @@ def _check_config(c: SchedulerConfig) -> None:
             raise ValueError(f"{name} must be an int >= 1, got {value!r}")
     if not (_is_int(c.tie_seed) and c.tie_seed >= 0):
         raise ValueError(f"tie_seed must be a non-negative int, got {c.tie_seed!r}")
+    _check_allowed_variants(c.allowed_variants)
+    if c.gate_sha256 is not None and not (
+        isinstance(c.gate_sha256, str)
+        and len(c.gate_sha256) == 64
+        and set(c.gate_sha256) <= set("0123456789abcdef")
+    ):
+        raise ValueError(
+            f"gate_sha256 must be 64 hex characters, got {c.gate_sha256!r}"
+        )
+
+
+def _check_allowed_variants(allowed: object) -> None:
+    if allowed is None:
+        return
+    if not isinstance(allowed, tuple):
+        raise TypeError(f"allowed_variants must be a tuple or None, got {allowed!r}")
+    known = set(variant_groups())
+    groups: list[object] = list(allowed)  # pyright: ignore[reportUnknownArgumentType] # checked below
+    unknown = [g for g in groups if g not in known]
+    if unknown:
+        raise ValueError(
+            f"allowed_variants {unknown} are not task variants; valid: {sorted(known)}"
+        )
+    if len(set(groups)) != len(groups):
+        raise ValueError(f"allowed_variants lists a group twice: {allowed}")
 
 
 class Scheduler:
@@ -1286,7 +1320,11 @@ class Scheduler:
         survivors = sorted((self._states[i].arm for i in winners), key=arm_key)
         if rung == 0:
             entry: Status = "final" if self._last_rung == 1 else "active"
-            for arm in arm_space("rung1_expand", survivors=survivors):
+            for arm in arm_space(
+                "rung1_expand",
+                survivors=survivors,
+                variants=self._config.allowed_variants,
+            ):
                 if arm not in self._index:
                     self._add_arm(arm, rung=1, status=entry)
         if new_rung == self._last_rung:
@@ -1601,6 +1639,10 @@ def _config_from_json(row: dict[str, Any], path: Path) -> SchedulerConfig:
     for name in ("rung_budgets", "seeds_per_rung"):
         if name in fields:
             fields[name] = tuple(fields[name])
+    if fields.get("allowed_variants") is not None:
+        fields["allowed_variants"] = tuple(
+            _group_from_json(t, kw) for t, kw in fields["allowed_variants"]
+        )
     try:
         return SchedulerConfig(**fields)
     except TypeError as e:  # missing or unknown fields: a state from other code

@@ -212,3 +212,22 @@ def pool_factory(world: FakeWorld) -> Callable[[int, str, RunnerConfig], FakePoo
         return FakePool(world, n_workers, device, cfg)
 
     return make
+
+
+@pytest.fixture(scope="session")
+def fresh_world() -> Callable[
+    [], tuple[FakeClock, Callable[[int, str, RunnerConfig], FakePool]]
+]:
+    """A maker of a new fake world (clock and pool factory) of its own, for module- or
+    session-scoped fixtures, which cannot share a test's `world`."""
+
+    def make() -> tuple[FakeClock, Callable[[int, str, RunnerConfig], FakePool]]:
+        clock = FakeClock(t=1000.0)
+        world = FakeWorld(clock=clock)
+
+        def pools(n_workers: int, device: str, cfg: RunnerConfig) -> FakePool:
+            return FakePool(world, n_workers, device, cfg)
+
+        return clock, pools
+
+    return make

@@ -66,10 +66,16 @@ bootstrap then replaces the shell (`exec`) and installs its own.
 Smoke and full runs get different `SWEEP_STATE_DIR`s, because `sweep-run` refuses (exit 4) a
 state dir made by the other mode.
 
+Pilots (spec 9.3): `--pilot PATH` (a pilot spec, relative to the repo, e.g.
+`pilots/learnability.toml`; not with `--smoke`) runs that pilot instead of the sweep. The
+spec is loaded here first, so a bad spec is refused (exit 2) before any request; the pod gets
+`SWEEP_PILOT=PATH` and `SWEEP_STATE_DIR=/workspace/pilot-<spec name>`. Nothing else changes:
+the same cap, ledger, budget check and dry run.
+
 Exit codes: 0 launched (or dry run done), 1 bad config, ledger, volume or RunPod API error,
-2 no pod could be created (or no data center fits), a non-https repo URL, or a commit the
-remote does not serve, 3 refused by the budget check; argparse
-usage errors also exit 2.
+2 no pod could be created (or no data center fits), a non-https repo URL, a commit the
+remote does not serve, or a bad `--pilot` spec, 3 refused by the budget check; argparse
+usage errors (`--pilot` with `--smoke` among them) also exit 2.
 """
 
 import argparse
@@ -127,6 +133,7 @@ VOLUME_MOUNT: Final = "/workspace"
 VOLUME_TYPE: Final = "STANDARD"
 STATE_DIR_FULL: Final = "/workspace/sweep"  # == sweep.main.STATE_DIR_DEFAULT (tested)
 STATE_DIR_SMOKE: Final = "/workspace/sweep-smoke"
+STATE_DIR_PILOT_PREFIX: Final = "/workspace/pilot-"  # + the pilot spec's name
 WANDB_PROJECT: Final = (
     "reset-curriculum-sweep"  # == sweep.main.PROJECT_DEFAULT (tested)
 )
@@ -212,6 +219,14 @@ def main(
 ) -> int:
     """`sweep-launch`. See the module docstring for the steps and exit codes."""
     args = _parser().parse_args(argv)
+    if args.pilot is not None:
+        try:
+            args.pilot_name = _pilot_name(args.pilot)
+        except (ValueError, OSError) as e:
+            _err(f"sweep-launch: bad --pilot spec: {e}")
+            return 2
+    else:
+        args.pilot_name = None
     clock = now or (lambda: datetime.now(UTC))
     run_git = git or _git
     try:
@@ -344,7 +359,13 @@ def _launch(
             argv=argv,
         )
         return 2
-    mode = "smoke" if args.smoke else "sweep"
+    mode = (
+        "smoke"
+        if args.smoke
+        else "sweep"
+        if args.pilot is None
+        else f"pilot-{args.pilot_name}"
+    )
     name = f"resetsweep-{mode}-{created:%Y%m%d-%H%M%S}"
     pod_args = _PodArgs(
         name=name,
@@ -355,6 +376,8 @@ def _launch(
         pod_cap_usd=pod_cap,
         account_cap_usd=CAP_USD_DEFAULT,  # smoke projects the full ladder at $100, not at its own --cap
         smoke=args.smoke,
+        pilot=args.pilot,
+        pilot_name=args.pilot_name,
         volume_gb=volume.size_gb,
         margin=margin,
     )
@@ -500,7 +523,11 @@ def _launch(
         f"W&B project: https://wandb.ai/<your-entity>/{WANDB_PROJECT} (group = sweep id)"
     )
     resume = f"uv run sweep-launch --volume-id {volume_id}" + (
-        " --smoke" if args.smoke else ""
+        " --smoke"
+        if args.smoke
+        else ""
+        if args.pilot is None
+        else f" --pilot {shlex.quote(args.pilot)}"
     )
     print(
         f"the pod deletes itself when it exits; to resume this sweep on the same volume: {resume}"
@@ -691,11 +718,31 @@ class _PodArgs:
     pod_cap_usd: float  # SWEEP_CAP_USD: see _pod_cap_usd
     account_cap_usd: float  # SWEEP_PROJECT_CAP_USD: CAP_USD_DEFAULT; smoke projects the full ladder at it
     smoke: bool
+    pilot: str | None  # SWEEP_PILOT: the pilot spec's path in the repo, or None
+    pilot_name: str | None  # its spec name, which names the pilot's state dir
     volume_gb: int
     margin: float
 
     def __repr__(self) -> str:
         return f"_PodArgs(name={self.name!r}, secrets=***)"
+
+
+def _pilot_name(path: str) -> str:
+    """The name of the pilot spec at `path`, which is loaded (and so checked) here, before any
+    request: a bad spec is refused before a pod could bill for it."""
+    from resetsweep.sweep.pilot import (
+        load_pilot_spec,
+    )  # heavy (tasks, torch): only for --pilot
+
+    return load_pilot_spec(Path(path)).name
+
+
+def _state_dir(a: _PodArgs) -> str:
+    if a.smoke:
+        return STATE_DIR_SMOKE
+    if a.pilot_name is not None:
+        return STATE_DIR_PILOT_PREFIX + a.pilot_name
+    return STATE_DIR_FULL
 
 
 def _pod_body(
@@ -712,11 +759,13 @@ def _pod_body(
         "SWEEP_MAX_HOURS": _floor2(
             _max_hours(a.remaining, gpu, a.volume_gb, margin=a.margin)
         ),
-        "SWEEP_STATE_DIR": STATE_DIR_SMOKE if a.smoke else STATE_DIR_FULL,
+        "SWEEP_STATE_DIR": _state_dir(a),
         "WANDB_PROJECT": WANDB_PROJECT,
     }
     if a.smoke:
         env["SWEEP_SMOKE"] = "1"
+    if a.pilot is not None:
+        env["SWEEP_PILOT"] = a.pilot
     if "RUNPOD_API_KEY" in env:
         raise AssertionError(
             "RUNPOD_API_KEY is RunPod's own pod variable; send ours as " + POD_KEY_ENV
@@ -1049,8 +1098,16 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the request bodies, create nothing",
     )
-    p.add_argument(
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
         "--smoke", action="store_true", help="short GPU smoke run (SWEEP_SMOKE=1)"
+    )
+    mode.add_argument(
+        "--pilot",
+        default=None,
+        metavar="PATH",
+        help="run the pilot spec at PATH (relative to the repo, e.g. pilots/learnability.toml) "
+        "instead of the sweep: SWEEP_PILOT=PATH, SWEEP_STATE_DIR=/workspace/pilot-<spec name>",
     )
     return p
 

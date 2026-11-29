@@ -1,0 +1,51 @@
+# Investigation I6, second half (spec 10; gate rule spec 9.1, enforcement 9.2). Its gate file
+# (learnability.json) is the one a full sweep needs: run it with
+#   uv run sweep-launch --pilot pilots/learnability.toml --cap <USD>   (--dry-run first)
+# and point the sweep's SWEEP_LEARNABILITY_FILE at the file it writes (the default,
+# /workspace/pilot-learnability/learnability.json, is where this pilot leaves it).
+#
+# Budget: 24,215,187 steps, the old sweep's Round 2 (8,071,729 x 3). Evidence (controller,
+# review of task 10, on the old sweep's data): at 8,071,729 steps arm_sparse, maze and
+# maze_infeasible read no_learning; at 24,215,187 they pass, and the gate then excludes
+# exactly the audit's six dead groups. I6 may raise it from r0_budget.toml's
+# steps_to_first_success; the sweep refuses a gate measured at a longer budget than its first
+# rung, and any edit here makes the gate file stale until this pilot is run again.
+# Seeds: 3, because at the lower budget one lucky run decides cartpole_swingup_sparse and
+# maze_coinflip. Pilot seeds lie in [10000, 11000), apart from every sweep seed (task 10).
+# Groups: the 11 sparse tasks and the 3 task variants, the groups a sweep gates on.
+name = "learnability"
+budget_steps = 24215187
+seeds = [10000, 10001, 10002]
+gate = true
+
+[[groups]]
+task = "acrobot_swingup_sparse"
+[[groups]]
+task = "arm_sparse"
+[[groups]]
+task = "cartpole_swingup_sparse"
+[[groups]]
+task = "maze"
+[[groups]]
+task = "maze_coinflip"
+[[groups]]
+task = "maze_infeasible"
+[[groups]]
+task = "maze_narrow"
+[[groups]]
+task = "maze_trap"
+[[groups]]
+task = "maze_trap_twin"
+[[groups]]
+task = "pendulum_sparse"
+[[groups]]
+task = "ramp_deceptive"
+[[groups]]
+task = "maze"
+task_kw = { lanes = 5 }
+[[groups]]
+task = "maze_trap"
+task_kw = { trap_scale = 0.5 }
+[[groups]]
+task = "maze_trap"
+task_kw = { trap_scale = 2.0 }

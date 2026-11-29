@@ -16,19 +16,24 @@ from typing import Any
 import pytest
 
 from resetsweep.ppo.update import START_CONFIG
-from resetsweep.sweep.arms import arm_space
+from resetsweep.sweep import main as sweep_main
+from resetsweep.sweep.arms import SPARSE_TASKS, arm_space, group_label, variant_groups
 from resetsweep.sweep.budget import BudgetGuard
-from resetsweep.sweep.calibration import FamilyPlan, Plan
+from resetsweep.sweep.calibration import CalibrationRecord, FamilyPlan, Plan, family_of
+from resetsweep.sweep.learnability import ArmNumbers, GateRecord, GateVerdict
 from resetsweep.sweep.main import (
     BudgetTooSmallError,
     SettingsError,
     SweepLoop,
+    gate_settings,
     load_settings,
     main,
     project_full_ladder,
     size_rungs,
     size_smoke_rung,
+    sweep_plan,
 )
+from resetsweep.sweep.pilot import load_pilot_spec
 from resetsweep.sweep.pool import RunnerConfig
 from resetsweep.sweep.scheduler import ConflictingResultError, Job
 from resetsweep.train import RunResult, RunSpec
@@ -44,6 +49,9 @@ ARM_VISITED = next(
 
 
 def _env(tmp_path: Path, **kw: str) -> dict[str, str]:
+    """The test settings. Unless `kw` names a gate file, a passing learnability gate (every
+    sparse task and task variant learned, at the fake world's plan) is written under
+    `tmp_path/"gate"` and used (preflight ruling F11)."""
     env = {
         "SWEEP_CAP_USD": "20",
         "SWEEP_GPU_USD_PER_H": "36",
@@ -57,8 +65,136 @@ def _env(tmp_path: Path, **kw: str) -> dict[str, str]:
         "SWEEP_EVAL_N": "16",
         # The fake world's runs are tiny; the 2M default (a paid-run guard) would refuse them.
         "SWEEP_MIN_R0_STEPS": "512",
+        "SWEEP_LEARNABILITY_SPEC": str(_spec_path(tmp_path)),
     }
+    if "SWEEP_LEARNABILITY_FILE" not in kw:
+        env["SWEEP_LEARNABILITY_FILE"] = str(_write_gate(tmp_path, passed=ALL_GROUPS))
     return {**env, **kw}
+
+
+# --- the learnability gate of the tests (spec 9.2) ---------------------------------------------
+
+ALL_SPARSE = frozenset(SPARSE_TASKS)
+VARIANTS = frozenset(group_label(g) for g in variant_groups())
+ALL_GROUPS = ALL_SPARSE | VARIANTS
+GATE_BUDGET = 512  # at or below every r0 these tests run (SWEEP_MIN_R0_STEPS)
+# The per-family settings the fake world's plan runs at: set once per module by
+# `_fake_plan_settings`, read by `_write_gate`.
+_PLAN_SETTINGS: dict[str, Any] = {}
+
+
+def _spec_path(tmp_path: Path) -> Path:
+    """The tests' spec file, written with the defaults unless a test wrote its own."""
+    path = tmp_path / "gate" / "learnability.toml"
+    return path if path.exists() else _gate_spec(tmp_path)
+
+
+def _gate_spec(tmp_path: Path, *, seeds: str = "[10000]") -> Path:
+    """The tests' `pilots/learnability.toml`: every gated group, a budget below every r0."""
+    tables = [f'[[groups]]\ntask = "{t}"' for t in sorted(ALL_SPARSE)]
+    for task, kw in variant_groups():
+        inner = ", ".join(f"{k} = {v}" for k, v in kw)
+        tables.append(f'[[groups]]\ntask = "{task}"\ntask_kw = {{ {inner} }}')
+    groups = "\n".join(tables)
+    path = tmp_path / "gate" / "learnability.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f'name = "learnability"\nbudget_steps = {GATE_BUDGET}\nseeds = {seeds}\n'
+        f"gate = true\n{groups}\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _verdict(group: str, *, passed: bool) -> GateVerdict:
+    best = 0.5 if passed else 0.0
+    return GateVerdict(
+        group=group,
+        passed=passed,
+        reason="learned" if passed else "no_learning",
+        best_arm="uniform",
+        best_seed=10000,
+        best_success=best,
+        best_rise=best,
+        storm_seed=None,
+        n_arms=1,
+        n_arms_failed=0,
+        n_ok=1,
+        n_failed=0,
+        n_infra=0,
+        arms=(
+            ArmNumbers(
+                arm="uniform",
+                n_ok=1,
+                n_failed=0,
+                n_infra=0,
+                n_passing=int(passed),
+                best_success=best,
+                best_rise=best,
+            ),
+        ),
+    )
+
+
+def _write_gate(
+    tmp_path: Path,
+    *,
+    passed: frozenset[str] | set[str],
+    failed: frozenset[str] | set[str] = frozenset(),
+    budget_steps: int = GATE_BUDGET,
+    num_envs: int | None = None,
+    lr: float | None = None,
+    spec_sha256: str | None = None,
+    best_success: float = 0.5,
+) -> Path:
+    """A gate file for the tests' spec, measured at the fake world's plan unless changed."""
+    assert _PLAN_SETTINGS, "the module fixture _fake_plan_settings has not run"
+    settings = json.loads(json.dumps(_PLAN_SETTINGS))
+    for row in settings.values():
+        if num_envs is not None:
+            row["num_envs"] = num_envs
+        if lr is not None:
+            row["ppo"]["lr"] = lr
+    verdicts = [
+        dataclasses.replace(_verdict(g, passed=True), best_success=best_success)
+        for g in sorted(passed)
+    ] + [_verdict(g, passed=False) for g in sorted(failed)]
+    digest = load_pilot_spec(_spec_path(tmp_path)).digest()
+    record = GateRecord(
+        spec_name="learnability",
+        spec_sha256=spec_sha256 or digest,
+        budget_steps=budget_steps,
+        settings=settings,
+        verdicts=tuple(verdicts),
+    )
+    path = tmp_path / "gate" / "learnability.json"
+    record.save(path)
+    return path
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _fake_plan_settings(
+    tmp_path_factory: pytest.TempPathFactory, fresh_world: Any
+) -> None:
+    """Fill `_PLAN_SETTINGS` from the plan a full sweep chooses in a fake world of its own: one
+    run of main to calibrate, then the sweep's own `sweep_plan` and `gate_settings`."""
+    if _PLAN_SETTINGS:
+        return
+    root = tmp_path_factory.mktemp("plan")
+    clock, pools = fresh_world()
+    env = _env(root, SWEEP_LEARNABILITY_FILE=str(root / "no-gate.json"))
+    main(
+        [],
+        environ=env,
+        clock=clock,
+        pool_factory=pools,
+        report_sink_factory=lambda project, group, mode: RecordingSink(),
+        device="cpu",
+    )
+    record = CalibrationRecord.load(root / "sweep" / "calibration.json")
+    plan = sweep_plan(record, load_settings(env), device="cpu")
+    families = {family_of(t) for t in ALL_SPARSE}
+    _PLAN_SETTINGS.update(gate_settings(plan, families))
 
 
 class RecordingSink:
@@ -1525,3 +1661,489 @@ def test_a_changed_tie_seed_on_resume_is_refused(
         _run(_env(tmp_path, SWEEP_SMOKE="1"), clock, pool_factory) == 0
     )  # unset: the saved seed
     assert _saved_tie_seed(tmp_path) == 11
+
+
+# --- task 11: the learnability gate (spec 9.2) -------------------------------------------------
+
+
+def _errors(caplog: pytest.LogCaptureFixture) -> str:
+    return "\n".join(r.getMessage() for r in caplog.records if r.levelname == "ERROR")
+
+
+def _state_arms(tmp_path: Path) -> list[dict[str, Any]]:
+    state = json.loads((tmp_path / "sweep" / "scheduler.json").read_text())
+    return [row["arm"] for row in state["arms"]]
+
+
+def _gate_env(tmp_path: Path, **kw: str) -> dict[str, str]:
+    return _env(
+        tmp_path,
+        SWEEP_LEARNABILITY_FILE=str(tmp_path / "gate" / "learnability.json"),
+        **kw,
+    )
+
+
+def test_exit_codes_are_distinct() -> None:
+    codes = {
+        name: getattr(sweep_main, name)
+        for name in dir(sweep_main)
+        if name.startswith("EXIT_") or name == "REPORT_INCONSISTENT_EXIT"
+    }
+
+    assert len(set(codes.values())) == len(codes), codes
+    assert {"EXIT_GATE", "REPORT_INCONSISTENT_EXIT", "EXIT_SETTINGS"} <= set(codes)
+    # 128 + a signal number never meets another code
+    assert all(
+        0 <= c < sweep_main.EXIT_SIGNAL_BASE
+        for n, c in codes.items()
+        if n != "EXIT_SIGNAL_BASE"
+    )
+
+
+def test_settings_read_the_gate_and_pilot_paths(tmp_path: Path) -> None:
+    s = load_settings({"SWEEP_CAP_USD": "100", "SWEEP_GPU_USD_PER_H": "2.5"})
+    assert s.learnability_file == Path(
+        "/workspace/pilot-learnability/learnability.json"
+    )
+    assert s.learnability_spec == Path("pilots/learnability.toml")
+    assert s.pilot is None
+
+    s = load_settings(_env(tmp_path, SWEEP_PILOT="pilots/x.toml"))
+    assert s.pilot == Path("pilots/x.toml")
+
+
+def test_a_pilot_cannot_be_a_smoke_run(tmp_path: Path) -> None:
+    with pytest.raises(SettingsError, match="SWEEP_PILOT"):
+        load_settings(_env(tmp_path, SWEEP_PILOT="pilots/x.toml", SWEEP_SMOKE="1"))
+
+
+def test_sweep_does_not_start_without_a_gate_file(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    env = _env(tmp_path, SWEEP_LEARNABILITY_FILE=str(tmp_path / "none.json"))
+
+    code = _run(env, clock, pool_factory)
+
+    assert code == sweep_main.EXIT_GATE
+    errors = _errors(caplog)
+    assert "SWEEP_LEARNABILITY_FILE" in errors and str(tmp_path / "none.json") in errors
+    assert "uv run sweep-launch --pilot pilots/learnability.toml" in errors
+    assert not (tmp_path / "sweep" / "scheduler.json").exists()
+    assert _sweep_jobs(world) == []
+
+
+def test_smoke_run_needs_no_gate_file(
+    tmp_path: Path, clock: Any, pool_factory: Any
+) -> None:
+    env = _env(
+        tmp_path, SWEEP_SMOKE="1", SWEEP_LEARNABILITY_FILE=str(tmp_path / "none.json")
+    )
+
+    assert _run(env, clock, pool_factory) == 0
+
+
+def test_a_gate_file_of_an_unknown_format_stops_the_sweep(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    path = _write_gate(tmp_path, passed=ALL_GROUPS)
+    row = json.loads(path.read_text())
+    path.write_text(json.dumps({**row, "format": 2}))
+
+    code = _run(_gate_env(tmp_path), clock, pool_factory)
+
+    assert code == sweep_main.EXIT_GATE
+    assert "format 2" in _errors(caplog)
+    assert _sweep_jobs(world) == []
+
+
+def test_a_gate_file_with_other_thresholds_stops_the_sweep(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    path = _write_gate(tmp_path, passed=ALL_GROUPS)
+    row = json.loads(path.read_text())
+    row["verdicts"][0]["min_success"] = 0.0
+    path.write_text(json.dumps(row))
+
+    code = _run(_gate_env(tmp_path), clock, pool_factory)
+
+    assert code == sweep_main.EXIT_GATE
+    assert "min_success" in _errors(caplog)
+    assert _sweep_jobs(world) == []
+
+
+def test_a_task_that_failed_the_gate_is_left_out(
+    tmp_path: Path, clock: Any, pool_factory: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="resetsweep.sweep.main")
+    _write_gate(tmp_path, passed=ALL_GROUPS - {"maze_trap"}, failed={"maze_trap"})
+
+    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="10000000"), clock, pool_factory)
+
+    tasks = {arm["task"] for arm in _state_arms(tmp_path)}
+    assert code == 0
+    assert tasks == ALL_SPARSE - {"maze_trap"}
+    assert "maze_trap: failed the learnability gate (no_learning)" in caplog.text
+
+
+def _ladder_line(caplog: pytest.LogCaptureFixture) -> tuple[float, float]:
+    """(expected rung-0 arms, projected total USD) from the rung-sizing log line."""
+    (line,) = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("ladder: ")
+    ]
+    arms0 = float(line.split("expected arms per rung ")[1].split(",")[0])
+    total = float(line.split(", total ")[1].split(" ")[0])
+    return arms0, total
+
+
+def test_a_failed_group_contributes_no_arms_and_no_budget(
+    tmp_path: Path, clock: Any, pool_factory: Any, caplog: pytest.LogCaptureFixture
+) -> None:  # preflight ruling F11(b), G4
+    caplog.set_level(logging.INFO, logger="resetsweep.sweep.main")
+    dead = {"maze_trap", "maze_trap_twin"}
+    _write_gate(tmp_path / "a", passed=ALL_GROUPS)
+    _write_gate(tmp_path / "b", passed=ALL_GROUPS - dead, failed=dead)
+    admitted = arm_space("rung0", tasks=sorted(ALL_SPARSE - dead))
+    env = {"SWEEP_R0_STEPS": "10000000"}
+
+    assert _run(_gate_env(tmp_path / "a", **env), clock, pool_factory) == 0
+    arms_all, usd_all = _ladder_line(caplog)
+    caplog.clear()
+    assert _run(_gate_env(tmp_path / "b", **env), clock, pool_factory) == 0
+    arms_cut, usd_cut = _ladder_line(caplog)
+
+    assert arms_all == len(arm_space("rung0"))
+    # the ladder is sized on the admitted arms only: the dead groups are not costed
+    assert arms_cut == len(admitted) < arms_all
+    assert usd_cut < usd_all
+    assert len(_state_arms(tmp_path / "b")) == len(admitted)
+    assert not dead & {arm["task"] for arm in _state_arms(tmp_path / "b")}
+
+
+@pytest.mark.parametrize(
+    ("change", "word"),
+    [
+        ({"budget_steps": 10**12}, "budget_steps"),
+        ({"num_envs": 3}, "num_envs"),
+        ({"lr": 0.5}, "ppo"),
+        ({"spec_sha256": "ab" * 32}, "spec_sha256"),
+    ],
+)
+def test_a_stale_gate_file_stops_the_sweep_and_names_the_task(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+    change: dict[str, Any],
+    word: str,
+) -> None:  # Review Focus 4
+    _write_gate(tmp_path, passed=ALL_GROUPS, **change)
+
+    code = _run(_gate_env(tmp_path), clock, pool_factory)
+
+    errors = _errors(caplog)
+    assert code == sweep_main.EXIT_GATE
+    assert word in errors and "stale" in errors and "pendulum_sparse" in errors
+    assert not (tmp_path / "sweep" / "scheduler.json").exists()
+    assert _sweep_jobs(world) == []
+
+
+def test_a_gate_made_from_another_spec_is_stale(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _write_gate(tmp_path, passed=ALL_GROUPS)
+    _gate_spec(tmp_path, seeds="[10000, 10001]")  # the spec changed after the pilot ran
+
+    code = _run(_gate_env(tmp_path), clock, pool_factory)
+
+    errors = _errors(caplog)
+    assert code == sweep_main.EXIT_GATE
+    assert "stale" in errors and "spec_sha256" in errors and "pendulum_sparse" in errors
+    assert _sweep_jobs(world) == []
+
+
+def test_a_gate_measured_past_the_first_rung_is_stale(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:  # spec 9.2: "a longer budget than the sweep's first rung"
+    _write_gate(tmp_path, passed=ALL_GROUPS)
+
+    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="511"), clock, pool_factory)
+
+    errors = _errors(caplog)
+    assert code == sweep_main.EXIT_GATE
+    assert "stale" in errors and "first rung (511)" in errors
+    assert _sweep_jobs(world) == []
+
+
+def test_a_gate_that_does_not_cover_a_task_stops_the_sweep(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _write_gate(tmp_path, passed=ALL_GROUPS - {"pendulum_sparse"})
+
+    code = _run(_gate_env(tmp_path), clock, pool_factory)
+
+    assert code == sweep_main.EXIT_GATE
+    assert "pendulum_sparse: no learnability verdict" in _errors(caplog)
+    assert _sweep_jobs(world) == []
+
+
+def _saved_config(tmp_path: Path) -> dict[str, Any]:
+    return json.loads((tmp_path / "sweep" / "scheduler.json").read_text())["config"]
+
+
+def test_a_variant_without_a_pass_is_not_expanded(
+    tmp_path: Path, clock: Any, pool_factory: Any
+) -> None:
+    _write_gate(tmp_path, passed=ALL_SPARSE)  # no verdict for any task variant
+
+    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="10000000"), clock, pool_factory)
+
+    assert code == 0
+    assert _saved_config(tmp_path)["allowed_variants"] == []
+
+
+def test_only_the_variants_that_passed_are_allowed(
+    tmp_path: Path, clock: Any, pool_factory: Any
+) -> None:
+    _write_gate(
+        tmp_path,
+        passed=ALL_SPARSE | {"maze[lanes=5]"},
+        failed={"maze_trap[trap_scale=0.5]"},
+    )
+
+    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="10000000"), clock, pool_factory)
+
+    assert code == 0
+    assert _saved_config(tmp_path)["allowed_variants"] == [["maze", [["lanes", 5]]]]
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        {"passed": ALL_GROUPS - {"maze[lanes=5]"}, "failed": {"maze[lanes=5]"}},
+        {
+            "passed": ALL_GROUPS,
+            "best_success": 0.75,
+        },  # another gate, the same allowed set
+    ],
+    ids=["allowed set", "gate"],
+)
+def test_a_changed_gate_on_resume_is_refused(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+    second: dict[str, Any],
+) -> None:  # like the tie seed (G2)
+    _write_gate(tmp_path, passed=ALL_GROUPS)
+    env = _gate_env(tmp_path, SWEEP_R0_STEPS="10000000")
+    assert _run(env, clock, pool_factory) == 0
+    saved = _saved_config(tmp_path)
+    n_before = len(world.submissions)
+    _write_gate(tmp_path, **second)
+
+    code = _run(env, clock, pool_factory)
+
+    errors = _errors(caplog)
+    assert code == sweep_main.EXIT_GATE
+    assert "saved" in errors and "gate" in errors
+    assert len(world.submissions) == n_before
+    assert _saved_config(tmp_path) == saved
+
+
+def test_the_same_gate_on_resume_is_accepted(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:
+    _write_gate(tmp_path, passed=ALL_GROUPS)
+    env = _gate_env(tmp_path, SWEEP_R0_STEPS="10000000", SWEEP_CAP_USD="20")
+    assert _run(env, clock, pool_factory) == 0
+    world.session = 1
+
+    code = _run({**env, "SWEEP_CAP_USD": "28"}, clock, pool_factory)
+
+    assert code == 0
+    assert _sweep_jobs(world, session=1)
+
+
+# --- task 11: pilot mode (spec 9.3) ------------------------------------------------------------
+
+
+def _write_spec(
+    tmp_path: Path,
+    *,
+    groups: list[str],
+    seeds: list[int],
+    gate: bool,
+    budget_steps: int,
+    name: str = "pilot_t",
+) -> Path:
+    tables = "\n".join(f'[[groups]]\ntask = "{g}"' for g in groups)
+    path = tmp_path / f"{name}.toml"
+    path.write_text(
+        f'name = "{name}"\nbudget_steps = {budget_steps}\nseeds = {seeds}\n'
+        f"gate = {str(gate).lower()}\n{tables}\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_pilot_mode_runs_each_job_once_and_writes_the_gate_file(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:
+    spec = _write_spec(
+        tmp_path,
+        groups=["pendulum_sparse"],
+        seeds=[10000, 10001],
+        gate=True,
+        budget_steps=1000,
+    )
+    state = tmp_path / "sweep"
+
+    code = _run(_env(tmp_path, SWEEP_PILOT=str(spec)), clock, pool_factory)
+
+    jobs = _sweep_jobs(world)
+    assert code == 0
+    assert len(jobs) == 10 * 2
+    assert len({(j.spec.arm_id(), j.spec.seed) for j in jobs}) == 20
+    assert {j.spec.step_budget for j in jobs} == {1000}
+    assert not (state / "scheduler.json").exists()
+    assert not (state / "report.json").exists()
+    record = GateRecord.load(state / sweep_main.LEARNABILITY_FILE)
+    assert record.budget_steps == 1000
+    assert [v.group for v in record.verdicts] == ["pendulum_sparse"]
+    assert record.spec_sha256 == load_pilot_spec(spec).digest()
+    report = json.loads((state / sweep_main.PILOT_REPORT_FILE).read_text())
+    assert report["name"] == spec.stem
+    assert len(report["rows"]) == 10
+
+
+def test_the_gate_a_pilot_writes_admits_the_sweep(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:
+    """End to end: the pilot and the sweep build the gate settings the same way (task 10's
+    concern 5), so a sweep on the same calibration is not stale."""
+    spec = _gate_spec(tmp_path)
+    pilot_state = tmp_path / "pilot"
+    pilot_env = _env(tmp_path, SWEEP_PILOT=str(spec), SWEEP_STATE_DIR=str(pilot_state))
+    assert _run(pilot_env, clock, pool_factory) == 0
+    gate = pilot_state / sweep_main.LEARNABILITY_FILE
+    record = GateRecord.load(gate)
+    passed = {group_label(g) for g in variant_groups()} | ALL_SPARSE
+    assert {v.group for v in record.verdicts} == passed
+    # the sweep calibrates again, in the same (deterministic) fake world
+    n_pilot = len(world.submissions)
+
+    code = _run(
+        _env(tmp_path, SWEEP_LEARNABILITY_FILE=str(gate), SWEEP_R0_STEPS="10000000"),
+        clock,
+        pool_factory,
+    )
+
+    assert code == 0
+    assert len(world.submissions) > n_pilot
+    learned = {v.group for v in record.verdicts if v.passed}
+    assert {arm["task"] for arm in _state_arms(tmp_path)} == learned & ALL_SPARSE
+
+
+def test_pilot_mode_stops_at_the_budget_like_a_sweep(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:
+    spec = _write_spec(
+        tmp_path,
+        groups=sorted(ALL_SPARSE),
+        seeds=[10000, 10001, 10002],
+        gate=True,
+        budget_steps=10_000_000,
+    )
+    state = tmp_path / "sweep"
+
+    code = _run(_env(tmp_path, SWEEP_PILOT=str(spec)), clock, pool_factory)
+
+    assert code == 0
+    assert 0 < len(_sweep_jobs(world)) < 11 * 10 * 3
+    assert _ledger(state)[-1]["spent"] <= 20.0 - 5.0 + 1e-9
+    # an unfinished gate pilot writes its report but no gate file
+    assert (state / sweep_main.PILOT_REPORT_FILE).exists()
+    assert not (state / sweep_main.LEARNABILITY_FILE).exists()
+
+
+def test_pilot_without_gate_writes_no_gate_file(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:
+    spec = _write_spec(
+        tmp_path,
+        groups=["pendulum_dense"],
+        seeds=[10000],
+        gate=False,
+        budget_steps=1000,
+    )
+    state = tmp_path / "sweep"
+
+    code = _run(_env(tmp_path, SWEEP_PILOT=str(spec)), clock, pool_factory)
+
+    assert code == 0
+    assert len(_sweep_jobs(world)) == 10
+    assert (state / sweep_main.PILOT_REPORT_FILE).exists()
+    assert not (state / sweep_main.LEARNABILITY_FILE).exists()
+    # a non-gate pilot calibrates its own families only
+    assert {s.spec.task for s in world.submissions if s.job.rung < 0} <= {
+        "pendulum_dense",
+        "pendulum_sparse",
+    }
+
+
+def test_a_pilot_resumes_without_rerunning_its_jobs(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:
+    spec = _write_spec(
+        tmp_path,
+        groups=["pendulum_dense"],
+        seeds=[10000],
+        gate=False,
+        budget_steps=1000,
+    )
+    env = _env(tmp_path, SWEEP_PILOT=str(spec))
+    assert _run(env, clock, pool_factory) == 0
+    world.session = 1
+
+    assert _run(env, clock, pool_factory) == 0
+
+    assert [s for s in world.submissions if s.session == 1] == []
+
+
+def test_a_bad_pilot_spec_is_bad_settings(
+    tmp_path: Path, clock: Any, pool_factory: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    spec = _write_spec(
+        tmp_path, groups=["pendulum_dense"], seeds=[0], gate=False, budget_steps=1000
+    )
+
+    code = _run(_env(tmp_path, SWEEP_PILOT=str(spec)), clock, pool_factory)
+
+    assert code == sweep_main.EXIT_SETTINGS
+    assert "pilot seed 0" in _errors(caplog)

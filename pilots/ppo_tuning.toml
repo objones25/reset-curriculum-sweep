@@ -1,0 +1,48 @@
+# Investigation I5 (spec 10): PPO settings per family. uniform on each family's dense sibling
+# (claw and acrobot included) and one sparse member, 3 seeds, over the learning rates, at
+# the env counts the pilot's own calibration of these families chooses (a non-gate pilot
+# plans on its own arms, not the sweep's; see main._run_pilot). Output: one setting per
+# family, the KL policy, and whether optimizer steps must be matched. Budget: the old sweep's
+# Round 2 (8,071,729 x 3 = 24,215,187 steps).
+# The spec crosses the learning rates with the three KL policies (stop, adaptive_lr, off);
+# kl_policy arrives in task 23, which adds them (preflight ruling F5): until then the
+# variants are the two learning rates only.
+# Seeds 10000-10002: pilot seeds lie in [10000, 11000), apart from every sweep seed.
+name = "ppo_tuning"
+budget_steps = 24215187
+seeds = [10000, 10001, 10002]
+gate = false
+methods = ["uniform"]
+
+[[groups]]
+task = "acrobot_swingup_dense"
+[[groups]]
+task = "arm_dense"
+[[groups]]
+task = "cartpole_swingup_dense"
+[[groups]]
+task = "claw"
+[[groups]]
+task = "maze_dense"
+[[groups]]
+task = "pendulum_dense"
+[[groups]]
+task = "ramp_dense"
+[[groups]]
+task = "pendulum_sparse"
+[[groups]]
+task = "cartpole_swingup_sparse"
+[[groups]]
+task = "ramp_deceptive"
+[[groups]]
+task = "maze_narrow"
+[[groups]]
+task = "arm_sparse"
+
+[[variants]]
+name = "lr_1e-3"
+ppo = { lr = 0.001 }
+
+[[variants]]
+name = "lr_3e-4"
+ppo = { lr = 0.0003 }

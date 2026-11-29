@@ -1,0 +1,23 @@
+# Investigation I2 (spec 10): does plain PPO learn the five "curriculum-only" tasks when it is
+# not starved? Eval success of uniform, 5 seeds, at the old sweep's final budget
+# (8,071,729 x 9 = 72,645,561 steps). This decides whether AUDIT 4.1 is a curriculum effect.
+# The spec's four variants are default; action_cost = 0; kl_policy = "adaptive_lr"; both.
+# Only `default` is here for now (preflight ruling F5): the task setting action_cost arrives
+# in task 24 and the PPO field kl_policy in task 23, which add the other three variants.
+# Seeds 10000-10004 stand for the spec's 0-4: pilot seeds lie in [10000, 11000).
+name = "baseline"
+budget_steps = 72645561
+seeds = [10000, 10001, 10002, 10003, 10004]
+gate = false
+methods = ["uniform"]
+
+[[groups]]
+task = "arm_sparse"
+[[groups]]
+task = "cartpole_swingup_sparse"
+[[groups]]
+task = "maze_coinflip"
+[[groups]]
+task = "maze_infeasible"
+[[groups]]
+task = "maze_narrow"

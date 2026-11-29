@@ -3,7 +3,13 @@
 import pytest
 
 from resetsweep.methods import METHODS, P_TASK_SWEEP
-from resetsweep.sweep.arms import DENSE_TASKS, SPARSE_TASKS, Arm, arm_space
+from resetsweep.sweep.arms import (
+    DENSE_TASKS,
+    SPARSE_TASKS,
+    Arm,
+    arm_space,
+    variant_groups,
+)
 from resetsweep.train import TASKS
 
 POPULATION_AND_BUFFER = {"buffer_scored", "walk", "ball", "genetic"}
@@ -376,3 +382,76 @@ def test_critic_value_never_runs_on_dense_tasks(rung0: list[Arm]) -> None:
     assert [a for a in on_dense if a.method == "walk"] == []
     # inverted(critic_value) still runs on the sparse task itself.
     assert {a.score for a in expanded if a.task == "maze"} == {"inverted"}
+
+
+# --- task 11: the learnability gate limits rung 0 and the task variants (spec 9.2) -------------
+
+
+def test_rung0_can_be_limited_to_tasks() -> None:
+    limited = arm_space("rung0", tasks=["maze", "pendulum_sparse"])
+
+    assert {a.task for a in limited} == {"maze", "pendulum_sparse"}
+    assert limited == [
+        a for a in arm_space("rung0") if a.task in {"maze", "pendulum_sparse"}
+    ]
+    assert arm_space("rung0", tasks=[]) == []
+    with pytest.raises(ValueError, match="pendulum_dense"):
+        arm_space("rung0", tasks=["pendulum_dense"])
+    with pytest.raises(ValueError, match="no_such_task"):
+        arm_space("rung0", tasks=["no_such_task"])
+
+
+def test_the_order_of_tasks_does_not_change_the_arms() -> None:
+    assert arm_space("rung0", tasks=["pendulum_sparse", "maze"]) == arm_space(
+        "rung0", tasks=["maze", "pendulum_sparse"]
+    )
+
+
+def test_only_admitted_variants_are_expanded() -> None:
+    ball = next(
+        a for a in arm_space("rung0") if a.task == "maze_trap" and a.method == "ball"
+    )
+
+    out = arm_space(
+        "rung1_expand",
+        survivors=[ball],
+        variants=[("maze_trap", (("trap_scale", 0.5),))],
+    )
+    none = arm_space("rung1_expand", survivors=[ball], variants=[])
+    every = arm_space("rung1_expand", survivors=[ball])
+
+    assert {a.task_kw for a in out if a.task_kw} == {(("trap_scale", 0.5),)}
+    assert not any(a.task_kw for a in none)
+    assert {a.task_kw for a in every if a.task_kw} == {
+        (("trap_scale", 0.5),),
+        (("trap_scale", 2.0),),
+    }
+    # the p_task variants do not depend on the task variants admitted
+    assert [a for a in none] == [a for a in every if not a.task_kw]
+
+
+def test_an_unknown_variant_group_is_refused() -> None:
+    ball = next(
+        a for a in arm_space("rung0") if a.task == "maze_trap" and a.method == "ball"
+    )
+    with pytest.raises(ValueError, match="trap_scale"):
+        arm_space(
+            "rung1_expand",
+            survivors=[ball],
+            variants=[("maze_trap", (("trap_scale", 9.0),))],
+        )
+
+
+def test_tasks_and_variants_belong_to_their_stage() -> None:
+    with pytest.raises(ValueError, match="tasks"):
+        arm_space("rung1_expand", survivors=[], tasks=["maze"])
+    with pytest.raises(ValueError, match="variants"):
+        arm_space("rung0", variants=[])
+
+
+def test_variant_groups_are_the_task_variants() -> None:
+    assert variant_groups() == (
+        ("maze", (("lanes", 5),)),
+        ("maze_trap", (("trap_scale", 0.5),)),
+        ("maze_trap", (("trap_scale", 2.0),)),
+    )

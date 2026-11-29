@@ -3387,3 +3387,62 @@ def test_arm_id_is_the_id_of_the_arms_runs_on_each_rung_it_entered() -> None:
     assert s.arm_id(cut[0], 0) == _arm_id(cut[0], BUDGETS[0])
     with pytest.raises(ValueError, match="never entered rung 1"):
         s.arm_id(cut[0], 1)
+
+
+# --- task 11: only the task variants the learnability gate passed are expanded (spec 9.2) ----
+
+
+def test_a_variant_outside_allowed_variants_is_not_expanded(tmp_path: Path) -> None:
+    s = _new(tmp_path, MAZE_TRIO, allowed_variants=())
+    _step(s, 100, _by_label({}))
+    s.promotions()
+
+    added = [st.arm for st in s.states() if st.arm not in MAZE_TRIO]
+
+    assert added and not any(a.task_kw for a in added)
+    assert added == arm_space("rung1_expand", survivors=[WALK_MAZE], variants=())
+
+
+def test_an_allowed_variant_is_expanded(tmp_path: Path) -> None:
+    s = _new(tmp_path, MAZE_TRIO, allowed_variants=(("maze", LANES5),))
+    _step(s, 100, _by_label({}))
+    s.promotions()
+
+    added = [st.arm for st in s.states() if st.arm not in MAZE_TRIO]
+
+    assert {a.task_kw for a in added if a.task_kw} == {LANES5}
+
+
+def test_allowed_variants_survive_save_and_load(tmp_path: Path) -> None:
+    s = _new(tmp_path, MAZE_TRIO, allowed_variants=(("maze", LANES5),))
+    s.save()
+
+    loaded = Scheduler.load(tmp_path, arm_id_of=_arm_id)
+
+    assert loaded.config.allowed_variants == (("maze", LANES5),)
+    saved = json.loads((tmp_path / "scheduler.json").read_text())
+    assert saved["config"]["allowed_variants"] == [["maze", [["lanes", 5]]]]
+
+
+def test_allowed_variants_none_means_every_variant_and_survives_save(
+    tmp_path: Path,
+) -> None:
+    s = _new(tmp_path, MAZE_TRIO)
+    s.save()
+
+    assert s.config.allowed_variants is None
+    assert Scheduler.load(tmp_path, arm_id_of=_arm_id).config.allowed_variants is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        (("maze", (("lanes", 9),)),),  # not a task variant
+        (("pendulum_sparse", ()),),  # not a variant at all
+        (("maze", LANES5), ("maze", LANES5)),  # twice
+        [("maze", LANES5)],  # not a tuple
+    ],
+)
+def test_allowed_variants_are_checked(bad: Any) -> None:
+    with pytest.raises((ValueError, TypeError)):
+        SchedulerConfig(rung_budgets=BUDGETS, tie_seed=7, allowed_variants=bad)

@@ -29,17 +29,56 @@ Steps:
    the saved seed is used; a `SWEEP_TIE_SEED` other than the saved one refuses to start
    (exit 2) before any job is issued, since every later decision would come from another
    generator and the decision log would no longer reproduce from the state.
+   The learnability gate (spec 9.2) comes between calibration and sizing, for every run that
+   is neither smoke nor pilot: see "The learnability gate" below.
 4. Loop (`SweepLoop`): poll results -> report -> kill jobs whose arm is no longer live ->
    heartbeat -> stop checks -> `next_jobs(1)` -> `can_start` -> submit, until the scheduler is
    done or the guard refuses a job; then wait for the jobs in flight.
 5. Write the report (`report.write_report`) and log it to a sweep-level W&B run.
-6. Return 0. Bad settings, or a changed `SWEEP_TIE_SEED` on resume, return 2; a new sweep whose budget is already spent, or calibration
-   with no usable measurement, returns 3; r0 below `SWEEP_MIN_R0_STEPS` returns 5; device "cpu" while `RUNPOD_POD_ID` is set (a
-   pod whose GPU is not visible) returns 6; a report written with an `error` (the scheduler
-   state contradicts its decision log or its seed counts) returns 7; a state dir made
-   by another mode or arm set or on another commit (`sweep_meta.json` records `REPO_REF`;
-   skipped when it is unset), or a scheduler state without its
-   calibration.json, returns 4.
+6. Return `EXIT_OK` (0). The exit codes are constants (`EXIT_*`, distinct, tested): bad
+   settings (a bad `SWEEP_PILOT` spec included), or a changed `SWEEP_TIE_SEED` on resume,
+   return `EXIT_SETTINGS` (2); a new sweep whose budget is already spent, or calibration
+   with no usable measurement, returns `EXIT_NOTHING_TO_SPEND` (3); a state dir made by
+   another mode, arm set or pilot spec or on another commit (`sweep_meta.json` records
+   `REPO_REF`; skipped when it is unset), or a scheduler state without its
+   calibration.json, returns `EXIT_STATE` (4); r0 below `SWEEP_MIN_R0_STEPS` returns
+   `EXIT_R0_TOO_SMALL` (5); device "cpu" while `RUNPOD_POD_ID` is set (a pod whose GPU is
+   not visible) returns `EXIT_CPU_ON_POD` (6); a report written with an `error` (the
+   scheduler state contradicts its decision log or its seed counts) returns
+   `REPORT_INCONSISTENT_EXIT` (7); a learnability gate that is missing, unreadable, stale,
+   short of a sparse task, or other than the one a resumed sweep started with returns
+   `EXIT_GATE` (8); a stop signal returns `EXIT_SIGNAL_BASE` (128) + its number.
+
+The learnability gate (spec 9.2; `_read_gate`). A full sweep reads the gate file
+`SWEEP_LEARNABILITY_FILE` (default `LEARNABILITY_FILE_DEFAULT`, where
+`sweep-launch --pilot pilots/learnability.toml` leaves it) and does not start (`EXIT_GATE`,
+one error line per problem, naming the variable and that command) when:
+- the file is missing, or the strict loader (`GateRecord.load`) refuses it: another format,
+  another statistic or thresholds (storm thresholds included) than this code's;
+- it is stale: its spec name or `spec_sha256` is not that of `SWEEP_LEARNABILITY_SPEC`
+  (default `pilots/learnability.toml`, relative to the checkout) as it loads now, its
+  `budget_steps` is not that spec's, a task family's env count or PPO config is not this
+  plan's (`gate_settings`, built the same way by the pilot that wrote the file, compared by
+  equality), or its budget is longer than the sweep's first rung;
+- a sparse task has no verdict.
+A task that failed is left out with a warning line; arms are filtered to the admitted tasks
+BEFORE the rungs are sized (ruling F11), so sizing and budget count admitted groups only. A
+task variant is expanded only if its group passed (`SchedulerConfig.allowed_variants`; one
+without a verdict is not expanded). The allowed variants and the sha256 of the gate record
+(`gate_sha256`) are saved in scheduler.json; on resume a different gate or allowed set
+refuses to start, as a changed tie seed does (G2). Smoke runs and pilots need no gate file.
+
+Pilot mode (spec 9.3; `SWEEP_PILOT=<spec file>`, not with `SWEEP_SMOKE=1`; `_run_pilot`).
+The pilot spec (`pilot.load_pilot_spec`) is run as a fixed job list (`pilot.PilotScheduler`)
+through the same calibration, pool, budget guard, deadline, hang guard and ledger as a
+sweep. A gate spec (``gate = true``) calibrates the sweep's families and plans with
+`sweep_plan`, so its gate file is measured at the sweep's settings; any other pilot
+calibrates its own groups' families and plans on its own arms. The pilot writes
+`pilot_report.json` (`PILOT_REPORT_FILE`: `pilot.pilot_report` plus `complete`, the stop
+reason and the spend) and, for a gate spec whose every job finished, `learnability.json`
+(`LEARNABILITY_FILE`); an unfinished gate pilot writes no gate file (resume it). It writes
+no scheduler.json and no sweep report. Its state is `pilot_results.jsonl`; a restart on the
+same state dir resumes it.
 
 Stopping before the pod's deadline (final-review I2): the bootstrap exports
 `SWEEP_DEADLINE_EPOCH`, the epoch second at which it TERMs this process. The guard's limit
@@ -115,15 +154,22 @@ import signal
 import statistics
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
-from typing import Final, NoReturn, Protocol, get_args
+from typing import Any, Final, NoReturn, Protocol, get_args
 
 from resetsweep.metrics import JsonlSink, WandbMode
-from resetsweep.sweep.arms import Arm, arm_space, group_label
+from resetsweep.sweep.arms import (
+    SPARSE_TASKS,
+    Arm,
+    GroupKey,
+    arm_space,
+    group_label,
+    variant_groups,
+)
 from resetsweep.sweep.budget import (
     CALIBRATION_CAP_USD,
     CAP_USD_DEFAULT,
@@ -151,6 +197,17 @@ from resetsweep.sweep.calibration import (
     sparse_families,
 )
 from resetsweep.sweep.ladder import project_ladder
+from resetsweep.sweep.learnability import GateRecord, check_gate, gate_budget_problem
+from resetsweep.sweep.pilot import (
+    PILOT_RESULTS_FILE,
+    PilotJob,
+    PilotScheduler,
+    PilotSpec,
+    load_pilot_spec,
+    pilot_gate_record,
+    pilot_report,
+    pilot_run_spec,
+)
 from resetsweep.sweep.pool import (
     Pool,
     PoolFactory,
@@ -178,6 +235,7 @@ from resetsweep.sweep.scheduler import (
     Scheduler,
     SchedulerConfig,
     Status,
+    arm_key,
     spec_for,
 )
 from resetsweep.train import RunResult, RunSpec
@@ -185,6 +243,10 @@ from resetsweep.train import RunResult, RunSpec
 _log = logging.getLogger(__name__)
 
 STATE_DIR_DEFAULT: Final = "/workspace/sweep"
+# Where `sweep-launch --pilot pilots/learnability.toml` leaves the gate file, on the volume.
+LEARNABILITY_FILE_DEFAULT: Final = "/workspace/pilot-learnability/learnability.json"
+# Relative to the repo checkout, the working directory of sweep-run on the pod.
+LEARNABILITY_SPEC_DEFAULT: Final = "pilots/learnability.toml"
 PROJECT_DEFAULT: Final = "reset-curriculum-sweep"
 LADDER_SHARE: Final = 0.9  # the expected ladder may use 90% of what calibration left
 MIN_R0_STEPS_DEFAULT: Final = 2_000_000
@@ -223,6 +285,25 @@ SMOKE_LABELS: Final = (
 _MAX_EVENTS: Final = 1_000_000  # loop passes that handle a result or a submission
 
 
+# Exit codes of `sweep-run` and `sweep-report` (module docstring, step 6). Distinct (tested).
+EXIT_OK: Final = 0
+EXIT_SETTINGS: Final = (
+    2  # bad settings, or a resume that would change the saved tie seed
+)
+EXIT_NOTHING_TO_SPEND: Final = (
+    3  # budget already spent, or calibration measured nothing
+)
+EXIT_STATE: Final = 4  # the state dir belongs to another mode, arm set or commit
+EXIT_R0_TOO_SMALL: Final = 5  # r0 below SWEEP_MIN_R0_STEPS
+EXIT_CPU_ON_POD: Final = 6  # device "cpu" on a RunPod pod
+# The report was written, but the scheduler state contradicts itself (report.py `error`).
+REPORT_INCONSISTENT_EXIT: Final = 7
+# No learnability gate file, or one that is unreadable, stale or does not cover the sweep
+# (spec 9.2). Not 7: that is REPORT_INCONSISTENT_EXIT.
+EXIT_GATE: Final = 8
+EXIT_SIGNAL_BASE: Final = 128  # + the signal number, after SIGTERM or SIGINT
+
+
 class SettingsError(ValueError):
     """A sweep setting in the environment is missing or invalid."""
 
@@ -253,7 +334,7 @@ class _SignalSafeScheduler:
     signal never lands between appending a result and saving the state that reflects it
     (`signal.pthread_sigmask`, Unix; a pending signal is delivered when the mask is restored)."""
 
-    def __init__(self, inner: Scheduler) -> None:
+    def __init__(self, inner: "_SavingScheduler") -> None:
         self.inner = inner
 
     def _masked[T](self, fn: Callable[[], T]) -> T:
@@ -318,6 +399,11 @@ class Settings:
     # SWEEP_TIE_SEED: None draws secrets.randbits(32) at first start; on resume a value other
     # than the saved tie_seed refuses to start (exit 2).
     tie_seed: int | None
+    pilot: Path | None  # SWEEP_PILOT: run this pilot spec (spec 9.3) instead of a sweep
+    learnability_file: Path  # SWEEP_LEARNABILITY_FILE: the gate file a full sweep needs
+    learnability_spec: (
+        Path  # SWEEP_LEARNABILITY_SPEC: the spec that gate file must come from
+    )
 
 
 def _positive_float(env: Mapping[str, str], name: str) -> float:
@@ -388,6 +474,11 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
     smoke_raw = environ.get("SWEEP_SMOKE", "0")
     if smoke_raw not in ("", "0", "1"):
         raise SettingsError("SWEEP_SMOKE must be 0 or 1")
+    pilot = environ.get("SWEEP_PILOT") or None
+    if pilot is not None and smoke_raw == "1":
+        raise SettingsError(
+            "SWEEP_PILOT and SWEEP_SMOKE=1 are set together; a pilot is not a smoke run"
+        )
 
     def required_int(name: str, default: int) -> int:
         value = _positive_int(environ, name, default)
@@ -444,6 +535,13 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
             else REPORT_RESERVE_S_DEFAULT
         ),
         tie_seed=_tie_seed(environ),
+        pilot=None if pilot is None else Path(pilot),
+        learnability_file=Path(
+            environ.get("SWEEP_LEARNABILITY_FILE") or LEARNABILITY_FILE_DEFAULT
+        ),
+        learnability_spec=Path(
+            environ.get("SWEEP_LEARNABILITY_SPEC") or LEARNABILITY_SPEC_DEFAULT
+        ),
     )
 
 
@@ -1125,11 +1223,37 @@ def _calibration_settings(
     )
 
 
+def sweep_plan(record: CalibrationRecord, settings: Settings, *, device: str) -> Plan:
+    """The plan a full sweep runs from `record`, every rung-0 arm's family weighing in. The
+    learnability pilot plans with it too, so its gate file is measured at the sweep's env
+    counts and PPO settings (spec 9.2). `choose_plan` reads only the grids and the rollout
+    length of the calibration settings, so the cap passed here does not matter."""
+    calib = _calibration_settings(settings, device, CALIBRATION_CAP_USD)
+    arms_per_family = Counter(family_of(a.task) for a in arm_space("rung0"))
+    return choose_plan(record, arms_per_family=arms_per_family, settings=calib)
+
+
+def gate_settings(plan: Plan, families: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """Per task family, the env count and PPO config `plan` runs it at, in the form a gate file
+    holds them (a JSON round trip): the pilot writes this and the sweep compares against it,
+    by equality (`learnability.check_gate`), so both sides build it here."""
+    out = {
+        f: {
+            "num_envs": plan.for_family(f).num_envs,
+            "ppo": dataclasses.asdict(plan.for_family(f).ppo),
+        }
+        for f in sorted(set(families))
+    }
+    return json.loads(json.dumps(out, allow_nan=False))
+
+
 META_FILE: Final = "sweep_meta.json"
 SWEEP_METRICS_FILE: Final = (
     "sweep_metrics.jsonl"  # local copy of every live sweep metric
 )
 CALIBRATION_FILE: Final = "calibration.json"
+PILOT_REPORT_FILE: Final = "pilot_report.json"
+LEARNABILITY_FILE: Final = "learnability.json"
 
 
 def _arms_sha256(arms: list[Arm]) -> str:
@@ -1139,7 +1263,12 @@ def _arms_sha256(arms: list[Arm]) -> str:
 
 
 def _check_state(
-    state: Path, *, smoke: bool, arms: list[Arm], repo_ref: str | None
+    state: Path,
+    *,
+    mode: str,
+    arms: list[Arm],
+    repo_ref: str | None,
+    spec_sha256: str | None = None,
 ) -> str | None:
     """Why `state` cannot be used for this sweep, or None (and the sweep's meta is saved).
 
@@ -1147,12 +1276,16 @@ def _check_state(
     (`REPO_REF`, null off the pod) on first start; a later start with another mode or arm set
     would resume a different sweep's state, and one on another commit would resume it on
     different code (smoke-patch item 3). The commit check is skipped when either side has no
-    value. A scheduler state without its calibration.json cannot rebuild the arm ids."""
-    meta = {
+    value. A pilot (mode "pilot") also records its spec's `spec_sha256`, so a state dir runs
+    one pilot spec only. A scheduler state without its calibration.json cannot rebuild the
+    arm ids."""
+    meta: dict[str, object] = {
         "version": 1,
-        "mode": "smoke" if smoke else "full",
+        "mode": mode,
         "arms_sha256": _arms_sha256(arms),
     }
+    if spec_sha256 is not None:
+        meta["spec_sha256"] = spec_sha256
     path = state / META_FILE
     if path.exists():
         try:
@@ -1176,7 +1309,7 @@ def _check_state(
             )
     elif any(
         (state / name).exists()
-        for name in (STATE_FILE, CALIBRATION_FILE, "results.jsonl")
+        for name in (STATE_FILE, CALIBRATION_FILE, "results.jsonl", PILOT_RESULTS_FILE)
     ):
         return f"{state} holds sweep state but no {META_FILE}; refusing to guess what it is"
     if (state / STATE_FILE).exists() and not (state / CALIBRATION_FILE).exists():
@@ -1196,9 +1329,20 @@ def _record_tie_seed(state: Path, tie_seed: int) -> None:
     path.write_text(json.dumps({**meta, "tie_seed": tie_seed}) + "\n", encoding="utf-8")
 
 
-def _arm_counts(arms: list[Arm], *, smoke: bool) -> list[dict[ArmKey, float]]:
-    """Expected arms per (family, method) at each rung the sweep will run (smoke: rung 0)."""
-    ladder = project_ladder(arms, eta=ETA, n_rungs=1 if smoke else len(SEEDS_PER_RUNG))
+def _arm_counts(
+    arms: list[Arm],
+    *,
+    smoke: bool,
+    variants: Collection[GroupKey] | None = None,
+) -> list[dict[ArmKey, float]]:
+    """Expected arms per (family, method) at each rung the sweep will run (smoke: rung 0),
+    expanding only the task variants in `variants` (None: every one)."""
+    ladder = project_ladder(
+        arms,
+        eta=ETA,
+        n_rungs=1 if smoke else len(SEEDS_PER_RUNG),
+        variants=variants,
+    )
     out: list[dict[ArmKey, float]] = []
     for counts in ladder.per_rung_by_method:
         keyed: dict[ArmKey, float] = {}
@@ -1210,11 +1354,17 @@ def _arm_counts(arms: list[Arm], *, smoke: bool) -> list[dict[ArmKey, float]]:
 
 
 def _plan_rungs(
-    settings: Settings, arms: list[Arm], plan: Plan, guard: BudgetGuard
+    settings: Settings,
+    arms: list[Arm],
+    plan: Plan,
+    guard: BudgetGuard,
+    *,
+    variants: Collection[GroupKey] | None = None,
 ) -> tuple[int, int, int] | None:
-    """Rung budgets for a new sweep, logged with the projected cost per rung; None (after
-    logging the numbers and the knobs) when r0 would fall below the minimum."""
-    counts = _arm_counts(arms, smoke=settings.smoke)
+    """Rung budgets for a new sweep of `arms` (the admitted rung-0 arms) expanding the task
+    variants in `variants`, logged with the projected cost per rung; None (after logging the
+    numbers and the knobs) when r0 would fall below the minimum."""
+    counts = _arm_counts(arms, smoke=settings.smoke, variants=variants)
     remaining = guard.remaining()
     if settings.r0_steps is not None:
         r0 = settings.r0_steps
@@ -1284,10 +1434,6 @@ def _stop_at(
     return clock() + left_s
 
 
-# The report was written, but the scheduler state contradicts itself (report.py `error`).
-REPORT_INCONSISTENT_EXIT: Final = 7
-
-
 def _final_report(
     scheduler: ReportSource,
     state: Path,
@@ -1326,13 +1472,30 @@ def _sweep(
 ) -> int:
     state = settings.state_dir
     state.mkdir(parents=True, exist_ok=True)
-    arms = _smoke_arms() if settings.smoke else arm_space("rung0")
+    spec: PilotSpec | None = None
+    if settings.pilot is not None:
+        try:
+            spec = load_pilot_spec(settings.pilot)
+        except (ValueError, OSError) as e:
+            _log.error(  # obs: allow LOG006 (the message names the file and the problem)
+                "bad pilot spec (SWEEP_PILOT): %s", e
+            )
+            return EXIT_SETTINGS
+        arms = sorted({j.arm for j in spec.jobs()}, key=arm_key)
+        mode = "pilot"
+    else:
+        arms = _smoke_arms() if settings.smoke else arm_space("rung0")
+        mode = "smoke" if settings.smoke else "full"
     problem = _check_state(
-        state, smoke=settings.smoke, arms=arms, repo_ref=settings.repo_ref
+        state,
+        mode=mode,
+        arms=arms,
+        repo_ref=settings.repo_ref,
+        spec_sha256=None if spec is None else spec.digest(),
     )
     if problem is not None:
         _log.error("state dir mismatch: %s", problem)
-        return 4
+        return EXIT_STATE
     sweep_id = _sweep_id(state)
     guard = BudgetGuard(
         cap_usd=settings.cap_usd,
@@ -1344,20 +1507,21 @@ def _sweep(
         stop_at=_stop_at(settings, clock, epoch_clock),
     )
     _log.info(
-        "sweep %s on %s: cap %.2f USD, %.2f spent before this session, smoke=%s",
+        "%s %s on %s: cap %.2f USD, %.2f spent before this session",
+        mode,
         sweep_id,
         device,
         settings.cap_usd,
         guard.spent(),
-        settings.smoke,
     )
-    if not (state / STATE_FILE).exists() and guard.remaining() <= 0:
+    started = (state / (STATE_FILE if spec is None else PILOT_RESULTS_FILE)).exists()
+    if not started and guard.remaining() <= 0:
         _log.error(
             "budget already spent: %.2f USD of the %.2f allowed (cap - margin); nothing started",
             guard.spent(),
             guard.limit_usd(),
         )
-        return 3
+        return EXIT_NOTHING_TO_SPEND
     start_error: Exception | None = None
     try:
         primary = report_sink_factory(
@@ -1368,49 +1532,62 @@ def _sweep(
     sink = GuardedSweepSink(primary, JsonlSink(state / SWEEP_METRICS_FILE))
     if start_error is not None:
         sink.failed("start", start_error)
+    ctx = _Context(
+        settings=settings,
+        sweep_id=sweep_id,
+        guard=guard,
+        sink=sink,
+        device=device,
+        clock=clock,
+        pool_factory=pool_factory,
+    )
     try:
-        return _run_sweep(
-            settings,
-            arms=arms,
-            sweep_id=sweep_id,
-            guard=guard,
-            sink=sink,
-            device=device,
-            clock=clock,
-            pool_factory=pool_factory,
-        )
+        if spec is not None:
+            return _run_pilot(ctx, spec)
+        return _run_sweep(ctx, arms=arms)
     finally:
         sink.close()
         guard.flush()
 
 
-def _run_sweep(
-    settings: Settings,
+@dataclass(frozen=True, kw_only=True)
+class _Context:
+    """What a run (sweep or pilot) gets from `_sweep`."""
+
+    settings: Settings
+    sweep_id: str
+    guard: BudgetGuard
+    sink: ReportSink
+    device: str
+    clock: Callable[[], float]
+    pool_factory: PoolFactory
+
+    def runner_cfg(self) -> RunnerConfig:
+        return RunnerConfig(
+            project=self.settings.wandb_project,
+            group=self.sweep_id,
+            wandb_mode=self.settings.wandb_mode,
+            runs_dir=self.settings.state_dir / "runs",
+        )
+
+
+def _calibrated_plan(
+    ctx: _Context,
     *,
-    arms: list[Arm],
-    sweep_id: str,
-    guard: BudgetGuard,
-    sink: ReportSink,
-    device: str,
-    clock: Callable[[], float],
-    pool_factory: PoolFactory,
-) -> int:
-    state = settings.state_dir
-    runner_cfg = RunnerConfig(
-        project=settings.wandb_project,
-        group=sweep_id,
-        wandb_mode=settings.wandb_mode,
-        runs_dir=state / "runs",
-    )
-    families = (SMOKE_FAMILY,) if settings.smoke else sparse_families()
-    arms_per_family = Counter(family_of(a.task) for a in arms)
-    calib_path = state / CALIBRATION_FILE
-    resuming = (state / STATE_FILE).exists()
+    families: Sequence[str],
+    probe_families: Sequence[str] | None,
+    resuming: bool,
+    plan_of: Callable[[CalibrationRecord, CalibrationSettings], Plan],
+) -> tuple[CalibrationRecord, Plan] | None:
+    """Calibrate (or load the saved calibration when `resuming`) and plan; None (logged) when
+    calibration gave nothing to plan from."""
+    settings, guard = ctx.settings, ctx.guard
+    calib_path = settings.state_dir / CALIBRATION_FILE
     prior_calib = (
         CalibrationRecord.load(calib_path).spent_usd if calib_path.exists() else 0.0
     )
     calib_cap = min(CALIBRATION_CAP_USD, prior_calib + max(guard.remaining(), 0.0))
-    calib_settings = _calibration_settings(settings, device, max(calib_cap, 1e-9))
+    calib_settings = _calibration_settings(settings, ctx.device, max(calib_cap, 1e-9))
     try:
         if resuming:
             record = CalibrationRecord.load(calib_path)
@@ -1419,19 +1596,17 @@ def _run_sweep(
                 families=families,
                 settings=calib_settings,
                 guard=guard,
-                pool_factory=pool_factory,
-                runner_cfg=runner_cfg,
+                pool_factory=ctx.pool_factory,
+                runner_cfg=ctx.runner_cfg(),
                 path=calib_path,
-                clock=clock,
-                probe_families=SMOKE_PROBE_FAMILIES if settings.smoke else None,
+                clock=ctx.clock,
+                probe_families=probe_families,
             )
-        plan = choose_plan(
-            record, arms_per_family=arms_per_family, settings=calib_settings
-        )
+        plan = plan_of(record, calib_settings)
     except CalibrationError:
         _log.exception("calibration gave nothing to size the sweep from")
-        return 3
-    sink.log(
+        return None
+    ctx.sink.log(
         guard.elapsed_s(),
         {"calibration_usd": record.spent_usd, "spent_usd": guard.spent()},
     )
@@ -1443,6 +1618,196 @@ def _run_sweep(
             for f, p in plan.families.items()
         ),
     )
+    return record, plan
+
+
+class _SavingScheduler(SchedulerLike, Protocol):
+    def save(self) -> None: ...
+
+
+def _drive(
+    ctx: _Context,
+    scheduler: _SavingScheduler,
+    *,
+    plan: Plan,
+    make_spec: Callable[[Job], RunSpec],
+) -> tuple[str, SweepTerminated | None]:
+    """Run the loop to its stop; (why it stopped, the stop signal if one ended it). On a
+    signal the workers are killed and the scheduler state is saved."""
+    runner_cfg = ctx.runner_cfg()
+    safe = _SignalSafeScheduler(scheduler)
+    pool = ctx.pool_factory(plan.n_workers, ctx.device, runner_cfg)
+    stopped: SweepTerminated | None = None
+    try:
+        reason = SweepLoop(
+            scheduler=safe,
+            pool=pool,
+            guard=ctx.guard,
+            plan=plan,
+            make_spec=make_spec,
+            clock=ctx.clock,
+            smoke=ctx.settings.smoke,
+            sink=ctx.sink,
+            heartbeat_of=lambda spec: heartbeat_path(runner_cfg.runs_dir, spec),
+            hang_s=ctx.settings.hang_s,
+        ).run()
+    except SweepTerminated as e:
+        # Workers die in pool.close below; their jobs stay in flight in the saved state, so a
+        # resumed sweep reruns them.
+        stopped, reason = e, f"terminated by {e.name}"
+        _log.warning("%s: killing workers, saving state, writing the report", e.name)
+    finally:
+        pool.close()
+        ctx.guard.flush()
+    if stopped is not None:
+        safe.save()
+    return reason, stopped
+
+
+# --- the learnability gate (spec 9.2) ----------------------------------------------------------
+
+PILOT_COMMAND: Final = "uv run sweep-launch --pilot pilots/learnability.toml"
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Gate:
+    """What a valid, current gate file admits."""
+
+    record: GateRecord
+    sha256: str  # of the record's canonical JSON: a resume must see the same one
+    tasks: tuple[str, ...]  # the sparse tasks admitted
+    allowed_variants: tuple[GroupKey, ...]  # the task variants admitted, in label order
+    groups: tuple[GroupKey, ...]  # every group judged, for messages
+
+
+def _record_sha256(record: GateRecord) -> str:
+    blob = json.dumps(record.to_json(), sort_keys=True, allow_nan=False)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _read_gate(settings: Settings, plan: Plan) -> tuple[_Gate | None, list[str]]:
+    """The gate a full sweep runs under, or the problems that stop it (spec 9.2): a missing or
+    unreadable file (the loader refuses another format or other thresholds), a record from
+    another spec than `SWEEP_LEARNABILITY_SPEC` as it loads now (name, `spec_sha256`,
+    budget), settings other than `plan`'s, or a sparse task without a verdict. A task variant
+    without a verdict is not a problem: it is not expanded."""
+    path, spec_path = settings.learnability_file, settings.learnability_spec
+    if not path.exists():
+        missing = (
+            f"no learnability gate file at {path} (SWEEP_LEARNABILITY_FILE): a sweep does not "
+            f"start without one. Run the learnability pilot first ({PILOT_COMMAND}) and "
+            "point SWEEP_LEARNABILITY_FILE at the learnability.json it writes"
+        )
+        return None, [missing]
+    try:
+        record = GateRecord.load(path)
+    except (ValueError, TypeError) as e:
+        unusable = (
+            f"gate file {path} (SWEEP_LEARNABILITY_FILE) cannot be used: {e}. Rerun the "
+            f"learnability pilot ({PILOT_COMMAND})"
+        )
+        return None, [unusable]
+    try:
+        spec = load_pilot_spec(spec_path)
+    except (ValueError, OSError) as e:
+        return None, [
+            f"the learnability spec {spec_path} (SWEEP_LEARNABILITY_SPEC) cannot be read: {e}"
+        ]
+    judged = {v.group for v in record.verdicts}
+    groups = tuple(
+        [(t, ()) for t in SPARSE_TASKS]
+        + [g for g in variant_groups() if group_label(g) in judged]
+    )
+    tasks = ", ".join(sorted(group_label(g) for g in groups))
+    problems: list[str] = []
+    if (record.spec_name, record.spec_sha256) != (spec.name, spec.digest()):
+        problems.append(
+            f"stale gate file {path}: made from spec {record.spec_name} with spec_sha256 "
+            f"{record.spec_sha256}, but {spec_path} is spec {spec.name} with spec_sha256 "
+            f"{spec.digest()}; rerun the pilot. Tasks {tasks}"
+        )
+    if record.budget_steps != spec.budget_steps:
+        problems.append(
+            f"stale gate file {path}: measured at budget_steps {record.budget_steps}, but "
+            f"{spec_path} runs {spec.budget_steps}; tasks {tasks}"
+        )
+    families = {family_of(t) for t, _ in groups}
+    admitted, found = check_gate(
+        record, groups=groups, r0_steps=None, settings=gate_settings(plan, families)
+    )
+    problems += found
+    if problems:
+        return None, problems
+    for v in record.verdicts:
+        if v.group in {group_label(g) for g in groups} and not v.passed:
+            _log.warning("%s: failed the learnability gate (%s)", v.group, v.reason)
+    variants = set(variant_groups())
+    return _Gate(
+        record=record,
+        sha256=_record_sha256(record),
+        tasks=tuple(sorted(t for t, kw in admitted if not kw)),
+        allowed_variants=tuple(g for g in admitted if g in variants),
+        groups=groups,
+    ), []
+
+
+def _refuse_gate(problems: Sequence[str]) -> int:
+    for p in problems:
+        _log.error("learnability gate: %s", p)
+    _log.error(
+        "refusing to start the sweep (exit %d): the learnability gate (spec 9.2) is not met; "
+        "see SWEEP_LEARNABILITY_FILE and %s",
+        EXIT_GATE,
+        PILOT_COMMAND,
+    )
+    return EXIT_GATE
+
+
+def _gate_on_resume(gate: _Gate, config: SchedulerConfig) -> list[str]:
+    """Why a resumed sweep may not continue under `gate` (G2, like the tie seed)."""
+    if (config.gate_sha256, config.allowed_variants) == (
+        gate.sha256,
+        gate.allowed_variants,
+    ):
+        return []
+    changed = (
+        f"the gate file differs from the one this sweep started with: saved gate_sha256 "
+        f"{config.gate_sha256} admitting variants {config.allowed_variants}, now "
+        f"{gate.sha256} admitting {gate.allowed_variants}. Restore the saved gate file, or "
+        "start a new state dir"
+    )
+    return [changed]
+
+
+# --- a sweep -----------------------------------------------------------------------------------
+
+
+def _run_sweep(ctx: _Context, *, arms: list[Arm]) -> int:
+    settings, guard, device = ctx.settings, ctx.guard, ctx.device
+    state = settings.state_dir
+    resuming = (state / STATE_FILE).exists()
+    arms_per_family = Counter(family_of(a.task) for a in arms)
+
+    def plan_of(record: CalibrationRecord, calib: CalibrationSettings) -> Plan:
+        if settings.smoke:
+            return choose_plan(record, arms_per_family=arms_per_family, settings=calib)
+        return sweep_plan(record, settings, device=device)
+
+    planned = _calibrated_plan(
+        ctx,
+        families=(SMOKE_FAMILY,) if settings.smoke else sparse_families(),
+        probe_families=SMOKE_PROBE_FAMILIES if settings.smoke else None,
+        resuming=resuming,
+        plan_of=plan_of,
+    )
+    if planned is None:
+        return EXIT_NOTHING_TO_SPEND
+    record, plan = planned
+    gate: _Gate | None = None
+    if not settings.smoke:
+        gate, problems = _read_gate(settings, plan)
+        if gate is None:
+            return _refuse_gate(problems)
 
     projection: dict[str, float | str] = {}
     if settings.smoke:
@@ -1481,16 +1846,39 @@ def _run_sweep(
                 settings.tie_seed,
                 saved_seed,
             )
-            return 2
+            return EXIT_SETTINGS
+        if gate is not None:
+            budget = gate_budget_problem(
+                gate.record, r0_steps=scheduler.rung_budgets[0], groups=gate.groups
+            )
+            problems = _gate_on_resume(gate, scheduler.config) + (
+                [] if budget is None else [budget]
+            )
+            if problems:
+                return _refuse_gate(problems)
         _log.info(
             "resumed scheduler with rung budgets %s, tie seed %d",
             scheduler.rung_budgets,
             saved_seed,
         )
     else:
-        rungs = _plan_rungs(settings, arms, plan, guard)
+        if gate is not None:
+            # Spec 9.2, ruling F11(b): only the admitted groups are sized and scheduled.
+            arms = arm_space("rung0", tasks=gate.tasks)
+            if not arms:
+                return _refuse_gate(
+                    ["the gate admits no sparse task: nothing to sweep"]
+                )
+        variants = None if gate is None else gate.allowed_variants
+        rungs = _plan_rungs(settings, arms, plan, guard, variants=variants)
         if rungs is None:
-            return 5
+            return EXIT_R0_TOO_SMALL
+        if gate is not None:
+            budget = gate_budget_problem(
+                gate.record, r0_steps=rungs[0], groups=gate.groups
+            )
+            if budget is not None:
+                return _refuse_gate([budget])
         tie_seed = (
             secrets.randbits(32) if settings.tie_seed is None else settings.tie_seed
         )
@@ -1499,6 +1887,8 @@ def _run_sweep(
             seeds_per_rung=SEEDS_PER_RUNG,
             eta=ETA,
             tie_seed=tie_seed,
+            allowed_variants=variants,
+            gate_sha256=None if gate is None else gate.sha256,
         )
         scheduler = Scheduler(
             arms=arms, config=config, state_dir=state, arm_id_of=arm_id_of
@@ -1511,35 +1901,9 @@ def _run_sweep(
             tie_seed,
         )
 
-    safe = _SignalSafeScheduler(scheduler)
-    pool = pool_factory(plan.n_workers, device, runner_cfg)
-    stopped: SweepTerminated | None = None
-    try:
-        reason = SweepLoop(
-            scheduler=safe,
-            pool=pool,
-            guard=guard,
-            plan=plan,
-            make_spec=make_spec,
-            clock=clock,
-            smoke=settings.smoke,
-            sink=sink,
-            heartbeat_of=lambda spec: heartbeat_path(runner_cfg.runs_dir, spec),
-            hang_s=settings.hang_s,
-        ).run()
-    except SweepTerminated as e:
-        # Workers die in pool.close below; their jobs stay in flight in the saved state, so a
-        # resumed sweep reruns them.
-        stopped, reason = e, f"terminated by {e.name}"
-        _log.warning("%s: killing workers, saving state, writing the report", e.name)
-    finally:
-        pool.close()
-        guard.flush()
-    if stopped is not None:
-        safe.save()
-
+    reason, stopped = _drive(ctx, scheduler, plan=plan, make_spec=make_spec)
     extra: dict[str, float | str] = {
-        "sweep_id": sweep_id,
+        "sweep_id": ctx.sweep_id,
         "stop_reason": reason,
         "spent_usd": guard.spent(),
         "cap_usd": settings.cap_usd,
@@ -1548,7 +1912,7 @@ def _run_sweep(
         **projection,
     }
     consistent = _final_report(
-        scheduler, state, sink, extra=extra, tick=guard.heartbeat
+        scheduler, state, ctx.sink, extra=extra, tick=guard.heartbeat
     )
     guard.flush()
     _log.info(
@@ -1559,8 +1923,98 @@ def _run_sweep(
         settings.cap_usd,
     )
     if stopped is not None:
-        return 128 + stopped.signum
-    return 0 if consistent else REPORT_INCONSISTENT_EXIT
+        return EXIT_SIGNAL_BASE + stopped.signum
+    return EXIT_OK if consistent else REPORT_INCONSISTENT_EXIT
+
+
+# --- a pilot (spec 9.3) ------------------------------------------------------------------------
+
+
+def _run_pilot(ctx: _Context, spec: PilotSpec) -> int:
+    """Run `spec`'s fixed jobs through the sweep's calibration, pool, budget guard and ledger;
+    write `pilot_report.json` and, for a gate spec whose every job finished,
+    `learnability.json`."""
+    settings, guard, device = ctx.settings, ctx.guard, ctx.device
+    state = settings.state_dir
+    spec_families = sorted({family_of(t) for t, _ in spec.groups})
+    pilot_arm_set = {j.arm for j in spec.jobs()}
+    arms_per_family = Counter(family_of(a.task) for a in pilot_arm_set)
+
+    def plan_of(record: CalibrationRecord, calib: CalibrationSettings) -> Plan:
+        if spec.gate:
+            # Measured at the sweep's own plan, or the sweep would find the gate stale.
+            return sweep_plan(record, settings, device=device)
+        return choose_plan(record, arms_per_family=arms_per_family, settings=calib)
+
+    planned = _calibrated_plan(
+        ctx,
+        families=sorted({*sparse_families(), *spec_families})
+        if spec.gate
+        else spec_families,
+        probe_families=None,
+        resuming=(state / PILOT_RESULTS_FILE).exists(),
+        plan_of=plan_of,
+    )
+    if planned is None:
+        return EXIT_NOTHING_TO_SPEND
+    record, plan = planned
+
+    def make_spec(job: Job) -> RunSpec:
+        if not isinstance(job, PilotJob):
+            raise TypeError(f"a pilot runs PilotJobs only, got {job!r}")
+        defaults = _defaults(plan, job.arm, job.step_budget, settings, device)
+        return pilot_run_spec(job, spec, defaults)
+
+    scheduler = PilotScheduler(
+        spec, state_dir=state, arm_id_of=lambda job: make_spec(job).arm_id()
+    )
+    _log.info(
+        "pilot %s: %d jobs at budget_steps %d, gate=%s",
+        spec.name,
+        len(spec.jobs()),
+        spec.budget_steps,
+        spec.gate,
+    )
+    reason, stopped = _drive(ctx, scheduler, plan=plan, make_spec=make_spec)
+    complete = scheduler.done()
+    report = {
+        **pilot_report(spec, scheduler.results()),
+        "complete": complete,
+        "stop_reason": reason,
+        "spent_usd": guard.spent(),
+        "calibration_usd": record.spent_usd,
+    }
+    (state / PILOT_REPORT_FILE).write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    if spec.gate and complete:
+        gate = pilot_gate_record(
+            spec, scheduler.results(), settings=gate_settings(plan, spec_families)
+        )
+        gate.save(state / LEARNABILITY_FILE)
+        _log.info(
+            "gate file written to %s: %d of %d groups passed",
+            state / LEARNABILITY_FILE,
+            sum(v.passed for v in gate.verdicts),
+            len(gate.verdicts),
+        )
+    elif spec.gate:
+        _log.warning(
+            "pilot %s stopped before every job finished (%s): no gate file written; "
+            "resume it on the same SWEEP_STATE_DIR to finish",
+            spec.name,
+            reason,
+        )
+    _log.info(
+        "pilot report written to %s; stopped: %s; spent %.2f of %.2f USD",
+        state / PILOT_REPORT_FILE,
+        reason,
+        guard.spent(),
+        settings.cap_usd,
+    )
+    if stopped is not None:
+        return EXIT_SIGNAL_BASE + stopped.signum
+    return EXIT_OK
 
 
 def _configure_logging() -> None:
@@ -1599,7 +2053,7 @@ def main(
         _log.error(
             "bad settings: %s", e
         )  # obs: allow LOG006 (a clear message; no traceback)
-        return 2
+        return EXIT_SETTINGS
     if device is None:
         from resetsweep.device import pick_device
 
@@ -1609,7 +2063,7 @@ def main(
             "device is cpu on RunPod pod %s: refusing to run the sweep on the CPU at GPU prices",
             env.get("RUNPOD_POD_ID"),
         )
-        return 6
+        return EXIT_CPU_ON_POD
     previous = {sig: signal.signal(sig, _on_stop_signal) for sig in _STOP_SIGNALS}
     try:
         return _sweep(
@@ -1622,7 +2076,7 @@ def main(
         )
     except SweepTerminated as e:
         _log.warning("%s before the sweep loop started: no report to write", e.name)
-        return 128 + e.signum
+        return EXIT_SIGNAL_BASE + e.signum
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -1657,7 +2111,7 @@ def report_main(argv: list[str] | None = None) -> int:
     state: Path = args.state_dir
     if not (state / STATE_FILE).exists():
         _log.error("%s has no %s: nothing to rebuild", state, STATE_FILE)
-        return 2
+        return EXIT_SETTINGS
     scheduler = Scheduler.load(state, arm_id_of=_saved_arm_ids(state))
     sweep_id_path = state / "sweep_id.txt"
     extra: dict[str, float | str] = {"stop_reason": "rebuilt offline by sweep-report"}
@@ -1666,4 +2120,4 @@ def report_main(argv: list[str] | None = None) -> int:
     if not _final_report(scheduler, state, NullReportSink(), extra=extra):
         return REPORT_INCONSISTENT_EXIT
     _log.info("report rebuilt in %s", state / "report.md")
-    return 0
+    return EXIT_OK

@@ -109,10 +109,25 @@ SHA is recorded in the ledger.
    uv run sweep-launch --cap 5 --smoke
    ```
 
-3. **Full sweep (costs money, not run for this README).**
+3. **Learnability pilot (costs money, not run for this README).** A full sweep does not start
+   without a current gate file (spec 9.2; `sweep-run` exits 8). The pilot writes it to
+   `/workspace/pilot-learnability/learnability.json` on its network volume:
 
    ```bash
-   uv run sweep-launch
+   uv run sweep-launch --pilot pilots/learnability.toml --dry-run
+   uv run sweep-launch --pilot pilots/learnability.toml --cap <USD>
+   ```
+
+   The other specs in `pilots/` are the investigations of the spec's section 10; each runs
+   the same way.
+
+4. **Full sweep (costs money, not run for this README),** on the pilot's volume, so that
+   `sweep-run` finds the gate file at its default `SWEEP_LEARNABILITY_FILE`. It refuses a
+   gate file that is stale (another `pilots/learnability.toml`, budget, env count or PPO
+   setting), and leaves out each task that failed.
+
+   ```bash
+   uv run sweep-launch --volume-id <the pilot's volume id>
    ```
 
 The launcher prints the pod id, the hourly cost, `max_hours`, the W&B project, the resume command
@@ -130,6 +145,7 @@ and the volume delete command.
 | `--repo-url URL` | Repo the pod clones. Default: `git remote get-url origin`. |
 | `--dry-run` | Print the request bodies, create nothing. |
 | `--smoke` | Short GPU smoke run (`SWEEP_SMOKE=1`). Uses state dir `/workspace/sweep-smoke`. |
+| `--pilot PATH` | Run the pilot spec at `PATH` (e.g. `pilots/learnability.toml`) instead of the sweep: `SWEEP_PILOT=PATH`, state dir `/workspace/pilot-<spec name>`. The spec is checked before any request (exit 2 if bad). Not with `--smoke`. |
 
 ## Where results land
 

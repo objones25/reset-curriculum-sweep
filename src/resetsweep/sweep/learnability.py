@@ -334,18 +334,34 @@ def gate_verdict(
 # --- check_gate -------------------------------------------------------------------------------
 
 
+def gate_budget_problem(
+    record: GateRecord, *, r0_steps: int, groups: Sequence[GroupKey]
+) -> str | None:
+    """The problem when `record` was measured at a longer budget than the sweep's first rung
+    (spec 9.2: stale), naming `groups`; else None."""
+    if record.budget_steps <= r0_steps:
+        return None
+    labels = ", ".join(sorted(group_label(g) for g in set(groups)))
+    return (
+        f"stale gate file: measured at budget_steps {record.budget_steps}, longer than "
+        f"the sweep's first rung ({r0_steps}); tasks {labels}"
+    )
+
+
 def check_gate(
     record: GateRecord,
     *,
     groups: Sequence[GroupKey],
-    r0_steps: int,
+    r0_steps: int | None,
     settings: Mapping[str, Mapping[str, Any]],
 ) -> tuple[list[GroupKey], list[str]]:
     """(the groups admitted, in label order; the problems). Any problem means the sweep must not
     start. A group with no verdict is a problem; a failed verdict drops its group (not a
-    problem); a record measured at a longer budget than the first rung's is one problem; a
-    task family whose settings in the record differ from the sweep's (or are missing from
-    either) is one problem naming every task of that family among `groups` with a verdict."""
+    problem); a record measured at a longer budget than the first rung's is one problem
+    (`gate_budget_problem`; skipped for `r0_steps=None`, for a caller that sizes the rungs
+    on the admitted groups and checks it after); a task family whose settings in the record
+    differ from the sweep's (or are missing from either) is one problem naming every task of
+    that family among `groups` with a verdict."""
     verdicts = {v.group: v for v in record.verdicts}
     ordered = sorted(set(groups), key=group_label)
     problems: list[str] = []
@@ -358,11 +374,13 @@ def check_gate(
                 f"{group_label(g)}: no learnability verdict in the gate file "
                 f"(spec {record.spec_name})"
             )
-    if record.budget_steps > r0_steps:
-        problems.append(
-            f"stale gate file: measured at budget_steps {record.budget_steps}, longer than "
-            f"the sweep's first rung ({r0_steps})"
-        )
+    budget = (
+        None
+        if r0_steps is None
+        else gate_budget_problem(record, r0_steps=r0_steps, groups=judged)
+    )
+    if budget is not None:
+        problems.append(budget)
     tasks_of: dict[str, list[str]] = {}
     for g in judged:
         tasks_of.setdefault(family_of(g[0]), []).append(group_label(g))

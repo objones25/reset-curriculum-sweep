@@ -1,0 +1,15 @@
+# Investigation I4 (spec 10): are the dense controls sound? uniform with 5 seeds on arm_dense
+# and pendulum_dense at the old sweep's final budget (8,071,729 x 9 = 72,645,561 steps): AUC,
+# and whether success collapses after learning (best_success against final_success, with the
+# logged largest |qvel| per update).
+# Seeds 10000-10004 stand for the spec's 0-4: pilot seeds lie in [10000, 11000).
+name = "dense_controls"
+budget_steps = 72645561
+seeds = [10000, 10001, 10002, 10003, 10004]
+gate = false
+methods = ["uniform"]
+
+[[groups]]
+task = "arm_dense"
+[[groups]]
+task = "pendulum_dense"

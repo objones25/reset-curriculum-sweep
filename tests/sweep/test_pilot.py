@@ -771,3 +771,56 @@ def test_a_group_with_no_result_has_no_verdict_to_give() -> None:
     spec = replace(SMALL, gate=True)
     with pytest.raises(ValueError, match="maze"):
         pilot_gate_record(spec, [], settings=GATE_SETTINGS)
+
+
+# --- task 11: the committed pilot specs (spec 10) ----------------------------------------------
+
+REPO = Path(__file__).resolve().parents[2]
+# name -> jobs: groups x pilot arms x variants x seeds. Ruling F5: `lr` variants only until
+# tasks 23 and 24 add `kl_policy` and `action_cost`, so baseline has its default variant only
+# and ppo_tuning its two learning rates.
+COMMITTED_SPECS = {
+    "learnability": 14 * 10 * 1 * 3,
+    "r0_budget": 11 * 10 * 1 * 2,
+    "acrobot_nan": 2 * 2 * 1 * 3,
+    "baseline": 5 * 1 * 1 * 5,
+    "dead_tasks": 5 * 10 * 1 * 2,
+    "dense_controls": 2 * 1 * 1 * 5,
+    "ppo_tuning": 12 * 1 * 2 * 3,
+}
+
+
+def test_every_committed_pilot_spec_is_tested() -> None:
+    assert sorted(p.stem for p in (REPO / "pilots").glob("*.toml")) == sorted(
+        COMMITTED_SPECS
+    )
+
+
+@pytest.mark.parametrize(("name", "n_jobs"), sorted(COMMITTED_SPECS.items()))
+def test_committed_pilot_specs_load(name: str, n_jobs: int) -> None:
+    spec = load_pilot_spec(REPO / "pilots" / f"{name}.toml")
+
+    assert spec.name == name  # sweep-launch names the pod's state dir after it
+    assert len(spec.jobs()) == n_jobs
+
+
+def test_the_learnability_pilot_gates_every_group_the_sweep_asks_for() -> None:
+    from resetsweep.sweep.arms import SPARSE_TASKS, variant_groups
+
+    spec = load_pilot_spec(REPO / "pilots" / "learnability.toml")
+
+    assert spec.gate and spec.methods is None
+    assert set(spec.groups) == {(t, ()) for t in SPARSE_TASKS} | set(variant_groups())
+    # controller ruling on the review of task 10: at 8.07M steps arm_sparse, maze and
+    # maze_infeasible read no_learning; one lucky run decides cartpole and maze_coinflip at
+    # low budgets
+    assert spec.budget_steps >= 24_215_187
+    assert len(spec.seeds) >= 3
+
+
+@pytest.mark.parametrize(
+    ("name", "gate"),
+    [("learnability", True), ("dead_tasks", True), ("r0_budget", False)],
+)
+def test_which_committed_specs_write_a_gate_file(name: str, gate: bool) -> None:
+    assert load_pilot_spec(REPO / "pilots" / f"{name}.toml").gate is gate

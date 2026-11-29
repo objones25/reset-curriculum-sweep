@@ -81,3 +81,15 @@ def test_rejects_bad_eta_and_empty_arms() -> None:
         project_ladder(ACRO_TRIO, eta=1)
     with pytest.raises(ValueError, match="empty"):
         project_ladder([], eta=3)
+
+
+def test_only_admitted_task_variants_are_projected() -> None:
+    # walk is maze's only contender: it wins (ceil(1/3) = 1 of 1). Rung 1 then holds the trio,
+    # walk's two p_task variants and, if admitted, maze[lanes=5] with walk and its two anchors.
+    every = project_ladder(MAZE_TRIO, eta=3)
+    none = project_ladder(MAZE_TRIO, eta=3, variants=())
+    lanes = project_ladder(MAZE_TRIO, eta=3, variants=[("maze", (("lanes", 5),))])
+
+    assert every.totals()[:2] == pytest.approx((3.0, 8.0))
+    assert lanes.totals()[:2] == pytest.approx((3.0, 8.0))
+    assert none.totals()[:2] == pytest.approx((3.0, 5.0))

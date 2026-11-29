@@ -1,0 +1,32 @@
+# Investigation I6, first half (spec 10): the Round 1 budget. The pilot arm set on the 11
+# sparse tasks at the old sweep's final budget (8,071,729 x 9 = 72,645,561 steps); per task,
+# the distribution of steps_to_first_success (pilot_report.json) chooses the first-rung
+# budget, which then goes into learnability.toml as its budget_steps. Writes no gate file.
+# Seeds 10000-10001: pilot seeds lie in [10000, 11000), apart from every sweep seed.
+name = "r0_budget"
+budget_steps = 72645561
+seeds = [10000, 10001]
+gate = false
+
+[[groups]]
+task = "acrobot_swingup_sparse"
+[[groups]]
+task = "arm_sparse"
+[[groups]]
+task = "cartpole_swingup_sparse"
+[[groups]]
+task = "maze"
+[[groups]]
+task = "maze_coinflip"
+[[groups]]
+task = "maze_infeasible"
+[[groups]]
+task = "maze_narrow"
+[[groups]]
+task = "maze_trap"
+[[groups]]
+task = "maze_trap_twin"
+[[groups]]
+task = "pendulum_sparse"
+[[groups]]
+task = "ramp_deceptive"

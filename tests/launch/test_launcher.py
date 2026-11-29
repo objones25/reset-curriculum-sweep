@@ -1468,3 +1468,97 @@ def test_failed_price_rewrite_deletes_the_pod_and_refuses(
     assert "0.8" in capsys.readouterr().err
     saved = json.loads(ledger.read_text(encoding="utf-8"))["launches"][0]
     assert saved["pod_id"] == "pod-1"  # recorded, so the spend floor still counts it
+
+
+# --- task 11: --pilot (spec 9.3) -------------------------------------------------------------
+
+
+def _dry_run_pod_env(
+    fake: FakeRunPod,
+    env_path: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    *args: str,
+) -> dict[str, str]:
+    """The pod env a dry run prints (with secrets redacted); asserts nothing was created."""
+    code = _run(fake, env_path, tmp_path, "--dry-run", *args)
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert {r.method for r in fake.requests} == {"GET"}
+    body = out.split("dry run: POST /v2/pods (first GPU)\n")[1].split(
+        "\ndry run: nothing created"
+    )[0]
+    env = json.loads(body)["env"]
+    assert isinstance(env, dict)
+    return env  # pyright: ignore[reportUnknownVariableType] # the printed JSON object
+
+
+def test_pilot_flag_sets_the_pods_environment(
+    fake_runpod: FakeRunPod,
+    env_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(Path(__file__).resolve().parents[2])
+
+    env = _dry_run_pod_env(
+        fake_runpod, env_file, tmp_path, capsys, "--pilot", "pilots/learnability.toml"
+    )
+
+    assert env["SWEEP_PILOT"] == "pilots/learnability.toml"
+    assert env["SWEEP_STATE_DIR"] == "/workspace/pilot-learnability"
+    assert "SWEEP_SMOKE" not in env
+
+
+def test_a_full_launch_sets_no_pilot(
+    fake_runpod: FakeRunPod,
+    env_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = _dry_run_pod_env(fake_runpod, env_file, tmp_path, capsys)
+
+    assert "SWEEP_PILOT" not in env
+    assert env["SWEEP_STATE_DIR"] == STATE_DIR_FULL
+
+
+def test_pilot_and_smoke_together_are_refused(
+    fake_runpod: FakeRunPod,
+    env_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as e:
+        _run(
+            fake_runpod,
+            env_file,
+            tmp_path,
+            "--pilot",
+            "pilots/learnability.toml",
+            "--smoke",
+            "--dry-run",
+        )
+
+    assert e.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+    assert fake_runpod.requests == []
+
+
+def test_a_bad_pilot_spec_is_refused_before_any_request(
+    fake_runpod: FakeRunPod,
+    env_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    spec = tmp_path / "bad.toml"
+    spec.write_text(
+        'name = "bad"\nbudget_steps = 1000\nseeds = [0]\ngate = false\n'
+        '[[groups]]\ntask = "maze"\n'
+    )
+
+    code = _run(fake_runpod, env_file, tmp_path, "--pilot", str(spec), "--dry-run")
+
+    assert code == 2
+    assert "pilot seed 0" in capsys.readouterr().err
+    assert fake_runpod.requests == []
