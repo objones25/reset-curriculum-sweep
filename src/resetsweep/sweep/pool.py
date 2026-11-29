@@ -2,7 +2,12 @@
 can be killed (Review Focus 1).
 
 Design: each of the `n_workers` slots holds one worker process
-(`multiprocessing.get_context("spawn")`; CUDA cannot fork) with a duplex `Pipe`. The worker
+(`multiprocessing.get_context("spawn")`; CUDA cannot fork) with a duplex `Pipe`. A CPU pool may
+pass `start_method="forkserver"` instead: a server process imports this module once and forks
+each worker from it, so a worker starts in a fraction of a second instead of re-importing
+torch, mujoco_warp and wandb (~1.5 s). The tests use it; the sweep keeps `spawn`. A forked
+worker inherits the server's environment from when the server started (the first forkserver
+pool in the process), not the pool's at spawn time. The worker
 imports torch, warp, mujoco_warp and wandb and initialises Warp once (`_warm_up`), sends
 ("ready",), then loops: receive ("job", runner, spec), run it, send the result, reset
 process-global state (`_between_jobs`), wait for the next. The constructor returns only once
@@ -73,10 +78,11 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from multiprocessing.connection import Connection, wait
+from multiprocessing.context import ForkServerContext, SpawnContext
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 from types import TracebackType
-from typing import Final, Protocol, Self
+from typing import Final, Literal, Protocol, Self, get_args
 
 import torch
 import wandb
@@ -99,6 +105,8 @@ Runner = Callable[[RunSpec], RunResult]
 _JOIN_S: Final = 10.0
 # A worker's imports + Warp init take about a minute on the pod.
 _STARTUP_S: Final = 600.0
+
+StartMethod = Literal["spawn", "forkserver"]
 _STARTUP_FAILURES_MAX: Final = 3
 _ERROR_MAX_CHARS: Final = 2000
 
@@ -343,8 +351,8 @@ class _Running:
 
 
 class WorkerPool:
-    """`n_workers` concurrent jobs on `device`, on long-lived spawned workers (see the module
-    docstring). The constructor returns once every worker is warm. Use as a context manager
+    """`n_workers` concurrent jobs on `device`, on long-lived workers started by `start_method`
+    (spawn by default; see the module docstring). The constructor returns once every worker is warm. Use as a context manager
     or call `close()`: it kills whatever still runs and ends the workers."""
 
     def __init__(
@@ -356,9 +364,20 @@ class WorkerPool:
         clock: Callable[[], float] = time.monotonic,
         warm_up: Callable[[], None] = _warm_up,
         recycle_on_error: bool | None = None,
+        start_method: StartMethod = "spawn",
     ) -> None:
         if n_workers < 1:
             raise ValueError(f"n_workers must be >= 1, got {n_workers}")
+        if start_method not in get_args(StartMethod):
+            raise ValueError(
+                f"start_method must be one of {get_args(StartMethod)}, got {start_method!r}"
+            )
+        if start_method == "forkserver" and device != "cpu":
+            # Forking from a server keeps CUDA safe only while the server never touched CUDA;
+            # the sweep's CUDA pools stay on spawn rather than rely on that.
+            raise ValueError(
+                f"start_method='forkserver' is for cpu pools, got {device!r}"
+            )
         self._n = n_workers
         self._device = device
         self._runner = runner
@@ -370,7 +389,13 @@ class WorkerPool:
         self._recycle_on_error = (
             device.startswith("cuda") if recycle_on_error is None else recycle_on_error
         )
-        self._ctx = multiprocessing.get_context("spawn")
+        self._ctx: SpawnContext | ForkServerContext
+        if start_method == "forkserver":
+            self._ctx = multiprocessing.get_context("forkserver")
+            # Takes effect when the process's forkserver starts (its first forkserver pool).
+            self._ctx.set_forkserver_preload([__name__])
+        else:
+            self._ctx = multiprocessing.get_context("spawn")
         # Keyed by (arm_id, seed), which identifies a run: two calibration jobs can be equal
         # `Job`s that differ only in their spec's PPO config.
         self._running: dict[tuple[str, int], _Running] = {}
