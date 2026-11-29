@@ -377,6 +377,37 @@ def spec_for(
     )
 
 
+def _evidence(results: Sequence[RunResult]) -> tuple[str, ...]:
+    """The training and non-finite failure kinds among `results`, in order."""
+    return tuple(
+        r.failure_kind
+        for r in results
+        if r.failure_kind is not None and r.failure_kind in EVIDENCE_KINDS
+    )
+
+
+def slot_next_try(base: int, results: Sequence[RunResult]) -> tuple[int, int] | None:
+    """The (seed, attempt) to issue next for the seed slot whose own seed is `base`, given every
+    result recorded for it, or None once the slot is finished (spec 4.5): it has an ok result,
+    `RETRIES + 1` training or non-finite failures, one non-finite failure, or
+    `INFRA_RETRIES + 1` other failures on its current seed. After a training failure the next
+    attempt is on ``base + RETRY_SEED_OFFSET * (training failures so far)``; after any other
+    failure, the same seed again, with `attempt` counting the reissues of that seed. The one
+    copy of the rule: the scheduler and the pilot both call it."""
+    if any(r.status == "ok" for r in results):
+        return None
+    evidence = _evidence(results)
+    seed = base + RETRY_SEED_OFFSET * len(evidence)
+    # Infrastructure failures and `killed` results on this seed (none is evidence). A
+    # `killed` result for a live arm is unreachable from main.py (it kills only jobs no
+    # longer live); counting it as a reissue keeps its slot bounded instead of hung
+    # (controller ruling on the review of 7827522).
+    reissues = sum(r.seed == seed for r in results)
+    if "non_finite" in evidence or len(evidence) > RETRIES or reissues > INFRA_RETRIES:
+        return None
+    return (seed, reissues)
+
+
 def group_of(arm: Arm) -> GroupKey:
     return (arm.task, arm.task_kw)
 
@@ -765,11 +796,8 @@ class Scheduler:
         return [r for r in self._states[i].results if r.arm_id == arm_id]
 
     def _slots(self, i: int, rung: int) -> list[_Slot]:
-        """Arm `i`'s seed slots at `rung` (spec 4.5). A slot is finished once it has an ok
-        result, `RETRIES + 1` training or non-finite failures, one non-finite failure, or
-        `INFRA_RETRIES + 1` other failures on its current seed. After a training failure the
-        next attempt is on `base + RETRY_SEED_OFFSET * (training failures so far)`; after any
-        other failure, the same seed again."""
+        """Arm `i`'s seed slots at `rung` (spec 4.5); when a slot is finished and which seed
+        it tries next is `slot_next_try`."""
         by_base: dict[int, list[RunResult]] = {}
         for r in self._rung_results(i, rung):
             by_base.setdefault(r.seed % RETRY_SEED_OFFSET, []).append(r)
@@ -783,29 +811,13 @@ class Scheduler:
                     f"{self._states[i].arm.label()} has two ok results on seed slot {slot} "
                     f"at rung {rung}"
                 )
-            evidence = tuple(
-                r.failure_kind
-                for r in results
-                if r.failure_kind is not None and r.failure_kind in EVIDENCE_KINDS
-            )
-            seed = base + RETRY_SEED_OFFSET * len(evidence)
-            # Infrastructure failures and `killed` results on this seed (none is evidence). A
-            # `killed` result for a live arm is unreachable from main.py (it kills only jobs no
-            # longer live); counting it as a reissue keeps its slot bounded instead of hung
-            # (controller ruling on the review of 7827522).
-            reissues = sum(r.seed == seed for r in results)
-            out_of_tries = (
-                "non_finite" in evidence
-                or len(evidence) > RETRIES
-                or reissues > INFRA_RETRIES
-            )
             out.append(
                 _Slot(
                     ok_auc=ok[0].auc if ok else None,
                     on_base=bool(ok) and ok[0].seed == base,
-                    evidence=evidence,
+                    evidence=_evidence(results),
                     has_result=bool(results),
-                    next_try=None if ok or out_of_tries else (seed, reissues),
+                    next_try=slot_next_try(base, results),
                 )
             )
         if by_base:  # a result on a seed no slot of the rung issues
