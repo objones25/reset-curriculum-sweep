@@ -2,14 +2,13 @@ import dataclasses
 import hashlib
 import json
 import logging
-import math
 import sqlite3
 from pathlib import Path
 from typing import Any
 
 import pytest
-from result_factory import make_result
 from fixtures.payloads import LADDER, rung0_payload
+from result_factory import make_result
 
 from resetsweep.results.records import parse_run
 from resetsweep.results.state_source import (

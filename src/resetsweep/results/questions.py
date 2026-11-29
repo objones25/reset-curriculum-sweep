@@ -21,12 +21,15 @@ every table:
 - **Seed counts** sit next to every IQM (`k`, `n_iqm`, `*_n_ok`, `*_n`).
 
 Paired contrasts are in `contrasts`, the cost table in `cost`; the names all three share are
-in `common`.
+in `common`. `run_fingerprint` reads a run's training fingerprint for the duplicate table
+(spec 5.8) from its summary or its stored history, and is, with `analyse`, the one reader of
+the database here.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import math
 import sqlite3
 import statistics
@@ -51,6 +54,7 @@ from resetsweep.results.analysis import (
     Row,
     arm_rounds,
     cross_check,
+    duplicate_training,
     leaderboards,
 )
 from resetsweep.results.common import (
@@ -70,6 +74,13 @@ from resetsweep.results.common import (
 )
 from resetsweep.results.contrasts import CONTRAST_FAMILIES, contrasts
 from resetsweep.results.cost import USD_BASIS, cost
+from resetsweep.fingerprint import (
+    FINGERPRINT_KEYS,
+    FingerprintKeyError,
+    FingerprintValueError,
+    fingerprint_rows,
+    is_fingerprint,
+)
 from resetsweep.results.inference import (
     BootstrapUndefined,
     GroupSample,
@@ -79,6 +90,7 @@ from resetsweep.results.inference import (
 )
 from resetsweep.results.records import RunRecord
 from resetsweep.results.store import (
+    read_history_rows,
     read_progress,
     read_runs,
     read_snapshot,
@@ -87,6 +99,8 @@ from resetsweep.results.store import (
 from resetsweep.sweep.arms import DENSE_TASKS
 from resetsweep.sweep.scheduler import ANCHOR_METHOD
 from resetsweep.sweep.stats import iqm
+
+_log = logging.getLogger(__name__)
 
 # Design spec 6.3 Q7: "doesn't hurt" needs the CI of (arm - uniform) to stay at or above this.
 DENSE_MARGIN: Final = -0.05
@@ -798,6 +812,59 @@ def metric_agreement(leaderboard_final: Rows, arm_rounds_rows: Rows) -> list[Row
     return out
 
 
+# --- duplicate training (spec 5.8) -------------------------------------------------------------
+
+
+def run_fingerprint(conn: sqlite3.Connection, run: RunRecord) -> str | None:
+    """An ok run's training fingerprint: the one its summary logged (`train_fingerprint`, since
+    task 8), else `fingerprint_rows` over its stored W&B history's training rows (those with a
+    `FINGERPRINT_KEYS` value), else None: unknown. Unknown when the run has no stored history,
+    no training row, or a training row without one of the keys or with a value that is not a
+    number. Raises ValueError for a summary fingerprint that is not one."""
+    summary = json.loads(run.summary_json)
+    logged = summary.get("train_fingerprint")
+    if logged is not None:
+        if not (isinstance(logged, str) and is_fingerprint(logged)):
+            raise ValueError(
+                f"run {run.wandb_id}: summary train_fingerprint {logged!r} is not a fingerprint"
+            )
+        return logged
+    try:
+        history = read_history_rows(conn, run.wandb_id)
+    except LookupError:
+        return None
+    training = [
+        row for row in history if any(row.get(k) is not None for k in FINGERPRINT_KEYS)
+    ]
+    if not training:
+        return None
+    try:
+        return fingerprint_rows(training)
+    except (FingerprintKeyError, FingerprintValueError) as e:
+        _log.debug("run %s: fingerprint unknown: %s", run.wandb_id, e)
+        return None
+
+
+def _fingerprinted(conn: sqlite3.Connection, runs: Iterable[RunRecord]) -> list[Row]:
+    """`analysis.duplicate_training`'s input: one row per ok run."""
+    out: list[Row] = []
+    for r in runs:
+        if r.status != "ok":
+            continue
+        if r.group_label is None or r.round is None or r.arm_label is None or r.seed is None:
+            raise ValueError(f"run {r.wandb_id} has no group, round, arm or seed")
+        out.append(
+            {
+                "group": r.group_label,
+                "round": r.round,
+                "arm": r.arm_label,
+                "seed": r.seed,
+                "fingerprint": run_fingerprint(conn, r),
+            }
+        )
+    return out
+
+
 # --- analyse ------------------------------------------------------------------------------------
 
 
@@ -971,6 +1038,18 @@ def analyse(
             "metric_agreement",
             metric_agreement(final, rows),
             f"AUC against final success: rank agreement per group, {claim}.",
+        ),
+        (
+            "duplicate_training",
+            duplicate_training(
+                _fingerprinted(conn, (r for r in runs if r.wandb_id in counted))
+            ),
+            (
+                "Spec 5.8: arms that trained identically on every seed they share "
+                "(duplicate classes) per group and round; status 'unknown' lists the runs "
+                "with no training fingerprint (the old sweep logged none), which is not 'no "
+                f"duplicates' (evidence: descriptive; {tag})."
+            ),
         ),
     ]
     checked, problems = CROSS_CHECK_NOT_CHECKED, list[str]()

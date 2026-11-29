@@ -9,6 +9,7 @@ import torch
 from torch import Tensor
 
 from resetsweep import train
+from resetsweep.fingerprint import fingerprint_rows
 from resetsweep.methods._population import population_size
 from resetsweep.methods.own_success import table_capacity
 from resetsweep.methods.uniform import Uniform
@@ -620,6 +621,46 @@ def test_a_failed_result_with_a_kind_is_accepted(
     result = make_result(status="failed", failure_kind="timeout", error="timed out")
 
     assert (result.status, result.failure_kind) == ("failed", "timeout")
+
+
+def test_an_ok_result_needs_a_fingerprint_and_a_failed_one_has_none(
+    make_result: Callable[..., Any],
+) -> None:
+    for bad in ("", "not-hex", "ABCDEF0123456789"):
+        with pytest.raises(ValueError, match="train_fingerprint"):
+            make_result(status="ok", train_fingerprint=bad)
+    with pytest.raises(ValueError, match="train_fingerprint"):
+        make_result(status="failed", train_fingerprint="0123456789abcdef")
+    assert make_result(status="failed").train_fingerprint == ""
+
+
+# --- the training fingerprint (spec 5.8) ------------------------------------------------------
+
+# 2 iterations of 64 steps, the step-0 eval and one after: the shortest run `run` accepts.
+_FP_BUDGET = 128
+
+
+def _fingerprinted(seed: int) -> tuple[train.RunResult, _Recorder]:
+    sink = _Recorder()
+    return run(_spec(seed=seed, step_budget=_FP_BUDGET), sink), sink
+
+
+def test_the_fingerprint_is_the_hash_of_the_logged_training_series() -> None:
+    result, sink = _fingerprinted(3)
+    iterations = [d for _, d in sink.logs if "ppo/policy_loss" in d]
+    assert len(iterations) == 2  # guard: every iteration row, and only those
+
+    assert result.train_fingerprint == fingerprint_rows(iterations)
+    assert sink.summary_data["train_fingerprint"] == result.train_fingerprint
+
+
+def test_the_same_seed_gives_the_same_fingerprint_and_another_seed_another() -> None:
+    a, _ = _fingerprinted(3)
+    b, _ = _fingerprinted(3)
+    c, _ = _fingerprinted(4)
+
+    assert a.train_fingerprint == b.train_fingerprint
+    assert c.train_fingerprint != a.train_fingerprint
 
 
 def test_run_logs_update_stats_and_diagnostics_that_share_a_key(

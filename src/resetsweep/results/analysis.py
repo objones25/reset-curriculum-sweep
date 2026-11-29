@@ -16,6 +16,9 @@ Pure functions over `RunRecord`s and plain rows; no I/O. Rules (design spec sect
   every tested arm of the group at that round against the group's `uniform`; an arm that is
   all zeros against an all-zero `uniform` is "no signal" and is not tested), rejected at
   q = 0.10.
+- Duplicate training (`duplicate_training`, spec 5.8): the scheduler's duplicate classes per
+  group and round, with a run whose fingerprint is not known reported as unknown, never as
+  "no duplicates".
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from resetsweep.results.inference import (
 )
 from resetsweep.results.records import RunRecord
 from resetsweep.sweep.arms import group_label
+from resetsweep.sweep.duplicates import RunKey, duplicate_classes
 from resetsweep.sweep.report import MIN_COMMON_SEEDS
 from resetsweep.sweep.scheduler import ANCHOR_METHOD, LIVE_STATUSES
 from resetsweep.sweep.stats import bootstrap_ci, iqm, normalise
@@ -595,3 +599,63 @@ def cross_check(
         for label in sorted(set(ours) - seen)
     )
     return problems
+
+
+# --- duplicate training (spec 5.8) -------------------------------------------------------------
+
+DUPLICATE: Final = "duplicate"
+FINGERPRINT_UNKNOWN: Final = "unknown"
+
+
+def duplicate_training(rows: Sequence[Mapping[str, Any]]) -> list[Row]:
+    """The exact-duplicate classes per (group, round), by `sweep.duplicates.duplicate_classes`
+    (the rule the scheduler applies before every cut).
+
+    Each input row is one ok run: `group`, `round`, `arm` (its label), `seed` and
+    `fingerprint`, which is None when the run's fingerprint is not known (the old sweep logged
+    none, and a stored history without the training series cannot give one). Output, sorted
+    by (group, round), then classes before the unknown row:
+
+    - one ``status = "duplicate"`` row per class: its `arms` (sorted), `n_arms`, `n_seeds`
+      (the seeds on which at least two of its members have a fingerprint) and the group's
+      `n_unknown`;
+    - one ``status = "unknown"`` row per (group, round) with an unknown fingerprint: the
+      `arms` with one, `n_arms`, `n_seeds` None and `n_unknown` (those runs). So a group
+      whose runs carry no fingerprint never reads as "no duplicates": only a group with no row
+      at all, and every fingerprint known, has none.
+    """
+    by_round: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
+    for r in rows:
+        by_round.setdefault((r["group"], r["round"]), []).append(r)
+    out: list[Row] = []
+    for (group, round), runs in sorted(by_round.items()):
+        known = [r for r in runs if r["fingerprint"] is not None]
+        unknown = [r for r in runs if r["fingerprint"] is None]
+        base: Row = {"group": group, "round": round}
+        for members in duplicate_classes(
+            RunKey(r["arm"], r["seed"], r["fingerprint"]) for r in known
+        ):
+            ran = [r["seed"] for r in known if r["arm"] in members]
+            out.append(
+                {
+                    **base,
+                    "status": DUPLICATE,
+                    "arms": list(members),
+                    "n_arms": len(members),
+                    "n_seeds": sum(ran.count(s) >= 2 for s in set(ran)),
+                    "n_unknown": len(unknown),
+                }
+            )
+        if unknown:
+            arms = sorted({r["arm"] for r in unknown})
+            out.append(
+                {
+                    **base,
+                    "status": FINGERPRINT_UNKNOWN,
+                    "arms": arms,
+                    "n_arms": len(arms),
+                    "n_seeds": None,
+                    "n_unknown": len(unknown),
+                }
+            )
+    return out

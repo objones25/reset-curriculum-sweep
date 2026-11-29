@@ -98,8 +98,18 @@ Decisions (all binding rulings unless marked "ours"):
 - Decision log (spec 4.8). Every promotion, prune, arm failure and halt appends one
   `decisions.Decision` (reason, quota and its base, every candidate's score, ok seeds and seed
   failures, the tied, promoted and stopped sets, the leader, the causes, the methods and score
-  families coverage left out, `tie_seed`, the result count). Arms are named by `Arm.label()`:
-  the selection works on keys and the scheduler maps them.
+  families coverage left out, the duplicate classes, `tie_seed`, the result count). Arms are
+  named by `Arm.label()`: the selection works on keys and the scheduler maps them.
+- Duplicate training (spec 5.8, 4.3). Before every cut, `duplicates.duplicate_classes` groups
+  the rung's ok results of the group's live arms (protected ones included) by (seed,
+  `train_fingerprint`); the classes go into the promotion record, by label, and a warning
+  names them. Flag, do not remove: each candidate's `dup_class` is the first label of its
+  class (classes are sorted, so the id does not depend on arrival or list order), and
+  `select` counts a class once in the coverage passes only. Which member of a class takes
+  the place is the one first in the seeded per-arm priority order that the pass wants, so it
+  does not depend on list position, names or arrival; the id itself only groups. A class
+  holding a protected arm reaches `select` with its candidates only (protected arms are not
+  candidates).
 - Protected arms (`uniform`, `point`) are never pruned and are promoted to every rung outside
   the quota, so the normalisation anchor reaches the final rung with the same seed count.
 - rung1_expand: promotion out of rung 0 calls ``arm_space("rung1_expand", survivors=winners)``
@@ -189,6 +199,7 @@ from resetsweep.sweep.decisions import (
     decision_from_json,
     decision_to_json,
 )
+from resetsweep.sweep.duplicates import RunKey, duplicate_classes
 from resetsweep.sweep.selection import (
     Candidate,
     Reason,
@@ -1202,7 +1213,23 @@ class Scheduler:
         ]
         live = [i for i in entered if self._is_live(i) and self._in(i, group, rung)]
         by_key = {arm_key(self._states[i].arm): i for i in live}
-        candidates = [self._candidate(i, rung) for i in live]
+        classes = self._duplicate_classes(protected + live, rung)
+        if classes:
+            _log.warning(
+                "%s rung %d: arms that train identically (duplicate classes; each counts "
+                "once for coverage): %s",
+                group_label(group),
+                rung,
+                "; ".join(", ".join(c) for c in classes),
+            )
+        dup_class = {label: c[0] for c in classes for label in c}
+        candidates = [
+            replace(
+                self._candidate(i, rung),
+                dup_class=dup_class.get(self._states[i].arm.label()),
+            )
+            for i in live
+        ]
         quota = math.ceil(len(entered) / self._config.eta)
         selection = select(
             candidates,
@@ -1219,7 +1246,13 @@ class Scheduler:
         if entered or protected:  # a group with no arm on the rung decides nothing
             self._decisions.append(
                 self._promotion_record(
-                    group, rung, selection, candidates, by_key, quota_base=len(entered)
+                    group,
+                    rung,
+                    selection,
+                    candidates,
+                    by_key,
+                    quota_base=len(entered),
+                    duplicates=classes,
                 )
             )
         new_rung = rung + 1
@@ -1239,6 +1272,19 @@ class Scheduler:
             for arm in arm_space("final_expand", survivors=survivors):
                 if arm not in self._index:
                     self._add_arm(arm, rung=new_rung, status="final")
+
+    def _duplicate_classes(
+        self, arms: Iterable[int], rung: int
+    ) -> tuple[tuple[str, ...], ...]:
+        """The exact-duplicate classes (spec 5.8) among `arms` at `rung`, by label: from each
+        ok result's (seed, train_fingerprint). The seed is the run's own, so a retry is only
+        compared with a run on the same retry seed."""
+        return duplicate_classes(
+            RunKey(self._states[i].arm.label(), r.seed, r.train_fingerprint)
+            for i in arms
+            for r in self._rung_results(i, rung)
+            if r.status == "ok"
+        )
 
     def _candidate(self, i: int, rung: int) -> Candidate:
         st = self._states[i]
@@ -1285,6 +1331,7 @@ class Scheduler:
         by_key: dict[str, int],
         *,
         quota_base: int,
+        duplicates: tuple[tuple[str, ...], ...],
     ) -> Decision:
         """The decision for one promotion; every arm named by its label, not its key."""
         label = {k: self._states[i].arm.label() for k, i in by_key.items()}
@@ -1319,6 +1366,7 @@ class Scheduler:
             tied=labels(selection.tied),
             promoted=labels(selection.promoted),
             stopped=labels(selection.cut),
+            duplicates=duplicates,
             tie_seed=self._config.tie_seed,
             n_results=self._n_results,
         )
@@ -1588,14 +1636,16 @@ def _result_to_json(result: RunResult) -> dict[str, Any]:
 def _result_from_json(row: object) -> tuple[RunResult, int]:
     """A results.jsonl row as (RunResult, attempt). A row with other fields, older (one
     written before run result v3: `reached_reward`, `ever_succeeded_share`, no
-    `failure_kind`; or before task 5, no `attempt`) or newer (fields a later version adds), is
+    `failure_kind`; before task 5, no `attempt`; before v4, no `train_fingerprint`) or newer
+    (fields a later version adds), is
     refused with `StaleResultError`, naming the missing and extra fields, never read as
     something else."""
     if not isinstance(row, dict):
         raise TypeError(f"result row is a {type(row).__name__}, not an object")
     if row.keys() != _ROW_FIELDS:
         raise StaleResultError(
-            "result row is from another run result version than this code (v3): missing "
+            "result row is from another run result version than this code (v4, which "
+            "adds train_fingerprint to v3): missing "
             f"{sorted(_ROW_FIELDS - row.keys())}, extra {sorted(row.keys() - _ROW_FIELDS)}; "
             "a sweep is resumed only by the code version that wrote it"
         )

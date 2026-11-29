@@ -12,11 +12,16 @@ import numpy as np
 import pytest
 from result_factory import make_result
 
-from resetsweep.results.analysis import arm_rounds, cross_check, leaderboards
+from resetsweep.results.analysis import (
+    arm_rounds,
+    cross_check,
+    duplicate_training,
+    leaderboards,
+)
 from resetsweep.results.records import RunKind, RunRecord, Status
 from resetsweep.sweep.arms import Arm, group_label
 from resetsweep.sweep.report import build_report
-from resetsweep.sweep.scheduler import ArmState, GroupKey, group_of
+from resetsweep.sweep.scheduler import ArmState, group_of
 from resetsweep.sweep.stats import bootstrap_ci
 from resetsweep.train import RunResult
 
@@ -1323,3 +1328,98 @@ def test_cross_check_requires_the_reports_common_seeds():
     del _maze(report)["common_seeds"]
     with pytest.raises(KeyError, match="common_seeds"):
         cross_check(rows, report)
+
+
+# --- duplicate training (spec 5.8) -------------------------------------------------------------
+
+
+def _fp_row(
+    arm: str, seed: int, fingerprint: str | None, *, group: str = "maze", round: int = 0
+) -> dict[str, Any]:
+    return {
+        "group": group,
+        "round": round,
+        "arm": arm,
+        "seed": seed,
+        "fingerprint": fingerprint,
+    }
+
+
+def test_duplicate_training_gives_one_row_per_class_per_group_and_round():
+    rows = [
+        *[_fp_row(a, s, f"x{s}") for a in ("maze/b", "maze/a") for s in range(3)],
+        *[_fp_row("maze/c", s, f"c{s}") for s in range(3)],
+        # the same two arms at round 1 train differently: no class there
+        *[_fp_row(a, s, f"{a}{s}", round=1) for a in ("maze/b", "maze/a") for s in (0, 1)],
+        *[_fp_row(f"claw/{a}", s, "y", group="claw") for a in "pq" for s in (5,)],
+        *[_fp_row(f"cube/{a}", s, a + str(s), group="cube") for a in "pq" for s in (0, 1)],
+    ]  # fmt: skip
+
+    assert duplicate_training(rows) == [
+        {
+            "group": "claw",
+            "round": 0,
+            "status": "duplicate",
+            "arms": ["claw/p", "claw/q"],
+            "n_arms": 2,
+            "n_seeds": 1,
+            "n_unknown": 0,
+        },
+        {
+            "group": "maze",
+            "round": 0,
+            "status": "duplicate",
+            "arms": ["maze/a", "maze/b"],
+            "n_arms": 2,
+            "n_seeds": 3,
+            "n_unknown": 0,
+        },
+    ]
+
+
+def test_runs_without_a_fingerprint_are_reported_unknown_not_as_no_duplicates():
+    # The old sweep logged no fingerprint: its groups must not read as "no duplicates".
+    rows = [
+        *[_fp_row(a, s, None) for a in ("maze/a", "maze/b") for s in range(2)],
+        _fp_row("claw/p", 0, "z", group="claw"),
+        _fp_row("claw/q", 0, None, group="claw"),
+    ]
+
+    assert duplicate_training(rows) == [
+        {
+            "group": "claw",
+            "round": 0,
+            "status": "unknown",
+            "arms": ["claw/q"],
+            "n_arms": 1,
+            "n_seeds": None,
+            "n_unknown": 1,
+        },
+        {
+            "group": "maze",
+            "round": 0,
+            "status": "unknown",
+            "arms": ["maze/a", "maze/b"],
+            "n_arms": 2,
+            "n_seeds": None,
+            "n_unknown": 4,
+        },
+    ]
+
+
+def test_a_group_with_classes_and_unknown_runs_reports_both():
+    rows = [
+        _fp_row("maze/a", 0, "x"),
+        _fp_row("maze/b", 0, "x"),
+        _fp_row("maze/c", 0, None),
+    ]
+
+    statuses = [(r["status"], r["arms"]) for r in duplicate_training(rows)]
+    assert statuses == [
+        ("duplicate", ["maze/a", "maze/b"]),
+        ("unknown", ["maze/c"]),
+    ]
+
+
+def test_duplicate_training_of_no_rows_is_empty():
+    assert duplicate_training([]) == []

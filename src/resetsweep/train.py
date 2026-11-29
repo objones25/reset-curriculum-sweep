@@ -10,7 +10,8 @@ Loop, per iteration (spec sections 5.5, 5.6 and 6):
    and call `method.update`. Methods with scores drive them themselves; this loop never
    calls `score.record` or `score.observe_rollout`.
 4. `norm.update(raw obs)` once, then `ppo_update`.
-5. Log, and evaluate when `eval_every_steps` more steps have passed.
+5. Log, and evaluate when `eval_every_steps` more steps have passed. The logged row's
+   `FINGERPRINT_KEYS` values feed the run's training fingerprint (spec 5.8), as logged.
 
 The run stops once `counter.total >= step_budget`. The counter includes the extra steps
 methods spend on walks, screens and scouting (anti-goal 2), so an arm that walks trains on
@@ -35,6 +36,7 @@ from typing import Any, Final, Literal, Protocol, get_args
 import torch
 from torch import Tensor
 
+from resetsweep.fingerprint import Fingerprint, is_fingerprint
 from resetsweep.methods import METHODS
 from resetsweep.methods._population import R_DEFAULT, population_size
 from resetsweep.methods._slots import IC_CAPACITY_DEFAULT
@@ -149,9 +151,12 @@ _FAILURE_KINDS: Final = get_args(FailureKind)
 
 @dataclass(frozen=True)
 class RunResult:
-    """Outcome of one run (run result v3; spec sections 4.5 and 6).
+    """Outcome of one run (run result v4; spec sections 4.5, 5.8 and 6).
 
     - `failure_kind` is None exactly when `status == "ok"`; a failed result names its kind.
+    - `train_fingerprint` (v4, task 8): the hash of the run's per-iteration training series
+      (`resetsweep.fingerprint`), 16 hex characters for an ok run and "" for a failed one, which
+      has no complete series.
     - `reached_success` / `steps_to_first_success`: the first eval after step 0 (task-start
       states) whose success is above 0, and `counter.total` at it. The step-0 eval runs before
       any training, so a method whose starts already succeed cannot count it.
@@ -173,6 +178,7 @@ class RunResult:
     env_steps_train: int
     env_steps_extra: dict[str, int]
     wall_s: float
+    train_fingerprint: str
 
     def __post_init__(self) -> None:
         if self.failure_kind is not None and self.failure_kind not in _FAILURE_KINDS:
@@ -183,6 +189,15 @@ class RunResult:
             raise ValueError(
                 f"status {self.status!r} with failure_kind {self.failure_kind!r}: an ok "
                 "result has no failure kind and a failed one must name it"
+            )
+        if self.status == "ok" and not is_fingerprint(self.train_fingerprint):
+            raise ValueError(
+                f"an ok result needs a train_fingerprint of 16 lowercase hex characters, got "
+                f"{self.train_fingerprint!r}"
+            )
+        if self.status != "ok" and self.train_fingerprint != "":
+            raise ValueError(
+                f"a failed result has no train_fingerprint, got {self.train_fingerprint!r}"
             )
         if self.reached_success != (self.steps_to_first_success is not None):
             raise ValueError(
@@ -783,6 +798,7 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
     batch_steps = spec.num_envs * spec.rollout_len
     # Every iteration adds batch_steps train steps, so the budget ends the loop in time.
     max_iters = math.ceil(spec.step_budget / batch_steps) + 1
+    fingerprint = Fingerprint()  # spec 5.8: the training series, as logged
     it = 0
     while counter.total < spec.step_budget:
         if it >= max_iters:
@@ -828,6 +844,7 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
         )
         ppo_stats = ppo_update(model, parts.opt, batch, spec.ppo)
         data = _iteration_metrics(parts, roll, ppo_stats, update_stats, capacity)
+        fingerprint.add(data)
         iter_s = time.perf_counter() - iter_start_s
         data["perf/steps_per_s"] = (counter.total - iter_start_steps) / max(
             iter_s, 1e-9
@@ -860,6 +877,7 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
         env_steps_train=counter.train,
         env_steps_extra=counter.extra,
         wall_s=time.perf_counter() - start_s,
+        train_fingerprint=fingerprint.hexdigest(),
     )
     sink.summary(
         {
@@ -875,6 +893,7 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
             "env_steps_train": float(result.env_steps_train),
             **{f"env_steps_{k}": float(v) for k, v in result.env_steps_extra.items()},
             "wall_s": result.wall_s,
+            "train_fingerprint": result.train_fingerprint,
         }
     )
     return result

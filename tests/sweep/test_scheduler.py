@@ -89,7 +89,22 @@ def _new(tmp_path: Path | None, arms: list[Arm], **cfg: Any) -> Scheduler:
     return Scheduler(arms=arms, config=config, state_dir=tmp_path, arm_id_of=_arm_id)
 
 
-def _result(job: Job, auc: float, *, status: str = "ok") -> RunResult:
+def _fp(text: str) -> str:
+    """A well-formed training fingerprint (16 hex characters) standing for `text`."""
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def _result(
+    job: Job, auc: float, *, status: str = "ok", fingerprint: str | None = None
+) -> RunResult:
+    """`fingerprint` names the training series (hashed with `_fp`, then paired with the seed,
+    so equal names on one seed train identically); None gives the factory's own, distinct
+    per arm and seed."""
+    extra = (
+        {}
+        if fingerprint is None or status != "ok"
+        else {"train_fingerprint": _fp(f"{fingerprint}@{job.seed}")}
+    )
     return make_result(
         arm_id=_arm_id(job.arm, job.step_budget),
         seed=job.seed,
@@ -99,16 +114,24 @@ def _result(job: Job, auc: float, *, status: str = "ok") -> RunResult:
         final_success=auc,
         env_steps_train=job.step_budget,
         wall_s=1.0,
+        **extra,
     )
 
 
 AucOf = Callable[[Job], float]
 
 
-def _step(s: Scheduler, k: int, auc_of: AucOf) -> list[Job]:
+def _step(
+    s: Scheduler,
+    k: int,
+    auc_of: AucOf,
+    *,
+    fingerprint_of: Callable[[Job], str] | None = None,
+) -> list[Job]:
     jobs = s.next_jobs(k)
     for job in jobs:
-        s.report(_result(job, auc_of(job)))
+        fp = None if fingerprint_of is None else fingerprint_of(job)
+        s.report(_result(job, auc_of(job), fingerprint=fp))
     return jobs
 
 
@@ -558,6 +581,26 @@ def test_a_row_from_a_newer_run_result_is_refused_naming_the_extra_field(
     ) as e:
         Scheduler.load(tmp_path, arm_id_of=_arm_id)
     assert "missing []" in str(e.value)
+
+
+def test_a_row_written_before_the_training_fingerprint_is_refused(
+    tmp_path: Path,
+) -> None:
+    # Task 8 added `train_fingerprint`: a row without it is from an older run result and is
+    # refused loudly, never read with an empty fingerprint.
+    s = _new(tmp_path, SMALL_A)
+    s.report(_result(s.next_jobs(1)[0], 0.4))
+    log = tmp_path / "results.jsonl"
+    row = json.loads(log.read_text())
+    assert row["train_fingerprint"]  # guard: the scheduler writes the field
+    del row["train_fingerprint"]
+    log.write_text(json.dumps(row) + "\n")
+
+    with pytest.raises(
+        StaleResultError, match=r"line 1: .*missing \['train_fingerprint'\]"
+    ) as e:
+        Scheduler.load(tmp_path, arm_id_of=_arm_id)
+    assert "extra []" in str(e.value)
 
 
 def test_a_real_failed_result_keeps_its_kind_and_nan_scores_across_load(
@@ -3058,3 +3101,217 @@ def test_jobs_in_flight_count_toward_a_groups_turn(tie_seed: int) -> None:
     for n in range(1, 2 * m + 1):
         tasks = Counter(level0[:n])
         assert abs(tasks[TASK_P] - tasks[TASK_R]) <= 1, level0[:n]
+
+
+# --- duplicate training (spec 5.8, 4.3; task 8) ------------------------------------------------
+
+
+def _promotion(s: Scheduler, group: str, rung: int = 0) -> Decision:
+    (d,) = [
+        d
+        for d in s.decisions()
+        if d.kind == "promotion" and d.group == group and d.rung == rung
+    ]
+    return d
+
+
+def test_duplicates_are_flagged_before_the_cut(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A, BALL_A, GEN_A])
+    _step(
+        s,
+        100,
+        _by_label({}),
+        fingerprint_of=lambda job: (
+            "same" if job.arm in (WALK_A, BALL_A) else job.arm.label()
+        ),
+    )
+    with caplog.at_level("WARNING", logger="resetsweep.sweep.scheduler"):
+        s.promotions()
+
+    d = _promotion(s, TASK_A)
+    assert d.duplicates == ((BALL_A.label(), WALK_A.label()),)
+    assert BALL_A.label() in caplog.text and WALK_A.label() in caplog.text
+
+
+def test_a_class_with_a_protected_arm_is_recorded() -> None:
+    # GEN_A trains exactly like plain PPO: its class holds the anchor.
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A, BALL_A, GEN_A])
+    _step(
+        s,
+        100,
+        _by_label({}),
+        fingerprint_of=lambda job: (
+            "ppo" if job.arm in (UNIFORM_A, GEN_A) else job.arm.label()
+        ),
+    )
+    s.promotions()
+
+    assert _promotion(s, TASK_A).duplicates == (
+        tuple(sorted((GEN_A.label(), UNIFORM_A.label()))),
+    )
+
+
+def test_a_failed_seed_neither_makes_nor_breaks_a_class() -> None:
+    # BALL_A's first attempt of slot 0 fails (it is retried on seed 1000): the class is
+    # formed on slot 1, the one seed both ran ok, and is not broken by the failed seed.
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A, BALL_A, GEN_A])
+    for job in s.next_jobs(100):
+        failing = job.arm == BALL_A and job.seed == 0
+        s.report(
+            _result(
+                job,
+                0.0,
+                status="failed" if failing else "ok",
+                fingerprint="same" if job.arm in (WALK_A, BALL_A) else job.arm.label(),
+            )
+        )
+    for job in s.next_jobs(100):  # the retry, on another seed: no seed in common there
+        assert (job.arm, job.seed) == (BALL_A, 1000)
+        s.report(_result(job, 0.0, fingerprint="retry"))
+    s.promotions()
+
+    assert _promotion(s, TASK_A).duplicates == ((BALL_A.label(), WALK_A.label()),)
+
+
+_TASK_D = "pendulum_sparse"
+_DUP_BALL = (
+    "ball[p_task=0.5]/success_band[form=sgs]",
+    "ball[p_task=0.5]/slope[form=signed]",
+    "ball[p_task=0.5]/critic_loss[form=pos_value_loss]",
+)
+_DUP_WALK = (
+    "walk[p_task=0.5]/critic_value[temperature=0.01]",
+    "walk[p_task=0.5]/success_classifier",
+    "walk[p_task=0.5]/rnd",
+    "walk[p_task=0.5]/random",
+)
+
+
+# Looked up once, by the real labels, so a test that renames labels can still build it.
+_DUP_ARMS = tuple(
+    _arm(_TASK_D, t) for t in ("uniform/-", "point/-", *_DUP_BALL, *_DUP_WALK)
+)
+
+
+def _dup_group() -> list[Arm]:
+    """pendulum_sparse: uniform, point, 3 ball arms of 3 score families and 4 walk arms of 4
+    others; 7 non-protected arms, quota ceil(7 / 3) = 3."""
+    return list(_DUP_ARMS)
+
+
+def _dup_fingerprint(ball: set[Arm]) -> Callable[[Job], str]:
+    """The ball arms train identically; every other arm has its own series. The name is the
+    arm's identity, not its label, so a renamed label does not change the training."""
+    return lambda job: "same" if job.arm in ball else arm_key(job.arm)
+
+
+def _method_of(label: str) -> str:
+    return label.split("/")[1].split("[")[0]
+
+
+def test_a_duplicate_class_counts_once_for_coverage_in_the_scheduler() -> None:
+    # review 1 worst case 6. All AUCs 0, so no_evidence. Pass 1 takes one ball and one walk;
+    # the ball pick covers all three ball families, so the family pass gives the last place
+    # to walk. Without the rule some tie seeds give it to a second ball arm (checked below).
+    arms = _dup_group()
+    ball = {a for a in arms if a.method == "ball"}
+    assert len(ball) == 3 and len(arms) == 9
+    without_rule: list[list[str]] = []
+    for tie_seed in range(10):
+        s = _new(None, arms, tie_seed=tie_seed)
+        _step(s, 100, _by_label({}), fingerprint_of=_dup_fingerprint(ball))
+        s.promotions()
+        d = _promotion(s, _TASK_D)
+        assert d.reason == "no_evidence"
+        assert d.duplicates == (tuple(sorted(a.label() for a in ball)),)
+        assert sorted(_method_of(x) for x in d.promoted) == ["ball", "walk", "walk"]
+        assert len(d.uncovered_families) == 2
+        assert set(d.uncovered_families) <= {
+            "critic_value",
+            "success_classifier",
+            "rnd",
+            "random",
+        }
+
+        plain = _new(None, arms, tie_seed=tie_seed)
+        _step(plain, 100, _by_label({}))  # every arm its own series: no class
+        plain.promotions()
+        p = _promotion(plain, _TASK_D)
+        assert p.duplicates == ()
+        without_rule.append(sorted(_method_of(x) for x in p.promoted))
+    # guard: the scenario tells the rule apart from no rule
+    assert ["ball", "ball", "walk"] in without_rule
+
+
+def _dup_outcome(
+    *, tie_seed: int, order_seed: int | None, arrival_seed: int | None
+) -> tuple[list[tuple[str, int, str, str | None]], list[Decision], set[str]]:
+    """Rung 0 of `_dup_group` with its ball class, closed. Statuses and decisions name arms
+    by arm_key (duplicates included), with n_results dropped; plus the labels the log used."""
+    arms = _dup_group()
+    ball = {a for a in arms if a.method == "ball"}
+    if order_seed is not None:
+        random.Random(order_seed).shuffle(arms)
+    s = _new(None, arms, tie_seed=tie_seed)
+    jobs = s.next_jobs(10_000, max_rung=0)
+    assert len(jobs) == 2 * len(arms)
+    if arrival_seed is not None:
+        random.Random(arrival_seed).shuffle(jobs)
+    fp = _dup_fingerprint(ball)
+    for job in jobs:
+        s.report(_result(job, 0.0, fingerprint=fp(job)))
+    s.promotions()
+    key_of = {st.arm.label(): arm_key(st.arm) for st in s.states()}
+
+    def keys(labels: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(sorted(key_of[x] for x in labels))
+
+    decisions = [
+        replace(
+            d,
+            n_results=0,
+            candidates=tuple(
+                sorted(
+                    (replace(c, arm=key_of[c.arm]) for c in d.candidates),
+                    key=lambda c: c.arm,
+                )
+            ),
+            tied=keys(d.tied),
+            promoted=keys(d.promoted),
+            stopped=keys(d.stopped),
+            duplicates=tuple(sorted(keys(c) for c in d.duplicates)),
+        )
+        for d in s.decisions()
+    ]
+    states = sorted(
+        (arm_key(st.arm), st.rung, st.status, st.stop_reason) for st in s.states()
+    )
+    logged = {x for d in s.decisions() for c in d.duplicates for x in c}
+    return states, decisions, logged
+
+
+@pytest.mark.parametrize("tie_seed", range(4))
+@pytest.mark.parametrize("variant", ["arm_order", "arrival", "renamed", "all"])
+def test_no_promotion_with_a_duplicate_class_depends_on_order_or_labels(
+    monkeypatch: pytest.MonkeyPatch, variant: str, tie_seed: int
+) -> None:  # G1 at scheduler level, with a duplicate class present
+    base_states, base_decisions, _ = _dup_outcome(
+        tie_seed=tie_seed, order_seed=None, arrival_seed=None
+    )
+    (promotion,) = [d for d in base_decisions if d.kind == "promotion"]
+    assert promotion.reason == "no_evidence" and len(promotion.duplicates) == 1  # guard
+
+    if variant in ("renamed", "all"):
+        monkeypatch.setattr(Arm, "label", _renamed_label)
+    states, decisions, logged = _dup_outcome(
+        tie_seed=tie_seed,
+        order_seed=tie_seed + 50 if variant in ("arm_order", "all") else None,
+        arrival_seed=tie_seed + 150 if variant in ("arrival", "all") else None,
+    )
+
+    renamed = variant in ("renamed", "all")
+    assert logged and all(("|" in x) is renamed for x in logged)  # guard: labels used
+    assert states == base_states
+    assert decisions == base_decisions

@@ -844,12 +844,14 @@ class SweepLoop:
                 key,
                 result.auc,
             )
-            # The run itself produced it, so it counts against the arm (spec section 4.5).
+            # The run itself produced it, so it counts against the arm (spec section 4.5). A
+            # failed result has no training fingerprint (spec 5.8): it never forms a class.
             result = dataclasses.replace(
                 result,
                 status="failed",
                 failure_kind="training",
                 error=f"ok result with non-finite auc {result.auc}",
+                train_fingerprint="",
             )
         if entry is not None and result.status == "ok" and entry.est_wall_s > 0:
             self._ratios.append((self._clock() - entry.start_s) / entry.est_wall_s)

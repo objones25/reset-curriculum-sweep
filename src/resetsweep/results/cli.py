@@ -2,7 +2,8 @@
 
 Subcommands: `ingest` (W&B runs, then the sweep's state files when there are any), `analyse`,
 `dashboard` (dataset files and the store batch) and `report-tables`. The diagnostics go to the
-log; what a command was asked to show (a dataset listing, a mismatch) goes to stdout. The W&B
+log; what a command was asked to show (a dataset listing, a mismatch, the duplicate-training
+count) goes to stdout. The W&B
 key is read by `load_secrets` and handed only to the client.
 """
 
@@ -10,13 +11,14 @@ import argparse
 import json
 import logging
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from resetsweep.launch.env_file import MissingSecret, load_secrets
+from resetsweep.results.analysis import DUPLICATE, FINGERPRINT_UNKNOWN
 from resetsweep.results.dashboard.datasets import export_datasets, store_batch
 from resetsweep.results.questions import analyse, require_current
 from resetsweep.results.report_tables import REPORT_TABLES, fill_markers, marker_names
@@ -193,13 +195,30 @@ def _analyse(args: argparse.Namespace) -> int:
             report = load_state(state_dir).report
         names = analyse(conn, report=report)
         _log.info("analysed: %d result tables", len(names))
-        mismatches = read_result_tables(conn).get("cross_check", [])
+        tables = read_result_tables(conn)
+        mismatches = tables.get("cross_check", [])
+    print(_duplicate_line(tables["duplicate_training"]))
     if mismatches:
         print("res_cross_check: the sweep's own report disagrees with the analysis:")
         for row in mismatches:
             print(f"  {row['problem']}")
         return 1
     return 0
+
+
+def _duplicate_line(rows: Sequence[Mapping[str, Any]]) -> str:
+    """The duplicate-training count (spec 5.8), with the runs whose fingerprint is unknown, so
+    a sweep that logged none never reads as one without duplicates."""
+    n_classes = sum(r["status"] == DUPLICATE for r in rows)
+    unknown = [r for r in rows if r["status"] == FINGERPRINT_UNKNOWN]
+    line = f"res_duplicate_training: {n_classes} duplicate classes"
+    if unknown:
+        n_runs = sum(r["n_unknown"] for r in unknown)
+        line += (
+            f"; fingerprint unknown for {n_runs} ok runs in {len(unknown)} (group, round)s, "
+            "where duplicates cannot be ruled out"
+        )
+    return line
 
 
 def _dashboard(args: argparse.Namespace) -> int:

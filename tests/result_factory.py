@@ -5,6 +5,7 @@ which run in spawned workers, can build results too. `tests/conftest.py` exposes
 `make_result` fixture. Tasks that add a `RunResult` field add its default here.
 """
 
+import hashlib
 import math
 from typing import Any
 
@@ -18,8 +19,9 @@ def make_result(
     status: str = "ok",
     **overrides: Any,
 ) -> RunResult:
-    """An ok result by default (scores 0.0). `status="failed"` defaults to a training failure
-    with NaN scores, as `pool.failed_result` writes them."""
+    """An ok result by default (scores 0.0, a training fingerprint of its own arm_id and seed).
+    `status="failed"` defaults to a training failure with NaN scores and no fingerprint, as
+    `pool.failed_result` writes them."""
     failed = status == "failed"
     score = math.nan if failed else 0.0
     fields: dict[str, Any] = {
@@ -37,6 +39,10 @@ def make_result(
         "env_steps_train": 0,
         "env_steps_extra": {},
         "wall_s": 0.0,
+        # Distinct per (arm_id, seed), so arms never form a duplicate class by default.
+        "train_fingerprint": ""
+        if failed
+        else hashlib.sha256(f"{arm_id}@{seed}".encode()).hexdigest()[:16],
     }
     unknown = sorted(overrides.keys() - fields.keys())
     if unknown:

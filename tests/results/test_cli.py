@@ -118,6 +118,19 @@ def test_cli_end_to_end_on_fixture(
     assert "stale" not in text and "Table: " in text
 
 
+def test_cli_analyse_prints_the_duplicate_training_count(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "s.sqlite"
+    assert cli.main(["ingest", "--db", str(db)]) == 0
+    capsys.readouterr()
+    assert cli.main(["analyse", "--db", str(db)]) == 0
+    out = capsys.readouterr().out
+    # The fake histories log no PPO losses, so every fingerprint is unknown.
+    assert "res_duplicate_training: 0 duplicate classes" in out
+    assert "fingerprint unknown for " in out and " ok runs" in out
+
+
 def test_cli_analyse_exits_1_and_prints_a_cross_check_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

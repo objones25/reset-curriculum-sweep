@@ -1,5 +1,8 @@
 """Question tables (design spec 6.3, Q2-Q9) and the `analyse` entry, on hand-built runs."""
 
+import dataclasses
+import hashlib
+import json
 import math
 from collections.abc import Sequence
 from pathlib import Path
@@ -43,6 +46,7 @@ from resetsweep.results.store import (
     connect,
     read_result_tables,
     read_snapshot,
+    replace_history,
     replace_progress,
     upsert_runs,
     write_snapshot,
@@ -629,6 +633,7 @@ EXPECTED_TABLES = [
     "cost_not_ok",
     "funnel",
     "metric_agreement",
+    "duplicate_training",
 ]
 
 
@@ -650,10 +655,14 @@ def _analyse_runs() -> list[RunRecord]:
 
 
 def _database(
-    tmp_path: Path, *, authoritative: bool = False, finished: bool = False
+    tmp_path: Path,
+    *,
+    authoritative: bool = False,
+    finished: bool = False,
+    runs: list[RunRecord] | None = None,
 ) -> Any:
     conn = connect(tmp_path / "s.sqlite")
-    runs = _analyse_runs()
+    runs = _analyse_runs() if runs is None else runs
     upsert_runs(conn, runs)
     write_snapshot(
         conn,
@@ -899,3 +908,89 @@ def test_overall_ci_of_the_config_that_is_best_everywhere_is_exactly_one():
     assert (best["ci_low"], best["ci_high"]) == (1.0, 1.0)
     middle = one_row(table, config="walk[p_task=0.5]/random")
     assert middle["ci_low"] < middle["iqm_normalised"] < middle["ci_high"]
+
+
+# --- duplicate training (spec 5.8) -------------------------------------------------------------
+
+
+def _iterations(*values: float) -> list[dict[str, Any]]:
+    """A W&B history: the step-0 eval row, then one training row per value."""
+    rows: list[dict[str, Any]] = [{"_step": 0, "eval/success": 0.0}]
+    for k, v in enumerate(values, start=1):
+        rows.append(
+            {
+                "_step": k,
+                "ppo/policy_loss": v,
+                "ppo/value_loss": 2 * v,
+                "train/curriculum_return": math.nan,
+                "eval/success": None,
+            }
+        )
+    return rows
+
+
+def _dup_runs() -> list[RunRecord]:
+    return [
+        *uniform_runs(SEP_LOW, round=1),
+        *walk_runs("rnd", SEP_HIGH, round=1),
+        *walk_runs("random", SEP_HIGH, round=1),
+    ]
+
+
+def test_the_old_sweep_without_fingerprints_reads_as_unknown_not_as_no_duplicates(
+    tmp_path: Path,
+):
+    conn = _database(tmp_path)  # no summary fingerprint and no stored history
+    analyse(conn)
+    rows = read_result_tables(conn)["duplicate_training"]
+    assert rows  # not an empty table that would read as "no duplicates"
+    assert {r["status"] for r in rows} == {"unknown"}
+    n_ok = sum(r.status == "ok" for r in _analyse_runs())
+    assert sum(r["n_unknown"] for r in rows) == n_ok
+    index = dict(conn.execute("SELECT name, description FROM res_index"))
+    assert "unknown" in index["duplicate_training"]
+
+
+def test_fingerprints_are_computed_from_the_stored_history(tmp_path: Path):
+    runs = _dup_runs()
+    conn = _database(tmp_path, runs=runs)
+    for r in runs:
+        # rnd and random log the same series on each seed; uniform its own.
+        same = r.method == "walk"
+        replace_history(
+            conn,
+            r.wandb_id,
+            _iterations(0.5, 0.25 + int(r.seed or 0))
+            if same
+            else _iterations(0.1, 9.0),
+        )
+    analyse(conn)
+
+    (row,) = read_result_tables(conn)["duplicate_training"]
+    assert row["status"] == "duplicate" and row["round"] == 1
+    assert row["arms"] == ["maze/walk[p_task=0.5]/random", "maze/walk[p_task=0.5]/rnd"]
+    assert row["n_seeds"] == 3
+
+
+def test_the_summary_fingerprint_is_used_when_the_run_logged_one(tmp_path: Path):
+    runs = [
+        dataclasses.replace(
+            r,
+            summary_json=json.dumps(
+                {
+                    "train_fingerprint": (
+                        "00000000000000aa"
+                        if r.method == "walk" and r.seed == 0
+                        else hashlib.sha256(r.wandb_id.encode()).hexdigest()[:16]
+                    )
+                }
+            ),
+        )
+        for r in _dup_runs()
+    ]
+    conn = _database(tmp_path, runs=runs)  # no history: the summary alone decides
+    analyse(conn)
+
+    rows = read_result_tables(conn)["duplicate_training"]
+    # rnd and random agree on seed 0 and differ on 1 and 2: no class, and nothing unknown.
+    assert rows == []
