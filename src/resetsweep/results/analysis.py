@@ -50,6 +50,21 @@ BH_Q: Final = 0.10
 # smallest exact p of 2/6, which can never be rejected at q = 0.10.
 MIN_SEEDS_VERDICT: Final = 3
 CROSS_CHECK_TOLERANCE: Final = 1e-12
+class UnsupportedReportFormatError(ValueError):
+    """A sweep report.json of a `report_format` this analysis cannot read."""
+
+
+def require_report_format_1(report: Mapping[str, Any]) -> None:
+    """The cross-check reads the format-1 report (`rank_rung`, `common_seeds`); a report
+    without `report_format` is format 1. Raises UnsupportedReportFormatError for any other,
+    such as the format-2 report of spec 8.1, until task 25 moves the cross-check onto it."""
+    fmt = report.get("report_format", 1)
+    if fmt != 1:
+        raise UnsupportedReportFormatError(
+            f"report format {fmt} is not yet supported by sweep-results; see Task 25"
+        )
+
+
 # The leaderboard's common-seed floor: a group with fewer common ok seeds is flagged. Kept here
 # since the sweep's report (spec 8.1, task 9) has no common seed count; task 26 replaces it.
 MIN_COMMON_SEEDS: Final = 2
@@ -572,10 +587,12 @@ def cross_check(
     """Mismatches between one round's leaderboard and the sweep's `report.json`
     (`report.build_report`): the round, the groups, and per group the arm set, the order, the
     common seed count, and each arm's `iqm_auc` and `normalised` to 1e-12 (a NaN or infinite
-    value on either side is a mismatch). Empty = match.
+    value on either side is a mismatch). Empty = match. Raises UnsupportedReportFormatError
+    for a report of another format than 1 (`require_report_format_1`).
     Only the final-round leaderboard follows the report's membership and k; a round-0 or
     round-1 leaderboard matches a report ranked there only when every arm with results at
     that round is live and has the same number of ok seeds."""
+    require_report_format_1(report)
     rounds = sorted({r["round"] for r in leaderboard_rows})
     if rounds != [report["rank_rung"]]:
         rung = report["rank_rung"]

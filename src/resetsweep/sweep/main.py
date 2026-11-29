@@ -35,7 +35,8 @@ Steps:
 5. Write the report (`report.write_report`) and log it to a sweep-level W&B run.
 6. Return 0. Bad settings, or a changed `SWEEP_TIE_SEED` on resume, return 2; a new sweep whose budget is already spent, or calibration
    with no usable measurement, returns 3; r0 below `SWEEP_MIN_R0_STEPS` returns 5; device "cpu" while `RUNPOD_POD_ID` is set (a
-   pod whose GPU is not visible) returns 6; a state dir made
+   pod whose GPU is not visible) returns 6; a report written with an `error` (the scheduler
+   state contradicts its decision log or its seed counts) returns 7; a state dir made
    by another mode or arm set or on another commit (`sweep_meta.json` records `REPO_REF`;
    skipped when it is unset), or a scheduler state without its
    calibration.json, returns 4.
@@ -161,6 +162,7 @@ from resetsweep.sweep.pool import (
 from resetsweep.sweep.report import (
     GuardedSweepSink,
     NullReportSink,
+    ReportInconsistencyError,
     ReportSink,
     ReportSource,
     WandbReportSink,
@@ -1282,6 +1284,10 @@ def _stop_at(
     return clock() + left_s
 
 
+# The report was written, but the scheduler state contradicts itself (report.py `error`).
+REPORT_INCONSISTENT_EXIT: Final = 7
+
+
 def _final_report(
     scheduler: ReportSource,
     state: Path,
@@ -1289,15 +1295,24 @@ def _final_report(
     *,
     extra: Mapping[str, float | str],
     tick: Callable[[], None] = lambda: None,
-) -> None:
-    write_report(
-        scheduler,
-        state / "report.md",
-        state / "report.json",
-        sink,
-        extra=extra,
-        tick=tick,
-    )
+) -> bool:
+    """Write the report; False (logged) when it was written with an `error`, a scheduler
+    state that contradicts itself, which the caller turns into `REPORT_INCONSISTENT_EXIT`."""
+    try:
+        write_report(
+            scheduler,
+            state / "report.md",
+            state / "report.json",
+            sink,
+            extra=extra,
+            tick=tick,
+        )
+    except ReportInconsistencyError as e:
+        _log.error(  # obs: allow LOG006 (the message is the whole diagnosis; no traceback)
+            "report written to %s with an error: %s", state / "report.md", e
+        )
+        return False
+    return True
 
 
 def _sweep(
@@ -1532,7 +1547,9 @@ def _run_sweep(
         "n_workers": float(plan.n_workers),
         **projection,
     }
-    _final_report(scheduler, state, sink, extra=extra, tick=guard.heartbeat)
+    consistent = _final_report(
+        scheduler, state, sink, extra=extra, tick=guard.heartbeat
+    )
     guard.flush()
     _log.info(
         "report written to %s; stopped: %s; spent %.2f of %.2f USD",
@@ -1541,7 +1558,9 @@ def _run_sweep(
         guard.spent(),
         settings.cap_usd,
     )
-    return 0 if stopped is None else 128 + stopped.signum
+    if stopped is not None:
+        return 128 + stopped.signum
+    return 0 if consistent else REPORT_INCONSISTENT_EXIT
 
 
 def _configure_logging() -> None:
@@ -1644,6 +1663,7 @@ def report_main(argv: list[str] | None = None) -> int:
     extra: dict[str, float | str] = {"stop_reason": "rebuilt offline by sweep-report"}
     if sweep_id_path.exists():
         extra["sweep_id"] = sweep_id_path.read_text(encoding="utf-8").strip()
-    _final_report(scheduler, state, NullReportSink(), extra=extra)
+    if not _final_report(scheduler, state, NullReportSink(), extra=extra):
+        return REPORT_INCONSISTENT_EXIT
     _log.info("report rebuilt in %s", state / "report.md")
     return 0

@@ -56,6 +56,7 @@ from resetsweep.results.analysis import (
     cross_check,
     duplicate_training,
     leaderboards,
+    require_report_format_1,
 )
 from resetsweep.results.common import (
     STATUSES_AUTHORITATIVE,
@@ -899,7 +900,11 @@ def analyse(
 
     Raises ValueError when the snapshot row is missing (no ingest yet) or says the statuses
     are authoritative while `state_arms` is empty.
+    Raises UnsupportedReportFormatError (a ValueError) for a `report` of another format than
+    1, before reading the database.
     """
+    if report is not None:
+        require_report_format_1(report)  # before anything is computed or written
     snapshot = read_snapshot(conn)
     if snapshot is None:
         raise ValueError("no snapshot row: run the W&B ingest before the analysis")

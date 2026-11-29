@@ -1,38 +1,47 @@
 """The sweep's own report (spec 8.1): `report.md`, `report.json`, and W&B tables.
 
 Rules:
+- `report_format` is 2 (a report without the key is format 1, written before task 9).
 - Groups come from `group_states()` (spec 4.7), in `group_label` order: each carries its state
   (`complete`, `partial` or `halted`), its highest rung and the seeds planned there. A group's
   table lists every arm on that rung, whatever its status: arms pruned, failed or halted on it
   are shown with their status and `stop_reason`.
-- No fallback. A group is ranked (`ranked`) only when it is `complete`, and then on its final
-  round; there is no `rank_rung` and no earlier-rung ranking. Partial and halted groups are
-  listed, never ranked or normalised, and stay out of the overall score.
+- No fallback. A group is ranked on its final round or not at all; there is no `rank_rung`
+  and no earlier-rung ranking. Partial and halted groups are listed, never ranked or
+  normalised. A complete group is ranked (`ranked`) only when its live `uniform` anchor has
+  every planned final seed (G5, strict): with a short or missing anchor it is listed, with no
+  rank and no normalised score, under "complete, not ranked: <reason>".
 - `provisional` is None only when every group is complete; else
   ``"provisional: <n complete> of <n groups> groups complete"``.
 - Seed policy `all_ok_seeds`: each arm is scored on all its ok seeds at the rung, in seed
-  order (IQM, and a 95% percentile bootstrap CI with seed 0); there is no group-wide common
-  count. Every row states `seeds_ok` against `seeds_planned`, its `seed_failures`, and
-  `short_seeds` when it has fewer ok seeds than planned. `zero_seeds` counts its ok seeds whose
-  final success is 0 (spec 4.3: reaching success is reported, never ranked on).
-- Ranking, in a complete group: the live arms with at least as many ok seeds as the live
-  `uniform` anchor (G5: no arm is compared against an anchor with fewer seeds, and no claim is
-  made from an arm with fewer than the anchor), by (IQM descending, label). Rows are ordered
-  ranked first by rank, then the rest by label.
-- Normalisation, within a group only: `uniform` -> 0, the best ranked arm -> 1
-  (`stats.normalise`), only when the group is complete and its live `uniform` has every
-  planned final seed. Otherwise `normalised` is None for every row and `normalised_reason`
+  order (IQM; with at least `MIN_SEEDS_CI` (3) seeds a 95% percentile bootstrap CI, seed 0,
+  else no CI); there is no group-wide common count. Every row states `seeds_ok` against
+  `seeds_planned`, its `seed_failures`, and `short_seeds` when it has fewer ok seeds than
+  planned. `zero_seeds` counts its ok seeds whose final success is 0 (spec 4.3: reaching
+  success is reported, never ranked on).
+- Ranking, in a ranked group: the live arms with every planned seed (as many as the anchor),
+  by IQM descending, with competition ranks (exact ties share a rank: 1, 1, 3) and ties
+  listed by label. Rows are ordered ranked first by rank, then the rest by label. Ranks and
+  normalised scores are descriptive: no test of differences is made at 5 seeds (spec 8.3).
+- Normalisation, within a ranked group only: `uniform` -> 0, the best ranked arm -> 1
+  (`stats.normalise`). Otherwise `normalised` is None for every row and `normalised_reason`
   says why. Overall: per arm configuration (the label without its task), the IQM over the
-  normalised groups of its normalised score, with the number of groups it counts.
+  normalised groups of its normalised score, with the number of groups it counts; rows are
+  ordered by that count (most first), then score, then config, since rows with different
+  counts are not comparable.
 - Stops: every stopped arm counted once by (group, method, stop reason). The stop reasons are
   checked against the decision log first: each stopped arm must be named by exactly one
-  decision, whose reason class gives its stop reason (G3); any disagreement raises
-  RuntimeError, so the report never shows a count the log does not support.
+  decision, whose reason class gives its stop reason (G3). On a disagreement `stops` is the
+  string `STOPS_UNAVAILABLE` and `error` names the arms. A live arm's ok seeds that differ from
+  its group state's are also an `error`. The report is still built and written, with the error
+  at the top of report.md, and `write_report` then raises `ReportInconsistencyError`.
 - Duplicates (spec 5.8): per group, `duplicates.duplicate_classes` over the ok runs of the
-  arms in its table, by (seed, `train_fingerprint`), as sorted lists of labels. Recomputed
-  here, not read from the decision log: the final round has no promotion, so no decision
-  records the classes of the arms the table shows. A group with no ok run carrying a
-  fingerprint shows "unknown", never an empty list (as `results.analysis.duplicate_training`).
+  arms in its table, by (seed, `train_fingerprint`), as sorted lists of labels; "unknown"
+  (never an empty list) when the table has no ok run or any ok run without a fingerprint, as
+  `results.analysis.duplicate_training` reads it. Recomputed here: the final round has no
+  promotion, so no decision records the classes of the arms the table shows.
+  `duplicates_at_cuts` lists, per promotion of the group, its rung and the classes its
+  decision record holds (`Decision.duplicates`), which may name arms cut there.
 - Unranked: arms below their group's highest rung with results (stopped before it), with the
   rung they reached and their IQM there; arms that never ran are only counted.
 - Arm table (spec 5.6): every arm with its status, stop reason, current rung, IQM and CI.
@@ -73,8 +82,11 @@ from resetsweep.train import RunResult
 
 _log = logging.getLogger(__name__)
 
+REPORT_FORMAT: Final = 2
 SEED_POLICY: Final = "all_ok_seeds"
 DUPLICATES_UNKNOWN: Final = "unknown"
+STOPS_UNAVAILABLE: Final = "not available: disagrees with the decision log"
+MIN_SEEDS_CI: Final = 3  # a bootstrap CI on 2 seeds says nothing
 PER_TASK_COLUMNS: Final = [
     "group",
     "arm",
@@ -96,6 +108,7 @@ PER_TASK_COLUMNS: Final = [
 OVERALL_COLUMNS: Final = ["config", "iqm_normalised", "n_tasks"]
 STOP_COLUMNS: Final = ["group", "method", "reason", "n"]
 DUPLICATE_COLUMNS: Final = ["group", "class", "arm"]
+CUT_DUPLICATE_COLUMNS: Final = ["group", "rung", "class", "arm"]
 UNRANKED_COLUMNS: Final = [
     "arm",
     "arm_id",
@@ -111,12 +124,16 @@ ARM_COLUMNS: Final = [
     "status",
     "stop_reason",
     "rung",
-    "mean_auc",
+    "iqm_auc",
     "ci_low",
     "ci_high",
     "seeds_ok",
 ]
 _ELAPSED_KEY = "elapsed_s"
+_OVERALL_HEADING: Final = (
+    "## Overall (IQM of per-task normalised AUC, ranked groups only; rows with "
+    "different task counts are not comparable)"
+)
 _GROUP_HEADER: Final = (
     "| rank | arm | status | stop reason | IQM AUC | 95% CI | ok seeds "
     "| seed failures | zero-success seeds | normalised |"
@@ -132,10 +149,14 @@ _STOP_OF: Final[Mapping[ReasonClass, StopReason]] = {
     "halt": "halted",
 }
 _STATE_NOTE: Final = {
-    "complete": "complete: ranked on the final round",
     "partial": "partial: listed, not ranked",
     "halted": "halted: listed, not ranked",
 }
+
+
+class ReportInconsistencyError(RuntimeError):
+    """The scheduler state contradicts itself (the decision log, or a group's seed counts).
+    `write_report` raises it after writing the report, whose `error` names the problem."""
 
 
 class ReportSource(Protocol):
@@ -316,11 +337,14 @@ def _ok_by_seed(results: Sequence[RunResult]) -> list[RunResult]:
 def _summary(
     results: Sequence[RunResult],
 ) -> tuple[float | None, list[float] | None, int]:
-    """(IQM, [CI low, CI high], ok seeds) over every ok result; None without one."""
+    """(IQM, [CI low, CI high], ok seeds) over every ok result: IQM None without one, CI None
+    below `MIN_SEEDS_CI` seeds."""
     ok = _ok_by_seed(results)
     if not ok:
         return None, None, 0
     aucs = np.asarray([r.auc for r in ok], dtype=float)
+    if len(ok) < MIN_SEEDS_CI:
+        return iqm(aucs), None, len(ok)
     lo, hi = bootstrap_ci(aucs, seed=0)
     return iqm(aucs), [lo, hi], len(ok)
 
@@ -350,45 +374,54 @@ def _arm_row(source: ReportSource, st: ArmState, gs: GroupState) -> dict[str, An
     }
 
 
-def _check_seeds(rows: Sequence[Mapping[str, Any]], gs: GroupState) -> None:
+def _seed_mismatch(rows: Sequence[Mapping[str, Any]], gs: GroupState) -> str | None:
     """The live rows' ok seeds must be the group state's (spec 4.7): both count the same
-    results, so a difference is a broken invariant."""
+    results, so a difference is a broken invariant. Returns its description, or None."""
     ours = {r["label"]: r["seeds_ok"] for r in rows if r["status"] in LIVE_STATUSES}
-    if ours != dict(gs.seeds_ok):
-        raise RuntimeError(
-            f"group {group_label(gs.group)}: seeds_ok from the results {sorted(ours.items())} "
-            f"differ from the group state {sorted(gs.seeds_ok.items())}"
-        )
+    if ours == dict(gs.seeds_ok):
+        return None
+    return (
+        f"group {group_label(gs.group)}: seeds_ok from the results {sorted(ours.items())} "
+        f"differ from the group state {sorted(gs.seeds_ok.items())}"
+    )
 
 
-def _rank_and_normalise(rows: list[dict[str, Any]], gs: GroupState) -> str | None:
-    """Fill `rank` and `normalised` in place (module docstring); return why the group has no
-    normalised score, or None when it has one."""
+def _rank_and_normalise(
+    rows: list[dict[str, Any]], gs: GroupState
+) -> tuple[bool, str | None]:
+    """Fill `rank` and `normalised` in place (module docstring). Returns (ranked, why the
+    group has no normalised score, or None when it has one)."""
     if gs.state != "complete":
-        return f"group {gs.state}: not ranked"
+        return False, f"group {gs.state}: not ranked"
     anchors = [
         r for r in rows if r["method"] == ANCHOR_METHOD and r["status"] in LIVE_STATUSES
     ]
     if len(anchors) > 1:
         raise RuntimeError(f"group {group_label(gs.group)} has two live anchors")
-    need = max(anchors[0]["seeds_ok"] if anchors else gs.seeds_planned, 1)
+    if not anchors:
+        return False, f"no live anchor {ANCHOR_METHOD}"
+    (anchor,) = anchors
+    if anchor["seeds_ok"] < gs.seeds_planned:
+        return False, (
+            f"anchor {ANCHOR_METHOD} has {anchor['seeds_ok']}/{gs.seeds_planned} seeds"
+        )
     ranked = sorted(
-        (r for r in rows if r["status"] in LIVE_STATUSES and r["seeds_ok"] >= need),
+        (
+            r
+            for r in rows
+            if r["status"] in LIVE_STATUSES and r["seeds_ok"] >= gs.seeds_planned
+        ),
         key=lambda r: (-r["iqm_auc"], r["label"]),
     )
     for i, r in enumerate(ranked):
-        r["rank"] = i + 1
-    if not anchors:
-        return f"no live {ANCHOR_METHOD} on the final round"
-    (anchor,) = anchors
-    if anchor["seeds_ok"] < gs.seeds_planned:
-        return f"{ANCHOR_METHOD} has {anchor['seeds_ok']} of {gs.seeds_planned} final seeds"
+        tied = i > 0 and r["iqm_auc"] == ranked[i - 1]["iqm_auc"]
+        r["rank"] = ranked[i - 1]["rank"] if tied else i + 1
     low, high = anchor["iqm_auc"], ranked[0]["iqm_auc"]
     if high <= low:
-        return f"{ANCHOR_METHOD} is the best arm: nothing to scale by"
+        return True, f"{ANCHOR_METHOD} is the best arm: nothing to scale by"
     for r in ranked:
         r["normalised"] = normalise(r["iqm_auc"], low=low, high=high)
-    return None
+    return True, None
 
 
 def _duplicates(
@@ -398,18 +431,33 @@ def _duplicates(
         RunKey(st.arm.label(), r.seed, r.train_fingerprint)
         for st in members
         for r in source.rung_results(st.arm, rung)
-        if r.status == "ok" and r.train_fingerprint
+        if r.status == "ok"
     ]
-    if not runs:
-        return DUPLICATES_UNKNOWN
+    if not runs or any(not r.fingerprint for r in runs):
+        return DUPLICATES_UNKNOWN  # a run without a fingerprint could match any other
     return [list(c) for c in duplicate_classes(runs)]
+
+
+def _duplicates_at_cuts(
+    decisions: Sequence[Decision], group: GroupKey
+) -> list[dict[str, Any]]:
+    label = group_label(group)
+    return sorted(
+        (
+            {"rung": d.rung, "classes": [list(c) for c in d.duplicates]}
+            for d in decisions
+            if d.kind == "promotion" and d.group == label
+        ),
+        key=lambda x: x["rung"],
+    )
 
 
 def _stops(
     states: Sequence[ArmState], decisions: Sequence[Decision]
 ) -> list[dict[str, Any]]:
     """Every stopped arm once, by (group, method, stop reason), after checking each stop
-    reason against the one decision that names the arm (G3)."""
+    reason against the one decision that names the arm (G3). Raises
+    ReportInconsistencyError when the states and the log disagree."""
     by_label: dict[str, ArmState] = {}
     for st in states:
         if st.arm.label() in by_label:
@@ -419,10 +467,12 @@ def _stops(
     for d in decisions:
         for label in d.stopped:
             if label in logged:
-                raise RuntimeError(f"{label} is stopped twice in the decision log")
+                raise ReportInconsistencyError(
+                    f"{label} is stopped twice in the decision log"
+                )
             reason = _STOP_OF.get(d.reason)
             if reason is None:
-                raise RuntimeError(f"a {d.reason!r} decision stops {label}")
+                raise ReportInconsistencyError(f"a {d.reason!r} decision stops {label}")
             logged[label] = reason
     held = {
         label: st.stop_reason
@@ -435,7 +485,7 @@ def _stops(
             for label in held.keys() | logged.keys()
             if held.get(label) != logged.get(label)
         )
-        raise RuntimeError(
+        raise ReportInconsistencyError(
             f"stopped arms disagree with the decision log (G3): {len(differ)} arms, "
             f"first {differ[:5]}"
         )
@@ -471,7 +521,7 @@ def _arm_table_row(source: ReportSource, st: ArmState) -> dict[str, Any]:
         "status": st.status,
         "stop_reason": st.stop_reason,
         "rung": st.rung,
-        "mean_auc": value,
+        "iqm_auc": value,
         "ci_low": None if ci is None else ci[0],
         "ci_high": None if ci is None else ci[1],
         "seeds_ok": n_ok,
@@ -493,7 +543,7 @@ def _overall(groups: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             }
             for c, v in scores.items()
         ),
-        key=lambda row: (-row["iqm_normalised"], row["config"]),
+        key=lambda row: (-row["n_tasks"], -row["iqm_normalised"], row["config"]),
     )
 
 
@@ -501,9 +551,10 @@ def build_report(
     source: ReportSource, *, tick: Callable[[], None] = lambda: None
 ) -> dict[str, Any]:
     """The report as plain JSON-ready data (see the module docstring). `tick` is called once
-    per arm and per group, so a caller can keep its budget heartbeat going. Raises
-    RuntimeError when the source contradicts itself (seed counts, group membership, the
-    decision log)."""
+    per arm and per group, so a caller can keep its budget heartbeat going. A disagreement
+    between the arm states and the decision log, or between a group's seed counts, goes into
+    `error` (and `stops` becomes `STOPS_UNAVAILABLE`); a source whose arms and groups do not
+    fit together at all raises RuntimeError."""
     last = len(source.rung_budgets) - 1
     states = sorted(source.states(), key=lambda st: st.arm.label())
     group_states = source.group_states()
@@ -515,6 +566,8 @@ def build_report(
             raise RuntimeError(f"{st.arm.label()} is in no group state")
         members.setdefault(group, []).append(st)
 
+    errors: list[str] = []
+    decisions = source.decisions()
     groups: list[dict[str, Any]] = []
     unranked: list[dict[str, Any]] = []
     not_started = 0
@@ -526,19 +579,22 @@ def build_report(
             raise RuntimeError(f"group state of {group_label(group)} is inconsistent")
         on = [st for st in mine if st.rung == gs.rung]
         rows = [_arm_row(source, st, gs) for st in on]
-        _check_seeds(rows, gs)
-        reason = _rank_and_normalise(rows, gs)
+        mismatch = _seed_mismatch(rows, gs)
+        if mismatch is not None:
+            errors.append(mismatch)
+        ranked, reason = _rank_and_normalise(rows, gs)
         rows.sort(key=lambda r: (r["rank"] is None, r["rank"] or 0, r["label"]))
         groups.append(
             {
                 **_group_json(group),
                 "state": gs.state,
-                "ranked": gs.state == "complete",
+                "ranked": ranked,
                 "rung": gs.rung,
                 "seeds_planned": gs.seeds_planned,
                 "normalised_reason": reason,
                 "arms": rows,
                 "duplicates": _duplicates(source, on, gs.rung),
+                "duplicates_at_cuts": _duplicates_at_cuts(decisions, group),
             }
         )
         for st in mine:
@@ -560,14 +616,22 @@ def build_report(
         (_arm_table_row(source, st) for st in states),
         key=lambda r: (r["group"], r["arm"]),
     )
+    stops: list[dict[str, Any]] | str
+    try:
+        stops = _stops(states, decisions)
+    except ReportInconsistencyError as e:
+        errors.append(str(e))
+        stops = STOPS_UNAVAILABLE
     return {
+        "report_format": REPORT_FORMAT,
+        "error": "; ".join(errors) if errors else None,
         "seed_policy": SEED_POLICY,
         "provisional": provisional,
         "final_rung": last,
         "step_budget": source.rung_budgets[last],
         "groups": groups,
         "overall": _overall(groups),
-        "stops": _stops(states, source.decisions()),
+        "stops": stops,
         "unranked": unranked,
         "not_started": not_started,
         "arms": arms,
@@ -594,10 +658,18 @@ def _group_name(g: Mapping[str, Any]) -> str:
     return group_label((g["task"], tuple(g["task_kw"].items())))
 
 
+def _state_note(g: Mapping[str, Any]) -> str:
+    if g["state"] != "complete":
+        return _STATE_NOTE[g["state"]]
+    if g["ranked"]:
+        return "complete: ranked on the final round"
+    return f"complete, not ranked: {g['normalised_reason']}"
+
+
 def _group_lines(g: Mapping[str, Any]) -> list[str]:
-    lines = [f"### {_group_name(g)} ({_STATE_NOTE[g['state']]})", ""]
+    lines = [f"### {_group_name(g)} ({_state_note(g)})", ""]
     lines.append(f"Rung {g['rung']}, {g['seeds_planned']} seeds planned per arm.")
-    if g["normalised_reason"]:
+    if g["normalised_reason"] and g["ranked"]:
         lines.append(f"Not normalised: {g['normalised_reason']}.")
     lines += [
         "",
@@ -624,41 +696,64 @@ def _group_lines(g: Mapping[str, Any]) -> list[str]:
         lines += ["| class | arms |", "|---|---|"]
         lines += [f"| {i} | {', '.join(c)} |" for i, c in enumerate(dups, start=1)]
     lines.append("")
+    cuts = [
+        (c["rung"], i, members)
+        for c in g["duplicates_at_cuts"]
+        for i, members in enumerate(c["classes"], start=1)
+    ]
+    if cuts:
+        lines += ["Duplicate classes at earlier cuts (from the decision log):", ""]
+        lines += ["| rung | class | arms |", "|---|---|---|"]
+        lines += [f"| {r} | {i} | {', '.join(m)} |" for r, i, m in cuts]
+        lines.append("")
+    return lines
+
+
+def _overall_lines(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    lines = [_OVERALL_HEADING, ""]
+    if not rows:
+        return [*lines, "No ranked group has a normalised score.", ""]
+    for n in sorted({r["n_tasks"] for r in rows}, reverse=True):
+        lines += [f"### In {n} task{'s' if n != 1 else ''}", ""]
+        lines += ["| config | IQM normalised | tasks |", "|---|---|---|"]
+        lines += [
+            f"| {r['config']} | {_fmt(r['iqm_normalised'])} | {r['n_tasks']} |"
+            for r in rows
+            if r["n_tasks"] == n
+        ]
+        lines.append("")
     return lines
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:
     lines = ["# Reset-curriculum sweep report", ""]
+    if report["error"]:
+        lines += [f"**error: {report['error']}**", ""]
     if report["provisional"]:
         lines += [f"**{report['provisional']}**", ""]
     lines.append(
         f"Groups are ranked on the final round (rung {report['final_rung']}, "
-        f"{report['step_budget']} env steps per run) once complete; partial and halted "
-        f"groups are listed, not ranked. Each arm is scored on all its ok seeds "
-        f"(`{report['seed_policy']}`); an arm with fewer ok seeds than `uniform` is not "
-        "ranked."
+        f"{report['step_budget']} env steps per run) once complete and only while `uniform` "
+        f"has every final seed; partial and halted groups are listed, not ranked. Each arm "
+        f"is scored on all its ok seeds (`{report['seed_policy']}`); an arm with fewer ok "
+        "seeds than planned is not ranked. Ranks and normalised scores are descriptive; no "
+        "test of differences is made at 5 seeds (spec §8.3)."
     )
     for key, value in report.get("extra", {}).items():
         lines.append(f"- {key}: {_fmt(value)}")
-    lines += [
-        "",
-        "## Overall (IQM of per-task normalised AUC, complete groups only)",
-        "",
-    ]
-    lines += ["| config | IQM normalised | tasks |", "|---|---|---|"]
-    lines += [
-        f"| {r['config']} | {_fmt(r['iqm_normalised'])} | {r['n_tasks']} |"
-        for r in report["overall"]
-    ]
-    lines += ["", "## Groups", ""]
+    lines += ["", *_overall_lines(report["overall"])]
+    lines += ["## Groups", ""]
     for g in report["groups"]:
         lines += _group_lines(g)
     lines += ["## Stops (per group, method and reason)", ""]
-    lines += ["| group | method | reason | n |", "|---|---|---|---|"]
-    lines += [
-        f"| {s['group']} | {s['method']} | {s['reason']} | {s['n']} |"
-        for s in report["stops"]
-    ]
+    if isinstance(report["stops"], str):
+        lines.append(f"Stops: {report['stops']}.")
+    else:
+        lines += ["| group | method | reason | n |", "|---|---|---|---|"]
+        lines += [
+            f"| {s['group']} | {s['method']} | {s['reason']} | {s['n']} |"
+            for s in report["stops"]
+        ]
     lines += ["", "## Unranked arms (stopped before their group's highest rung)", ""]
     lines += [f"{report['not_started']} arms never ran.", ""]
     lines += [
@@ -712,17 +807,23 @@ def _tables(
             continue
         for i, members in enumerate(g["duplicates"], start=1):
             duplicates += [[_group_name(g), i, label] for label in members]
+    at_cuts: list[list[object]] = [
+        [_group_name(g), c["rung"], i, label]
+        for g in report["groups"]
+        for c in g["duplicates_at_cuts"]
+        for i, members in enumerate(c["classes"], start=1)
+        for label in members
+    ]
+    stops = [] if isinstance(report["stops"], str) else report["stops"]
     return {
         "per_task": (PER_TASK_COLUMNS, per_task),
         "overall": (
             OVERALL_COLUMNS,
             [[r[c] for c in OVERALL_COLUMNS] for r in report["overall"]],
         ),
-        "stops": (
-            STOP_COLUMNS,
-            [[s[c] for c in STOP_COLUMNS] for s in report["stops"]],
-        ),
+        "stops": (STOP_COLUMNS, [[s[c] for c in STOP_COLUMNS] for s in stops]),
         "duplicates": (DUPLICATE_COLUMNS, duplicates),
+        "duplicates_at_cuts": (CUT_DUPLICATE_COLUMNS, at_cuts),
         "unranked": (
             UNRANKED_COLUMNS,
             [
@@ -744,7 +845,9 @@ def write_report(
     tick: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
     """Build the report, write `path_md` and `path_json`, log the tables and a summary to
-    `sink` (which the caller owns and closes). Returns the report data."""
+    `sink` (which the caller owns and closes). Returns the report data. When the report has
+    an `error` (module docstring), raises ReportInconsistencyError after all of that, so the
+    written report names the problem and the caller still fails."""
     report = build_report(scheduler, tick=tick)
     report["extra"] = dict(extra or {})
     _write_atomic(path_json, json.dumps(report, indent=2, allow_nan=False) + "\n")
@@ -758,9 +861,14 @@ def write_report(
             sum(g["state"] == "complete" for g in report["groups"])
         ),
         "unranked_arms": float(len(report["unranked"])),
-        "stopped_arms": float(sum(s["n"] for s in report["stops"])),
     }
+    if not isinstance(report["stops"], str):
+        summary["stopped_arms"] = float(sum(s["n"] for s in report["stops"]))
     if report["provisional"]:
         summary["provisional"] = report["provisional"]
+    if report["error"]:
+        summary["error"] = report["error"]
     sink.summary(summary)
+    if report["error"]:
+        raise ReportInconsistencyError(report["error"])
     return report

@@ -749,6 +749,27 @@ def test_analyse_writes_the_cross_check_only_when_given_the_report(tmp_path: Pat
     ]
 
 
+def test_analyse_refuses_a_live_format_2_report_before_writing_anything(tmp_path: Path):
+    from resetsweep.results.analysis import UnsupportedReportFormatError
+    from resetsweep.sweep.arms import arm_space
+    from resetsweep.sweep.report import build_report
+    from resetsweep.sweep.scheduler import Scheduler, SchedulerConfig
+
+    s = Scheduler(
+        arms=[a for a in arm_space("rung0") if a.task == "maze"][:4],
+        config=SchedulerConfig(rung_budgets=(1, 3, 9), tie_seed=0),
+        state_dir=None,
+        arm_id_of=lambda arm, b: hashlib.sha256(f"{arm.label()}@{b}".encode()).hexdigest()[:16],
+    )
+    conn = _database(tmp_path, authoritative=True)
+    with pytest.raises(UnsupportedReportFormatError) as e:
+        analyse(conn, report=build_report(s))
+    assert str(e.value) == (
+        "report format 2 is not yet supported by sweep-results; see Task 25"
+    )
+    assert read_result_tables(conn) == {}  # nothing written
+
+
 def test_analyse_needs_the_snapshot(tmp_path: Path):
     conn = connect(tmp_path / "empty.sqlite")
     with pytest.raises(ValueError, match="snapshot"):

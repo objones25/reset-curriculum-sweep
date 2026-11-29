@@ -1,9 +1,9 @@
 """Core analysis: per-round arm rows, leaderboards with verdicts, and the report cross-check.
 
-Records are hand-built. The cross-check tests compare against two reports that the sweep's
-`report.build_report` wrote for the states below before task 9 (the report of spec 8.1 has no
-`rank_rung` or `common_seeds`), frozen in `fixtures/pre_task9_report_round{0,2}.json`; task 25
-moves the cross-check onto the new report (spec 8.2).
+Records are hand-built. The cross-check tests compare against two format-1 reports, which the
+sweep's `report.build_report` wrote for the states below before task 9, frozen in
+`fixtures/pre_task9_report_round{0,2}.json`. The format-2 report of spec 8.1 is refused until
+task 25 moves the cross-check onto it (spec 8.2).
 """
 
 import json
@@ -17,14 +17,16 @@ import pytest
 from result_factory import make_result
 
 from resetsweep.results.analysis import (
+    UnsupportedReportFormatError,
     arm_rounds,
     cross_check,
     duplicate_training,
     leaderboards,
 )
 from resetsweep.results.records import RunKind, RunRecord, Status
-from resetsweep.sweep.arms import Arm, group_label
-from resetsweep.sweep.scheduler import ArmState, group_of
+from resetsweep.sweep.arms import Arm, arm_space, group_label
+from resetsweep.sweep.report import build_report
+from resetsweep.sweep.scheduler import ArmState, Scheduler, SchedulerConfig, group_of
 from resetsweep.sweep.stats import bootstrap_ci
 from resetsweep.train import RunResult
 
@@ -1014,22 +1016,6 @@ def test_worked_example_numbers():
 # --- cross_check against the sweep's own report ---------------------------------------------------
 
 
-class _Source:
-    """A `report.ReportSource` over hand-built arm states (no scheduler)."""
-
-    rung_budgets = (1, 3, 9)
-
-    def __init__(self, states: Sequence[ArmState]) -> None:
-        self._states = tuple(states)
-
-    def states(self) -> tuple[ArmState, ...]:
-        return self._states
-
-    def rung_results(self, arm: Arm, rung: int) -> list[RunResult]:
-        (st,) = [s for s in self._states if s.arm == arm]
-        return [r for r in st.results if r.arm_id == _arm_id(arm, rung)]
-
-
 def _arm(
     task: str,
     method: str,
@@ -1165,14 +1151,14 @@ def _final_round_states() -> list[ArmState]:
 
 
 def _pre_task9_report(name: str) -> dict[str, Any]:
-    """`build_report(_Source(states), rank_rung=...)` as it was before task 9, for the states
-    of `_final_round_states` (round2) and of `test_cross_check_matches_build_report_at_round_zero`
-    (round0)."""
+    """A format-1 report: what `build_report(..., rank_rung=...)` wrote before task 9, for the
+    states of `_final_round_states` (round2) and of
+    `test_cross_check_matches_a_frozen_format_1_report_at_round_zero` (round0)."""
     path = Path(__file__).parent / "fixtures" / f"pre_task9_report_{name}.json"
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def test_cross_check_matches_build_report_at_the_final_round():
+def test_cross_check_matches_a_frozen_format_1_report_at_the_final_round():
     states = _final_round_states()
     report = _pre_task9_report("round2")
     rows = leaderboards(
@@ -1195,7 +1181,7 @@ def test_cross_check_matches_build_report_at_the_final_round():
     assert board["arm_sparse/visited/-"]["group_flags"] == ["unscaled"]
 
 
-def test_cross_check_matches_build_report_at_round_zero():
+def test_cross_check_matches_a_frozen_format_1_report_at_round_zero():
     def state(method: str, score: str | None, result: RunResult) -> ArmState:
         return ArmState(
             arm=_arm("maze", method, score), rung=0, results=[result], status="active"
@@ -1332,6 +1318,21 @@ def test_cross_check_reports_a_non_finite_leaderboard_value():
     row["iqm_k"] = math.nan
     (problem,) = cross_check(rows, report)
     assert "iqm_auc" in problem
+
+
+def test_cross_check_refuses_a_live_format_2_report():
+    s = Scheduler(
+        arms=[a for a in arm_space("rung0") if a.task == "maze"][:4],
+        config=SchedulerConfig(rung_budgets=(1, 3, 9), tie_seed=0),
+        state_dir=None,
+        arm_id_of=_arm_id,
+    )
+    rows, _ = _matching_pair()
+    with pytest.raises(UnsupportedReportFormatError) as e:
+        cross_check(rows, build_report(s))
+    assert str(e.value) == (
+        "report format 2 is not yet supported by sweep-results; see Task 25"
+    )
 
 
 def test_cross_check_requires_the_reports_common_seeds():

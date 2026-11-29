@@ -695,6 +695,7 @@ def test_main_logs_report_to_sweep_level_sink(
     assert sorted(sink.tables) == [
         "arms",
         "duplicates",
+        "duplicates_at_cuts",
         "overall",
         "per_task",
         "stops",
@@ -1306,6 +1307,31 @@ def test_sweep_report_rebuilds_the_report_from_saved_state(
     }
     assert rebuilt["extra"]["stop_reason"] == "rebuilt offline by sweep-report"
     assert (state / "report.md").exists()
+
+
+def test_sweep_report_on_a_state_that_disagrees_with_its_log_writes_the_error(
+    tmp_path: Path, clock: Any, pool_factory: Any
+) -> None:
+    from resetsweep.sweep.main import REPORT_INCONSISTENT_EXIT, report_main
+
+    state = tmp_path / "sweep"
+    assert _run(_env(tmp_path, SWEEP_SMOKE="1"), clock, pool_factory) == 0
+    assert (
+        json.loads((state / "report.json").read_text())["error"] is None
+    )  # stale, good
+    saved = json.loads((state / "scheduler.json").read_text())
+    arm = saved["arms"][0]
+    arm["status"], arm["stop_reason"] = "pruned", "dominated"  # no decision says so
+    (state / "scheduler.json").write_text(json.dumps(saved))
+
+    assert report_main(["--state-dir", str(state)]) == REPORT_INCONSISTENT_EXIT
+
+    rebuilt = json.loads((state / "report.json").read_text())
+    assert "disagree with the decision log" in rebuilt["error"]
+    assert rebuilt["stops"] == "not available: disagrees with the decision log"
+    assert rebuilt["extra"]["stop_reason"] == "rebuilt offline by sweep-report"
+    md = (state / "report.md").read_text()
+    assert md.splitlines()[2].startswith("**error: stopped arms disagree")
 
 
 def test_sweep_report_refuses_a_dir_without_state(tmp_path: Path) -> None:

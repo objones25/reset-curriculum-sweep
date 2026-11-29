@@ -3371,3 +3371,19 @@ def test_no_promotion_with_a_duplicate_class_depends_on_order_or_labels(
     assert logged and all(("|" in x) is renamed for x in logged)  # guard: labels used
     assert states == base_states
     assert decisions == base_decisions
+
+
+def test_arm_id_is_the_id_of_the_arms_runs_on_each_rung_it_entered() -> None:
+    s = _new(None, SMALL_A)
+    for _ in range(50):
+        if s.done():
+            break
+        _step(s, 1000, _by_label({V00_A.label(): 0.9, POINT_A.label(): 0.3}, 0.1))
+    assert s.done()  # guard: the sweep finished, so the anchors entered every rung
+    for rung, budget in enumerate(BUDGETS):
+        assert s.arm_id(UNIFORM_A, rung) == _arm_id(UNIFORM_A, budget)
+    cut = [st.arm for st in s.states() if st.status == "pruned" and st.rung == 0]
+    assert cut  # guard: an arm that stopped at rung 0
+    assert s.arm_id(cut[0], 0) == _arm_id(cut[0], BUDGETS[0])
+    with pytest.raises(ValueError, match="never entered rung 1"):
+        s.arm_id(cut[0], 1)

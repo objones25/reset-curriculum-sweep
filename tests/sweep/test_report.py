@@ -16,15 +16,17 @@ import random
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from result_factory import make_result
 
 from resetsweep.sweep.arms import Arm, arm_space, group_label
-from resetsweep.sweep.decisions import Decision, ReasonClass, StopReason
+from resetsweep.sweep.decisions import Decision, Kind, ReasonClass, StopReason
 from resetsweep.sweep.report import (
+    ReportInconsistencyError,
     WandbReportSink,
+    _tables,  # pyright: ignore[reportPrivateUsage] # the W&B table rows, without a W&B run
     build_report,
     render_markdown,
     write_report,
@@ -50,6 +52,7 @@ TIE_SEED = 7
 METHODS = ("uniform", "point", "ball", "walk")
 DEFAULT_AUC = {"uniform": 0.1, "point": 0.3, "ball": 0.5, "walk": 0.7}
 PS, RD, AC = "pendulum_sparse", "ramp_deceptive", "acrobot_swingup_sparse"
+GroupStateName = Literal["complete", "partial", "halted"]
 
 
 def _arm(task: str, method: str, score: str | None = "random") -> Arm:
@@ -130,25 +133,32 @@ class FakeSource:
 
 
 def _decision(
-    kind: str, group: str, rung: int, reason: ReasonClass, stopped: Iterable[str]
+    kind: Kind,
+    group: str,
+    rung: int,
+    reason: ReasonClass,
+    stopped: Iterable[str],
+    *,
+    duplicates: tuple[tuple[str, ...], ...] = (),
 ) -> Decision:
     return Decision(
-        kind=kind,  # type: ignore[arg-type]
+        kind=kind,
         group=group,
         rung=rung,
         reason=reason,
         stopped=tuple(sorted(stopped)),
+        duplicates=duplicates,
         tie_seed=TIE_SEED,
         n_results=0,
     )
 
 
 def _group_state(
-    group: GroupKey, state: str, rung: int, states: Sequence[ArmState]
+    group: GroupKey, state: GroupStateName, rung: int, states: Sequence[ArmState]
 ) -> GroupState:
     return GroupState(
         group=group,
-        state=state,  # type: ignore[arg-type]
+        state=state,
         rung=rung,
         seeds_ok={
             st.arm.label(): _ok(
@@ -178,11 +188,12 @@ def _source(
     arm_states: list[ArmState] = []
     groups: dict[GroupKey, GroupState] = {}
     log: list[Decision] = []
-    for state, tasks in (
+    plan: list[tuple[GroupStateName, Sequence[str]]] = [
         ("complete", complete),
         ("partial", partial),
         ("halted", halted),
-    ):
+    ]
+    for state, tasks in plan:
         for task in tasks:
             mine: list[ArmState] = []
             pruned: list[str] = []
@@ -213,7 +224,8 @@ def _source(
 
 
 # The all-zero sweep: pendulum_sparse after an all-zero rung 0. Four arms cut at the promotion
-# by `no_evidence`, and walk/random failed at rung 1 (every seed a training failure).
+# by `no_evidence`, and walk/random failed at rung 1 (every seed a training failure). The
+# promotion record holds one duplicate class, of two of the cut arms.
 _CUT_AT_RUNG0 = (
     ("genetic", "random"),
     ("genetic", "rnd"),
@@ -221,6 +233,7 @@ _CUT_AT_RUNG0 = (
     ("walk", "rnd"),
 )
 _n_stopped_arms = len(_CUT_AT_RUNG0) + 1
+_CUT_CLASS = tuple(sorted(_arm(PS, "genetic", s).label() for s in ("random", "rnd")))
 
 
 def _source_after_all_zero_round() -> FakeSource:
@@ -244,7 +257,7 @@ def _source_after_all_zero_round() -> FakeSource:
             states.append(ArmState(arm, 1, results, "promoted"))
     cut = [_arm(PS, m, s).label() for m, s in _CUT_AT_RUNG0]
     log = [
-        _decision("promotion", label, 0, "no_evidence", cut),
+        _decision("promotion", label, 0, "no_evidence", cut, duplicates=(_CUT_CLASS,)),
         _decision("fail", label, 1, "failure", [_arm(PS, "walk").label()]),
     ]
     return FakeSource(states, {group: _group_state(group, "partial", 1, states)}, log)
@@ -407,14 +420,18 @@ def test_an_arm_with_fewer_seeds_than_the_anchor_is_shown_but_not_ranked() -> No
     assert "walk[p_task=0.5]/random" not in {row["config"] for row in r["overall"]}
 
 
-def test_a_short_anchor_gives_no_normalised_score_and_says_why() -> None:
+def test_a_short_anchor_means_the_group_is_not_ranked() -> None:
+    # The reviewer's probe: uniform has 4 of its 5 final seeds; the other arms have all 5.
     r = build_report(_source(complete=[PS], seeds={"uniform": [0.1, 0.1, 0.1, 0.1]}))
     (g,) = r["groups"]
+    assert (g["state"], g["ranked"]) == ("complete", False)
+    assert {a["rank"] for a in g["arms"]} == {None}
     assert {a["normalised"] for a in g["arms"]} == {None}
-    assert g["normalised_reason"] == "uniform has 4 of 5 final seeds"
+    assert len(g["arms"]) == len(METHODS)  # still listed
+    assert g["normalised_reason"] == "anchor uniform has 4/5 seeds"
     assert r["overall"] == []
-    assert g["ranked"] is True  # ranked by raw AUC among arms with the anchor's seeds
-    assert "uniform has 4 of 5 final seeds" in render_markdown(r)
+    text = render_markdown(r)
+    assert f"### {PS} (complete, not ranked: anchor uniform has 4/5 seeds)" in text
 
 
 def test_a_group_whose_best_arm_is_uniform_is_not_normalised() -> None:
@@ -426,27 +443,48 @@ def test_a_group_whose_best_arm_is_uniform_is_not_normalised() -> None:
     assert r["overall"] == []
 
 
-def test_a_group_without_a_live_uniform_ranks_only_full_arms_and_is_not_normalised() -> (
-    None
-):
+def test_a_group_without_a_live_uniform_is_not_ranked() -> None:
     source = _source(complete=[PS], seeds={"walk": [0.9, 0.9, 0.9, 0.9]})
     uniform = _arm(PS, "uniform")
     source.arm_states = [st for st in source.arm_states if st.arm != uniform]
     gs = source.groups[(PS, ())]
     seeds_ok = {k: v for k, v in gs.seeds_ok.items() if k != uniform.label()}
     source.groups[(PS, ())] = replace(gs, seeds_ok=seeds_ok)
-    (g,) = build_report(source)["groups"]
-    assert g["normalised_reason"] == "no live uniform on the final round"
-    assert [(a["method"], a["rank"]) for a in g["arms"]] == [
+    r = build_report(source)
+    (g,) = r["groups"]
+    assert (g["ranked"], g["normalised_reason"]) == (False, "no live anchor uniform")
+    assert {a["rank"] for a in g["arms"]} == {None}
+    assert (
+        f"### {PS} (complete, not ranked: no live anchor uniform)" in render_markdown(r)
+    )
+
+
+def test_exact_ties_share_a_rank_and_are_ordered_by_label() -> None:
+    r = build_report(_source(complete=[PS], seeds={"ball": [0.7] * PLANNED}))
+    assert [(a["method"], a["rank"]) for a in r["groups"][0]["arms"]] == [
         ("ball", 1),
-        ("point", 2),
-        ("walk", None),
+        ("walk", 1),
+        ("point", 3),
+        ("uniform", 4),
     ]
 
 
-def test_ties_in_a_ranked_group_are_ordered_by_label() -> None:
-    r = build_report(_source(complete=[PS], seeds={"ball": [0.7] * PLANNED}))
-    assert [a["method"] for a in r["groups"][0]["arms"]][:2] == ["ball", "walk"]
+def test_a_pruned_finalist_with_every_seed_and_the_best_auc_is_not_ranked() -> None:
+    source = _source(complete=[PS])
+    walk = _arm(PS, "walk")
+    (st,) = [st for st in source.arm_states if st.arm == walk]
+    st.status, st.stop_reason = "pruned", "dominated"
+    gs = source.groups[(PS, ())]
+    seeds_ok = {k: v for k, v in gs.seeds_ok.items() if k != walk.label()}
+    source.groups[(PS, ())] = replace(gs, seeds_ok=seeds_ok)
+    source.log.append(_decision("prune", PS, FINAL, "dominated", [walk.label()]))
+    rows = _rows(build_report(source)["groups"][0])
+    assert (rows["walk"]["seeds_ok"], rows["walk"]["iqm_auc"]) == (
+        5,
+        pytest.approx(0.7),
+    )
+    assert (rows["walk"]["rank"], rows["walk"]["normalised"]) == (None, None)
+    assert (rows["ball"]["rank"], rows["ball"]["normalised"]) == (1, pytest.approx(1.0))
 
 
 def test_seeds_ending_at_zero_success_are_counted() -> None:
@@ -464,14 +502,24 @@ def test_arm_rows_carry_the_arm_id_of_the_ranked_rung() -> None:
     }
 
 
-def test_a_seed_count_that_disagrees_with_the_group_state_is_refused() -> None:
+def test_a_seed_count_that_disagrees_with_the_group_state_is_reported_as_an_error() -> (
+    None
+):
     source = _source(complete=[PS])
     gs = source.groups[(PS, ())]
     source.groups[(PS, ())] = replace(
         gs, seeds_ok={**gs.seeds_ok, _arm(PS, "ball").label(): 4}
     )
-    with pytest.raises(RuntimeError, match="seeds_ok"):
-        build_report(source)
+    r = build_report(source)
+    assert "seeds_ok" in r["error"] and PS in r["error"]
+    assert len(r["groups"][0]["arms"]) == len(METHODS)  # the rest is still built
+    assert render_markdown(r).splitlines()[2].startswith("**error: ")
+
+
+def test_a_consistent_report_has_no_error_and_format_2() -> None:
+    r = build_report(_source(complete=[PS]))
+    assert (r["error"], r["report_format"]) == (None, 2)
+    assert "error" not in render_markdown(r)
 
 
 # --- stops and unranked arms ---------------------------------------------------------------------
@@ -505,18 +553,42 @@ def test_stops_count_final_round_prunes_and_halts_once_each() -> None:
     }
 
 
-def test_a_stopped_arm_without_its_logged_decision_is_refused() -> None:
+STOPS_UNAVAILABLE = "not available: disagrees with the decision log"
+
+
+def test_a_stopped_arm_without_its_logged_decision_is_an_error_and_no_stop_counts() -> (
+    None
+):
     source = _source_after_all_zero_round()
     source.log = source.log[1:]  # drop the promotion that cut four arms
-    with pytest.raises(RuntimeError, match="decision log"):
-        build_report(source)
+    r = build_report(source)
+    assert "decision log" in r["error"] and _CUT_CLASS[0] in r["error"]
+    assert r["stops"] == STOPS_UNAVAILABLE
+    assert len(r["unranked"]) == len(_CUT_AT_RUNG0)  # the rest is still built
+    text = render_markdown(r)
+    assert text.splitlines()[2].startswith("**error: stopped arms disagree")
+    assert STOPS_UNAVAILABLE in text
 
 
-def test_a_stopped_arm_logged_twice_is_refused() -> None:
+def test_a_stopped_arm_logged_twice_is_an_error() -> None:
     source = _source_after_all_zero_round()
     source.log.append(source.log[-1])
-    with pytest.raises(RuntimeError, match="twice"):
-        build_report(source)
+    r = build_report(source)
+    assert "twice" in r["error"] and r["stops"] == STOPS_UNAVAILABLE
+
+
+def test_write_report_writes_an_inconsistent_report_then_raises(tmp_path: Path) -> None:
+    md, js = tmp_path / "report.md", tmp_path / "report.json"
+    write_report(
+        _source(complete=[PS]), md, js, RecordingSink()
+    )  # a previous good report
+    source = _source_after_all_zero_round()
+    source.log = source.log[1:]
+    with pytest.raises(ReportInconsistencyError, match="decision log"):
+        write_report(source, md, js, RecordingSink())
+    written = json.loads(js.read_text())
+    assert "decision log" in written["error"] and written["stops"] == STOPS_UNAVAILABLE
+    assert md.read_text().splitlines()[2].startswith("**error: ")
 
 
 def test_arms_stopped_before_the_final_round_are_listed_as_unranked() -> None:
@@ -552,7 +624,7 @@ def test_the_arm_table_lists_every_arm_with_status_stop_reason_and_seeds() -> No
         2,
     )
     ball = rows[_arm(PS, "ball").label()]
-    assert (ball["status"], ball["rung"], ball["mean_auc"], ball["seeds_ok"]) == (
+    assert (ball["status"], ball["rung"], ball["iqm_auc"], ball["seeds_ok"]) == (
         "promoted",
         1,
         pytest.approx(0.2),
@@ -576,6 +648,31 @@ def test_duplicate_classes_are_listed_per_group_as_arm_labels() -> None:
 
 def test_a_group_with_no_duplicates_has_an_empty_list() -> None:
     assert build_report(_source(complete=[PS]))["groups"][0]["duplicates"] == []
+
+
+def test_a_group_with_an_ok_run_without_a_fingerprint_shows_unknown() -> None:
+    source = _source(complete=[PS], same_training=["ball", "walk"])
+    (st,) = [st for st in source.arm_states if st.arm == _arm(PS, "point")]
+    # RunResult refuses an ok run without a fingerprint; a stored old row could still have one.
+    object.__setattr__(st.results[0], "train_fingerprint", "")
+    assert build_report(source)["groups"][0]["duplicates"] == "unknown"
+
+
+def test_duplicate_classes_at_earlier_cuts_come_from_the_decision_log() -> None:
+    sink = RecordingSink()
+    r = build_report(_source_after_all_zero_round())
+    (g,) = r["groups"]
+    assert g["duplicates_at_cuts"] == [{"rung": 0, "classes": [list(_CUT_CLASS)]}]
+    assert build_report(_source(complete=[PS]))["groups"][0]["duplicates_at_cuts"] == []
+    text = render_markdown(r)
+    assert "| rung | class | arms |" in text
+    assert f"| 0 | 1 | {', '.join(_CUT_CLASS)} |" in text
+    for name, (columns, rows) in _tables(r).items():
+        sink.log_table(name, columns, rows)
+    assert sink.tables["duplicates_at_cuts"] == (
+        ["group", "rung", "class", "arm"],
+        [[PS, 0, 1, label] for label in _CUT_CLASS],
+    )
 
 
 def test_a_group_whose_runs_carry_no_fingerprint_shows_unknown() -> None:
@@ -607,6 +704,7 @@ def _shuffled(source: FakeSource, seed: int) -> FakeSource:
             partial=[AC],
             pruned_in_final=["walk[p_task=0.5]/random"],
             seeds={"ball": [0.1, 0.5, 0.3, 0.9, 0.2], "point": [0.4, 0.4, 0.4, 0.4]},
+            same_training=["ball", "walk", "point"],
         ),
         _source_after_all_zero_round,
     ],
@@ -650,6 +748,51 @@ def test_markdown_states_each_arms_ok_seeds_and_flags_short_ones() -> None:
     assert "| 1 | " + _arm(PS, "point").label() + " |" in text
 
 
+def test_markdown_says_ranks_are_descriptive() -> None:
+    text = render_markdown(build_report(_source(complete=[PS])))
+    assert (
+        "Ranks and normalised scores are descriptive; no test of differences is made at "
+        "5 seeds (spec §8.3)." in text
+    )
+
+
+def test_the_ci_is_left_out_below_three_seeds() -> None:
+    r = build_report(
+        _source(complete=[PS], pruned_in_final=["walk[p_task=0.5]/random"])
+    )
+    rows = _rows(r["groups"][0])
+    assert rows["walk"]["ci"] is None and rows["ball"]["ci"] is not None
+    (line,) = [
+        x
+        for x in render_markdown(r).splitlines()
+        if x.startswith(f"| - | {_arm(PS, 'walk').label()} |")
+    ]
+    assert "| 0.700 | - | 2/5 short |" in line
+
+
+def test_overall_is_split_by_task_count_most_tasks_first() -> None:
+    source = _source(complete=[PS, RD])
+    (st,) = [st for st in source.arm_states if st.arm == _arm(RD, "walk")]
+    st.results = st.results[:4]  # walk is short in RD: it counts in one task only
+    gs = source.groups[(RD, ())]
+    source.groups[(RD, ())] = replace(gs, seeds_ok={**gs.seeds_ok, st.arm.label(): 4})
+    r = build_report(source)
+    # RD's best ranked arm is now ball: ball 1.0 there, 4/6 in PS
+    assert [(o["config"], o["n_tasks"]) for o in r["overall"]] == [
+        ("ball[p_task=0.5]/random", 2),
+        ("point/-", 2),
+        ("uniform/-", 2),
+        ("walk[p_task=0.5]/random", 1),
+    ]
+    text = render_markdown(r)
+    assert "rows with different task counts are not comparable" in text
+    assert (
+        text.index("### In 2 tasks")
+        < text.index("### In 1 task")
+        < text.index("## Groups")
+    )
+
+
 def test_markdown_says_a_partial_group_is_not_ranked() -> None:
     text = render_markdown(build_report(_source(complete=[PS], partial=[RD])))
     assert f"### {RD} (partial: listed, not ranked)" in text
@@ -676,6 +819,7 @@ def test_report_writes_markdown_json_and_tables(tmp_path: Path) -> None:
     assert sorted(sink.tables) == [
         "arms",
         "duplicates",
+        "duplicates_at_cuts",
         "overall",
         "per_task",
         "stops",

@@ -143,8 +143,11 @@ and the volume delete command.
     on all its ok seeds, ok seeds of planned), its duplicate classes, the stops per group,
     method and reason, the arms stopped earlier, and the arm table. Only complete groups are
     ranked, on their final round, and only they count in the overall score; until every group
-    is complete the report says "provisional: n of m groups complete". A smoke run's groups
-    are listed, not ranked.
+    is complete the report says "provisional: n of m groups complete". A complete group
+    whose `uniform` lacks a final seed is listed, not ranked. A smoke run's groups are listed,
+    not ranked. If the saved state contradicts its decision log, the report is still written
+    with an `error` at the top, and `sweep-run` / `sweep-report` exit 7. `sweep-results
+    analyse` does not read this report format (2) yet and says so.
     To rebuild both from the saved state (no W&B, while no `sweep-run` uses the dir):
     `uv run sweep-report --state-dir /workspace/sweep`
   - `sweep_metrics.jsonl`: a local copy of every live sweep metric (also holds `sink_errors`
