@@ -4,7 +4,10 @@ Usage: ``uv run python tests/sweep/fixtures/make_replay_fixture.py``
 
 One in-memory-sized sweep (`sweep_sim.run_sweep`) on the first 2 score settings of 3 of the
 simulated methods (6 arms) and the `pendulum_sparse` controls, `tie_seed=1`, `noise_seed=1`,
-gains (0.0, 0.6, 1.0), with one arm failing every attempt, written to `results.jsonl` and
+gains (0.0, 0.6, 1.0), with one arm failing every attempt, timeouts on 5% of attempts (so
+some rows are same-seed reissues, attempt > 0), and the `arm_dense` anchor `uniform` failing
+every attempt (that dense group halts with `anchor_failed` at the final rung), written to
+`results.jsonl` and
 `scheduler.json` by the scheduler itself, and the rung-0 arms to `arms.json` with the
 scheduler's arm codec. Every input is seeded, so the files are a pure function of the code:
 `test_regenerating_the_fixture_gives_identical_files` regenerates them and compares bytes, so
@@ -41,6 +44,8 @@ ARMS_FILE = "arms.json"
 TIE_SEED = 1
 NOISE_SEED = 1
 GAINS = (0.0, 0.6, 1.0)
+TIMEOUT_RATE = 0.05
+HALTED_GROUP = "arm_dense"
 
 
 def fixture_arms() -> list[Arm]:
@@ -60,8 +65,12 @@ def write_fixture(out_dir: Path) -> None:
     arms = fixture_arms()
     doomed = [a for a in arms if a.method not in PROTECTED_METHODS][-1]
 
+    timeouts = sweep_sim.isolated_failures(TIMEOUT_RATE, NOISE_SEED, kind="timeout")
+
     def fail(arm: Arm, seed: int, attempt: int) -> FailureKind | None:
-        return "training" if arm == doomed else None
+        if arm == doomed or (arm.task == HALTED_GROUP and arm.method == "uniform"):
+            return "training"
+        return timeouts(arm, seed, attempt)
 
     quality, _ = sweep_sim.qualities(arms, seed=NOISE_SEED)
     world = sweep_sim.World(

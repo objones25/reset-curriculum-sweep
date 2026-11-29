@@ -27,8 +27,6 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from sweep_sim import (
     BUDGETS,
     REASON_OF_STOP,
@@ -64,7 +62,6 @@ from resetsweep.sweep.scheduler import (
     _result_from_json,  # pyright: ignore[reportPrivateUsage]
     arm_key,
 )
-from resetsweep.sweep.selection import decision_rng
 from resetsweep.train import FailureKind, RunResult
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "replay_small"
@@ -130,17 +127,52 @@ def _snapshot_of_saved(saved: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _decided_results(s: Scheduler, arm: Arm) -> list[tuple[Any, ...]]:
+    """`arm`'s non-killed results (seed, status, failure_kind, auc) on the slots its decisions
+    read: every slot of every rung below its current one (a rung is finished before anyone
+    leaves it), and on its current rung every slot, except for a pruned arm the `n_ok` slots
+    its prune record compared and for a halted arm none. A result that lands after its arm
+    stopped is ok or `killed` depending on arrival order, so those slots are left out."""
+    label = arm.label()
+    read: int | None = None
+    for d in s.decisions():
+        if label in d.stopped and d.kind == "prune":
+            (read,) = [c.n_ok for c in d.candidates if c.arm == label]
+        elif label in d.stopped and d.kind == "halt":
+            read = 0
+    seeds = s.config.seeds_per_rung
+    rung_now = s.state(arm).rung
+    rows: list[tuple[Any, ...]] = []
+    for rung in range(rung_now + 1):
+        n = read if rung == rung_now and read is not None else seeds[rung]
+        rows += [
+            (r.seed, r.status, r.failure_kind, None if math.isnan(r.auc) else r.auc)
+            for r in s.rung_results(arm, rung)
+            if r.failure_kind != "killed" and r.seed % 1000 - 100 * rung < n
+        ]
+    return sorted(rows, key=repr)
+
+
 def _snapshot_unordered(s: Scheduler) -> dict[str, Any]:
-    """Per arm, keyed by `arm_key` (not by index): (rung, status, stop_reason); the decisions
-    as a sorted list with `n_results` removed, since a resume reorders arrivals and G1 says
-    the decisions themselves must not change; the checkpoints run and the halted groups."""
+    """Per arm, keyed by `arm_key` (not by index): (rung, status, stop_reason) and the results
+    its decisions read (`_decided_results`); the decisions as a sorted list with `n_results`
+    removed, since a resume reorders arrivals and G1 says the decisions themselves must not
+    change; the checkpoints run and the halted groups."""
     decisions = []
     for d in s.decisions():
         row = decision_to_json(d)
         del row["n_results"]
         decisions.append(json.dumps(row, sort_keys=True))
     return {
-        "arms": {arm_key(x.arm): (x.rung, x.status, x.stop_reason) for x in s.states()},
+        "arms": {
+            arm_key(x.arm): (
+                x.rung,
+                x.status,
+                x.stop_reason,
+                _decided_results(s, x.arm),
+            )
+            for x in s.states()
+        },
         "decisions": sorted(decisions),
         "checkpoints": s.checkpoints(),
         "halted": s.halted_groups(),
@@ -243,6 +275,16 @@ def test_replay_of_the_results_reproduces_the_state(tmp_path: Path) -> None:
     assert fresh.done()
     assert _snapshot(fresh) == _snapshot(s)  # in order, n_results included
 
+    # The log alone, whatever the allocation did: issue every pending slot before each line.
+    # This issues jobs the drive never issued (slots of arms stopped before the drive reached
+    # them), which are never reported, so it is never `done()`; here they are all on the final
+    # rung, where no promotion waits for them.
+    greedy = new_scheduler(arms, tie_seed=5)
+    for result, _ in rows:
+        greedy.next_jobs(10**6)
+        greedy.report(result)
+    assert _snapshot(greedy) == _snapshot(s)
+
 
 def _fixture_module() -> ModuleType:
     path = FIXTURE_DIR.parent / "make_replay_fixture.py"
@@ -284,15 +326,19 @@ def test_regenerating_the_fixture_gives_identical_files(tmp_path: Path) -> None:
 # --- resume (G2) -------------------------------------------------------------------------------
 
 
-def _resumed(cut: Path, world: World, in_flight: list[Job]) -> Scheduler:
-    """Load `cut`, check its resubmits are the live jobs that were in flight, and finish it."""
-    loaded = Scheduler.load(cut, arm_id_of=sim_arm_id)
+def _finish(loaded: Scheduler, world: World, in_flight: list[Job]) -> Scheduler:
+    """Check a loaded scheduler hands back the live jobs that were in flight, first and in
+    order, and drive it to the end."""
     expected = [j for j in in_flight if loaded.is_live(j)]
     resubmitted = loaded.next_jobs(len(in_flight))
     # guard: the jobs in flight came back first, in order
     assert resubmitted == expected
     assert drive(loaded, world, in_flight=resubmitted) == []
     return loaded
+
+
+def _resumed(cut: Path, world: World, in_flight: list[Job]) -> Scheduler:
+    return _finish(Scheduler.load(cut, arm_id_of=sim_arm_id), world, in_flight)
 
 
 def _mid_rung(s: Scheduler) -> bool:
@@ -322,56 +368,113 @@ def test_resume_after_a_crash_between_the_two_writes_equals_an_uninterrupted_run
     earlier = (cut / STATE_FILE).read_text(encoding="utf-8")  # after 120 results
     s.report(result_of(world, s, in_flight[0]))  # result 121 is appended and saved ...
     (cut / STATE_FILE).write_text(earlier, encoding="utf-8")  # ... then it is lost
+    assert json.loads(earlier)["n_results"] == 120
 
-    loaded = _resumed(cut, world, in_flight[1:])  # load applies line 121 from the log
+    loaded = Scheduler.load(cut, arm_id_of=sim_arm_id)
+    # `load` applied line 121 from the log and saved: the state now reflects all 121.
+    assert json.loads((cut / STATE_FILE).read_text())["n_results"] == 121
+    _finish(loaded, world, in_flight[1:])
 
-    assert json.loads((cut / STATE_FILE).read_text())["n_results"] >= 121
-    assert (
-        len((cut / RESULTS_FILE).read_text().splitlines())
-        == json.loads((cut / STATE_FILE).read_text())["n_results"]
-    )
     assert _snapshot_unordered(loaded) == _snapshot_unordered(whole)
 
 
-def _halt_after_rung0(seed: int) -> FailFn:
-    """`training` on every attempt from rung 1 on, for the ordinary arms whose draw is below
-    0.5: the group passes rung 0 and storms at rung 1's first checkpoint."""
-
-    def fail(arm: Arm, run_seed: int, attempt: int) -> FailureKind | None:
-        doomed = decision_rng(seed, arm_key(arm)).random() < 0.5
-        late = run_seed % 1000 >= 100
-        return (
-            "training"
-            if late and doomed and arm.method not in PROTECTED_METHODS
-            else None
-        )
-
-    return fail
-
-
-def test_resume_right_after_a_halt_equals_an_uninterrupted_run(tmp_path: Path) -> None:
+def test_resume_right_after_a_halt_of_one_group_finishes_the_others(
+    tmp_path: Path,
+) -> None:
+    """Every ordinary `arm_dense` arm fails every attempt: that group storms at the final
+    rung's first checkpoint while the other groups still have work. Stop right after the
+    halt, with live jobs in flight, and resume."""
     arms = synthetic_arms()
-    world = _world(arms, seed=4, gains=_FAIR_GAINS, fail=_halt_after_rung0(4))
+
+    def fail(arm: Arm, seed: int, attempt: int) -> FailureKind | None:
+        doomed = arm.task == "arm_dense" and arm.method not in PROTECTED_METHODS
+        return "training" if doomed else None
+
+    world = _world(arms, seed=4, gains=_FAIR_GAINS, fail=fail)
     whole = run_sweep(arms, world, tie_seed=6)
     (halt,) = [d for d in whole.decisions() if d.kind == "halt"]
-    # guard: a halt after a promotion, not at the first checkpoint
-    assert halt.rung == 1
+    assert (halt.group, halt.rung) == (
+        "arm_dense",
+        2,
+    )  # guard: one dense group, final rung
+    n_whole = sum(len(x.results) for x in whole.states())
     cut = tmp_path / "cut"
     s = new_scheduler(arms, tie_seed=6, state_dir=cut)
     in_flight = drive(s, world, stop_after=halt.n_results)
 
     assert s.decisions()[-1].kind == "halt"  # guard: stopped right after it
-    assert in_flight  # guard: jobs of halted arms were still out
+    live = [j for j in in_flight if s.is_live(j)]
+    # guard: live jobs are in flight, and more results than those are left to come
+    assert live and n_whole - halt.n_results > len(in_flight)
+    loaded = Scheduler.load(cut, arm_id_of=sim_arm_id)
+    assert not loaded.done()  # guard: the resume has live work, not a finished sweep
+    _finish(loaded, world, in_flight)
+
+    assert _snapshot_unordered(loaded) == _snapshot_unordered(whole)
+
+
+_CHECKPOINT_SEED = 8
+_SIM_GROUP = (SIM_TASK, ())
+
+
+def _final_live(s: Scheduler) -> list[Arm]:
+    return [
+        x.arm
+        for x in s.states()
+        if x.arm.task == SIM_TASK and x.rung == 2 and x.status == "final"
+    ]
+
+
+def test_a_resume_does_not_run_a_finished_checkpoint_again(tmp_path: Path) -> None:
+    """Checkpoint (sim group, rung 2, k=1) sees 3 training failures among 18 arms, under the
+    halt threshold max(3, ceil(0.25 x 18)) = 5. Later checkpoints prune the group to 12, where
+    the same 3 would halt it (max(3, ceil(0.25 x 12)) = 3). A load that forgot which
+    checkpoints ran would run (rung 2, k=1) again on the 12, and halt."""
+    arms = synthetic_arms()
+    seed = _CHECKPOINT_SEED
+    plain = run_sweep(arms, _world(arms, seed=seed, gains=_FAIR_GAINS), tie_seed=seed)
+    leaders = {d.leader for d in plain.decisions() if d.kind == "prune"}
+    survivors = sorted(
+        (
+            a
+            for a in _final_live(plain)
+            if a.method not in PROTECTED_METHODS and a.label() not in leaders
+        ),
+        key=arm_key,
+    )
+    failing = frozenset(survivors[:3])
+
+    def fail(arm: Arm, run_seed: int, attempt: int) -> FailureKind | None:
+        return "training" if arm in failing and run_seed == 200 else None
+
+    world = _world(arms, seed=seed, gains=_FAIR_GAINS, fail=fail)
+    whole = run_sweep(arms, world, tie_seed=seed)
+    assert not whole.halted_groups()
+    cut = tmp_path / "cut"
+    s = new_scheduler(arms, tie_seed=seed, state_dir=cut)
+
+    def pruned_to_12(s: Scheduler) -> bool:
+        return (_SIM_GROUP, 2, 1) in s.checkpoints() and len(_final_live(s)) <= 12
+
+    in_flight = drive(s, world, stop_when=pruned_to_12)
+    live = set(_final_live(s))
+    # guard: the checkpoint ran on 18 arms, and on the 12 live now the same failures halt
+    assert in_flight and len(live) == 12 and failing <= live
+    assert all(
+        any(r.failure_kind == "training" for r in s.rung_results(a, 2)) for a in failing
+    )
     loaded = _resumed(cut, world, in_flight)
+
+    assert not loaded.halted_groups()
     assert _snapshot_unordered(loaded) == _snapshot_unordered(whole)
 
 
 @pytest.mark.parametrize("seed", range(3))
-def test_resume_through_load_at_random_points_equals_an_uninterrupted_run(
+def test_resume_through_load_equals_an_uninterrupted_run(
     tmp_path: Path, seed: int
 ) -> None:
-    """Three stops at seeded random points, each with a save, a load and a different arrival
-    order after it; failures of every evidence path on."""
+    """Spec 4.11 G2. Three stops at seeded random points, each with a save, a load and a
+    different arrival order after it; training failures and timeouts on."""
     arms = synthetic_arms()
     fail = _either(isolated_failures(0.03, seed), _timeouts(0.05, seed + 100))
     world = _world(arms, seed=seed, gains=_FAIR_GAINS, fail=fail)
@@ -443,35 +546,62 @@ def _check_log_complete(s: Scheduler) -> None:
                 assert all((group, rung, k) in checkpoints for k in ks), (group, rung)
 
 
-@given(
-    st.integers(0, 10_000),
-    st.integers(0, 10_000),
-    st.sampled_from(["none", "isolated", "doomed", "storm", "infra"]),
-)
-@settings(max_examples=25, deadline=None, derandomize=True)
+def _results(s: Scheduler) -> list[RunResult]:
+    return [r for x in s.states() for r in x.results]
+
+
+def _retried_ok(s: Scheduler) -> bool:
+    """A training failure on some seed, then an ok result on that seed + 1000."""
+    failed = {(r.arm_id, r.seed) for r in _results(s) if r.failure_kind == "training"}
+    return any(
+        r.status == "ok" and (r.arm_id, r.seed - 1000) in failed for r in _results(s)
+    )
+
+
+def _reissued_ok(s: Scheduler) -> bool:
+    """A timeout on some seed, then an ok result on the same seed (ruling R-B)."""
+    timed_out = {(r.arm_id, r.seed) for r in _results(s) if r.failure_kind == "timeout"}
+    return any(
+        r.status == "ok" and (r.arm_id, r.seed) in timed_out for r in _results(s)
+    )
+
+
+_FAILURE_MODES = ("none", "isolated", "doomed", "storm", "infra")
+
+
+@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("failures", _FAILURE_MODES)
 def test_every_stopped_arm_has_exactly_one_logged_reason(
-    tie_seed: int, noise_seed: int, failures: str
+    failures: str, seed: int
 ) -> None:
+    """G3 over 5 failure modes x 5 pinned seeds (tie seed = noise seed = arrival seed). Each
+    mode has a guard that its path was taken in that sweep; the seeds were checked to satisfy
+    every guard (seeds 0-9 all do)."""
     arms = synthetic_arms()
     doomed = next(a for a in arms if a.method == "walk")
     fails: dict[str, FailFn] = {
         "none": lambda a, s, n: None,
-        "isolated": isolated_failures(0.05, noise_seed),
+        "isolated": isolated_failures(0.05, seed),
         "doomed": lambda a, s, n: "training" if a == doomed else None,
-        "storm": failure_storm(0.4, noise_seed, arms),
-        "infra": _timeouts(0.1, noise_seed),
+        "storm": failure_storm(0.4, seed, arms),
+        "infra": _timeouts(0.1, seed),
     }
-    world = _world(arms, seed=noise_seed, gains=_ZERO_FIRST, fail=fails[failures])
-    s = run_sweep(arms, world, tie_seed=tie_seed, arrival_seed=noise_seed)
+    world = _world(arms, seed=seed, gains=_ZERO_FIRST, fail=fails[failures])
+    s = run_sweep(arms, world, tie_seed=seed, arrival_seed=seed)
 
     _check_log_complete(s)
-    if failures == "storm":
-        assert any(d.kind == "halt" for d in s.decisions())  # guard: the storm halted
-    if failures == "doomed":
-        assert s.state(doomed).stop_reason == "failure"  # guard: the failure path ran
-    if failures == "none":
-        # guard: a checkpoint pruned
-        assert any(d.kind == "prune" for d in s.decisions())
+    guard = {
+        "none": lambda: any(
+            d.kind == "prune" for d in s.decisions()
+        ),  # a checkpoint pruned
+        "isolated": lambda: _retried_ok(s),  # a training failure, then an ok retry
+        "doomed": lambda: s.state(doomed).stop_reason == "failure",  # the failure path
+        "storm": lambda: any(
+            d.kind == "halt" for d in s.decisions()
+        ),  # the storm halted
+        "infra": lambda: _reissued_ok(s),  # a timeout, then an ok reissue on its seed
+    }[failures]
+    assert guard()
 
 
 # --- all-zero rungs, the budget (G4) ------------------------------------------------------------
@@ -571,18 +701,32 @@ def test_a_quota_too_small_for_coverage_records_what_it_left_out() -> None:
 # --- fairness simulation (spec 4.10) -----------------------------------------------------------
 
 
-def test_a_methods_chance_of_the_final_round_does_not_depend_on_its_position() -> None:
-    # 150 sweeps per order; X (a sweep's share) has sd <= _SD_SHARE_MAX = 0.21, asserted below.
-    # SE of the share over 150 sweeps <= 0.21 / sqrt(150) = 0.0171, so 0.10 is 5.8 SE: a fair
-    # scheduler fails one of the 8 comparisons with probability under 8 x 1e-8.
+def _check_position(n: int, gains: tuple[float, float, float]) -> None:
     arms = synthetic_arms()
-    forward = _shares(arms, 150, gains=_FAIR_GAINS)
-    reverse = _shares(arms[::-1], 150, gains=_FAIR_GAINS)
+    forward = _shares(arms, n, gains=gains)
+    reverse = _shares(arms[::-1], n, gains=gains)
     for shares, sds, _, _ in (forward, reverse):
-        assert max(sds.values()) < _SD_SHARE_MAX  # guard: the arithmetic above holds
+        assert max(sds.values()) < _SD_SHARE_MAX  # guard: the arithmetic holds
         assert all(abs(v - 0.25) < 0.10 for v in shares.values()), shares
     # G1 exactly: the same seeds give the same finalists, whatever the list order.
     assert forward[3] == reverse[3]
+
+
+def test_a_methods_chance_of_the_final_round_does_not_depend_on_its_position() -> None:
+    # 150 sweeps per order; X (a sweep's share) has sd <= _SD_SHARE_MAX = 0.21, asserted.
+    # SE of the share over 150 sweeps <= 0.21 / sqrt(150) = 0.0171, so 0.10 is 5.8 SE: a fair
+    # scheduler fails one of the 8 comparisons with probability under 8 x 1e-8.
+    _check_position(150, _FAIR_GAINS)
+
+
+def test_a_methods_chance_of_the_final_round_does_not_depend_on_its_position_in_a_draw() -> (
+    None
+):
+    # Rung 0 all zero, so its cut is the stratified draw, where a position bias acts directly
+    # (a tie-break by list index gives the first-listed method 0.65 of the finalists here).
+    # 80 sweeps per order: SE <= 0.21 / sqrt(80) = 0.0235, so 0.10 is 4.3 SE (two-sided
+    # p = 2e-5 each, under 2e-4 over the 8 comparisons).
+    _check_position(80, _ZERO_FIRST)
 
 
 def test_renaming_methods_leaves_each_methods_share_of_finalists_unchanged() -> None:
