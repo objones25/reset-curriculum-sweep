@@ -160,8 +160,9 @@ class VisitedCount(SlotBuffer):
         if self._path_distance is not None:
             diag["across_wall_neighbour_share"] = self._across_share
         if self._step_model is not None:
-            wall_ms = self._step_model.extra_metrics()["wall_ms_per_update"]
-            diag["side/wall_ms_per_update"] = wall_ms
+            side = self._step_model.extra_metrics()
+            diag["side/wall_ms_per_update"] = side["wall_ms_per_update"]
+            diag["side/loss"] = side["loss"]  # NaN until the first observe_transitions
         return diag
 
     def _after_promotion(self) -> None:

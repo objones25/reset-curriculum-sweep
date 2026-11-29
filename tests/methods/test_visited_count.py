@@ -428,3 +428,23 @@ def test_rejects_score_capacity_other_than_ic_capacity(make_ctx: MakeCtx) -> Non
 def test_rejects_unknown_count_rule(make_ctx: MakeCtx) -> None:
     with pytest.raises(ValueError, match="count"):
         _build(make_ctx, capacity=8, num_envs=4, count="hash")
+
+
+def _train_step_model_once(method: VisitedCount, *, ic_capacity: int = 32) -> None:
+    """Two consecutive visited states per env, then an update: one `observe_transitions`."""
+    torch.manual_seed(0)
+    n = method.ctx.num_envs
+    _offer(method, torch.rand(n, 1), torch.zeros(n, 1))
+    _offer(method, torch.rand(n, 1), torch.zeros(n, 1))
+    method.update(0, _stats(ic_capacity))
+
+
+def test_embedding_rule_reports_the_step_distance_loss(make_ctx):
+    m, _ = _build(
+        make_ctx, capacity=32, num_envs=4, count="embedding"
+    )  # the file's builder (test_visited_count.py:35)
+    assert math.isnan(m.diagnostics()["side/loss"])
+    _train_step_model_once(
+        m
+    )  # offer two consecutive visited states per env with the file's _offer, then update
+    assert math.isfinite(m.diagnostics()["side/loss"])

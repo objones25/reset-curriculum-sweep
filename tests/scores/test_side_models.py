@@ -1,8 +1,12 @@
+import math
+
 import pytest
 import torch
+from torch import Tensor, nn
 
 from resetsweep.scores import SCORES
 from resetsweep.scores.side_models import RND, StepDistance, SuccessClassifier, band_lp
+from resetsweep.types import RolloutStats
 
 CAP = 40
 
@@ -22,8 +26,47 @@ def _auc(pos: torch.Tensor, neg: torch.Tensor) -> float:
     return (pos[:, None] > neg[None, :]).float().mean().item()
 
 
-def _classifier(**kw: object) -> SuccessClassifier:
-    return SuccessClassifier(capacity=CAP, device="cpu", **kw)  # type: ignore[arg-type]
+def _classifier(*, capacity: int = CAP, **kw: object) -> SuccessClassifier:
+    return SuccessClassifier(capacity=capacity, device="cpu", **kw)  # type: ignore[arg-type]
+
+
+def _rnd(*, capacity: int = CAP, **kw: object) -> RND:
+    return RND(capacity=capacity, device="cpu", **kw)  # type: ignore[arg-type]
+
+
+FEATS = torch.randn(64, 5, generator=torch.Generator().manual_seed(1))
+
+
+def _stats(n: int, *, features: Tensor | None = None) -> RolloutStats:
+    """One rollout row that starts from every IC `0..n-1`, with `(n, 5)` start features."""
+    if features is None:
+        features = torch.randn(n, 5, generator=torch.Generator().manual_seed(2))
+    zeros = torch.zeros(1, n)
+    return RolloutStats(
+        ic_ids=torch.arange(n).unsqueeze(0),
+        adv=zeros,
+        returns=zeros,
+        values=zeros,
+        start_obs=torch.zeros(n, 1),
+        critic=lambda obs: obs[:, 0],
+        start_features=features,
+    )
+
+
+def _first_layer(model: SuccessClassifier | RND) -> nn.Module:
+    net = model._net if isinstance(model, SuccessClassifier) else model._predictor  # pyright: ignore[reportPrivateUsage] # the test spies on the network input
+    assert net is not None
+    return net[0]
+
+
+def _spy_first_layer(model: SuccessClassifier | RND, seen: list[Tensor]) -> None:
+    """Append every input of the model's (trained) first layer to `seen`."""
+
+    def hook(module: nn.Module, args: tuple[Tensor, ...]) -> None:
+        del module
+        seen.append(args[0].detach().clone())
+
+    _first_layer(model).register_forward_pre_hook(hook)
 
 
 @pytest.fixture(autouse=True)
@@ -137,7 +180,7 @@ def test_side_models_report_wall_ms(make_stats, make_outcomes) -> None:
     clf = _classifier(steps_per_update=5)
     rnd = RND(capacity=CAP, device="cpu", steps_per_update=5)
     sd = StepDistance(capacity=CAP, device="cpu", steps_per_update=5)
-    assert clf.extra_metrics() == {"wall_ms_per_update": 0.0}
+    assert clf.extra_metrics()["wall_ms_per_update"] == 0.0
     clf.record(make_outcomes([(0, True, 1.0)]))
     stats = make_stats(ic_ids=[[0]], start_features=_clusters())
     clf.observe_rollout(stats)
@@ -145,3 +188,138 @@ def test_side_models_report_wall_ms(make_stats, make_outcomes) -> None:
     sd.observe_transitions(_clusters()[:-1], _clusters()[1:])
     for model in (clf, rnd, sd):
         assert model.extra_metrics()["wall_ms_per_update"] > 0.0
+
+
+# --- task 18: lasting trust, standardised features, logged loss (spec 5.6) ----------------
+
+
+def test_classifier_trust_survives_forgetting_every_ic(make_outcomes):
+    s = _classifier(capacity=8)
+    s.record(make_outcomes(ic_ids=[0], success=[True]))
+    s.observe_rollout(_stats(8))
+    s.forget(torch.arange(8))
+    assert bool(s.values(torch.arange(8))[1].all())
+
+
+def test_classifier_is_untrusted_before_any_success(make_outcomes):
+    s = _classifier(capacity=8)
+    s.record(make_outcomes(ic_ids=[0], success=[False]))
+    s.observe_rollout(_stats(8))
+    assert not bool(s.values(torch.arange(8))[1].any())
+
+
+@pytest.mark.parametrize("make", [_classifier, _rnd])
+def test_side_models_see_standardised_features(make):
+    s = make(capacity=64)
+    seen = []
+    feats = 1000.0 + 500.0 * torch.randn(
+        64, 5, generator=torch.Generator().manual_seed(0)
+    )
+    for _ in range(3):
+        s.observe_rollout(_stats(64, features=feats))
+    _spy_first_layer(s, seen)
+    s.observe_rollout(_stats(64, features=feats))
+    x = seen[-1]
+    assert x.mean().abs() < 0.1 and 0.8 < x.std() < 1.2
+
+
+@pytest.mark.parametrize("make", [_classifier, _rnd])
+def test_standardisation_includes_the_current_batch(make) -> None:
+    # Timing choice: the running stats are updated with this rollout's features first, then
+    # they standardise it, so even the very first rollout trains on standardised input.
+    s = make(capacity=64, steps_per_update=1)
+    feats = 1000.0 + 500.0 * torch.randn(
+        64, 5, generator=torch.Generator().manual_seed(0)
+    )
+    s.observe_rollout(_stats(64, features=torch.randn(64, 5)))  # builds the net
+    seen: list[Tensor] = []
+    _spy_first_layer(s, seen)
+    s.observe_rollout(_stats(64, features=feats))
+    # Stats over both batches: the shifted batch's columns sit near +1 standard deviation,
+    # far from the ~1000 / ~(1000 / 500) they would show with the stats from before it.
+    x = seen[-1]
+    assert 0.5 < x.mean().item() < 1.5
+    assert x.abs().max().item() < 5.0
+
+
+@pytest.mark.parametrize("make", [_classifier, _rnd])
+def test_a_constant_feature_column_standardises_to_zero(make) -> None:
+    s = make(capacity=64, steps_per_update=2)
+    gen = torch.Generator().manual_seed(3)
+    seen: list[Tensor] = []
+    for i in range(3):
+        feats = torch.randn(64, 5, generator=gen)
+        feats[:, 2] = 1000.1  # constant across every rollout: zero variance
+        s.observe_rollout(_stats(64, features=feats))
+        if i == 0:
+            _spy_first_layer(s, seen)
+    x = seen[-1]
+    assert torch.isfinite(x).all()
+    assert x[:, 2].abs().max().item() == 0.0
+    lp, _ = s.values(torch.arange(64))
+    assert torch.isfinite(lp).all()
+
+
+@pytest.mark.parametrize("make", [_classifier, _rnd])
+def test_scoring_does_not_update_the_feature_stats(make, make_outcomes) -> None:
+    # Only rollout features move the running stats: `values` / `success_prob` (the scoring,
+    # eval-like path) must leave them alone. Twin models, one scored between rollouts.
+    gen = torch.Generator().manual_seed(4)
+    batches = [3.0 * i + torch.randn(64, 5, generator=gen) for i in range(3)]
+    inputs: list[list[Tensor]] = []
+    for score_between in (False, True):
+        torch.manual_seed(0)
+        s = make(capacity=64, steps_per_update=1)
+        s.record(make_outcomes(ic_ids=[0], success=[True]))
+        seen: list[Tensor] = []
+        for i, feats in enumerate(batches):
+            s.observe_rollout(_stats(64, features=feats))
+            if i == 0:
+                _spy_first_layer(s, seen)
+            if score_between:
+                n_seen = len(seen)
+                for _ in range(5):
+                    s.values(torch.arange(64))
+                del seen[n_seen:]  # keep the training inputs only
+        inputs.append(seen)
+    assert len(inputs[0]) == len(inputs[1]) > 0
+    for a, b in zip(inputs[0], inputs[1], strict=True):
+        assert torch.equal(a, b)
+
+
+def test_rnd_loss_is_logged_and_falls_on_fixed_features():
+    s = _rnd(capacity=64)
+    losses = []
+    for _ in range(5):
+        s.observe_rollout(_stats(64, features=FEATS))
+        losses.append(s.extra_metrics()["loss"])
+    assert all(math.isfinite(x) for x in losses) and losses[-1] < losses[0]
+
+
+def test_classifier_loss_is_logged(make_outcomes) -> None:
+    s = _classifier(capacity=8)
+    assert math.isnan(s.extra_metrics()["loss"])
+    s.record(make_outcomes(ic_ids=[0, 1], success=[True, False]))
+    assert math.isnan(s.extra_metrics()["loss"])  # recording is not training
+    s.observe_rollout(_stats(8))
+    loss = s.extra_metrics()["loss"]
+    assert math.isfinite(loss) and loss > 0.0
+
+
+def test_rnd_loss_is_nan_before_training() -> None:
+    assert math.isnan(_rnd().extra_metrics()["loss"])
+
+
+def test_step_distance_loss_is_logged_and_falls_on_fixed_pairs():  # review 1 coverage gap 1
+    # the encoder's init and the push-apart randperm (StepDistance.observe_transitions) use torch's global RNG
+    torch.manual_seed(0)
+    m = SCORES.construct("step_distance", capacity=8, device="cpu")
+    assert isinstance(m, StepDistance)  # for the type checker
+    losses = []
+    assert math.isnan(m.extra_metrics()["loss"])
+    a = torch.randn(64, 5, generator=torch.Generator().manual_seed(0))
+    b = a + 0.01
+    for _ in range(5):
+        m.observe_transitions(a, b)
+        losses.append(m.extra_metrics()["loss"])
+    assert all(math.isfinite(x) for x in losses) and losses[-1] < losses[0]

@@ -2,22 +2,28 @@
 
 Every side model owns its network and Adam optimiser and trains a fixed `steps_per_update`
 gradient steps per update, entirely on device tensors (no per-step host sync). The wall
-time of the last update is reported by `extra_metrics()["wall_ms_per_update"]`. The caller
-must pass features that are already scaled to a sensible range (for example standardised),
-and every model builds its networks on the first call that shows the feature width, using
-torch's global RNG, so seed torch before constructing for reproducible runs.
+time of the last update is reported by `extra_metrics()["wall_ms_per_update"]` and the loss
+of its last gradient step by `extra_metrics()["loss"]` (NaN before the first step), both read
+once per update after the timer's device sync. Every model builds its networks on the first
+call that shows the feature width, using torch's global RNG, so seed torch before
+constructing for reproducible runs.
 
 `SuccessClassifier` and `RND` read `RolloutStats.start_features`, shape `(capacity, f)`, row
-`i` the features of IC `i`'s start state, valid for every IC. `StepDistance` is not a
-per-IC score: it exposes `embed` for `visited_count`'s near / not-near test and is trained
-by `observe_transitions`.
+`i` the features of IC `i`'s start state, valid for every IC, raw (train.py passes the task's
+`state_features` unscaled). Each model standardises them with its own `RunningNorm`, updated
+from rollout features only (`observe_rollout`), never by scoring; a feature column whose
+spread is below `_STD_REL_MIN` of its magnitude is treated as constant and maps to 0.
+`StepDistance` is not a per-IC score: it exposes `embed` for `visited_count`'s near / not-near
+test and is trained by `observe_transitions`; `visited_count` standardises its inputs.
 """
 
+import math
 import time
 
 import torch
 from torch import Tensor, nn
 
+from resetsweep.ppo.normalizer import RunningNorm
 from resetsweep.scores.base import (
     RANK_BETA_DEFAULT,
     SCORES,
@@ -39,6 +45,12 @@ def band_lp(p: Tensor, band: tuple[float, float]) -> Tensor:
     lo, hi = band
     dist = (lo - p).clamp(min=0.0) + (p - hi).clamp(min=0.0)
     return (1.0 - dist / max(lo, 1.0 - hi)).clamp(min=0.0)
+
+
+# A column whose standard deviation is below this share of its magnitude (at least 1) is
+# constant up to float32 rounding (relative precision ~6e-8): it standardises to 0, not to
+# rounding noise divided by a near-zero spread.
+_STD_REL_MIN = 1e-5
 
 
 def _mlp(width_in: int, hidden: int, width_out: int) -> nn.Sequential:
@@ -78,10 +90,12 @@ class _SideModel(BaseScore):
         self._lr = lr
         self._steps = steps_per_update
         self._wall_ms = 0.0
+        self._loss = math.nan
         self._width: int | None = None
+        self._norm: RunningNorm | None = None
 
     def extra_metrics(self) -> dict[str, float]:
-        return {"wall_ms_per_update": self._wall_ms}
+        return {"wall_ms_per_update": self._wall_ms, "loss": self._loss}
 
     def _sync(self) -> None:
         if torch.device(self._device).type == "cuda":
@@ -91,10 +105,13 @@ class _SideModel(BaseScore):
         self._sync()
         return time.perf_counter()
 
-    def _stop_timer(self, start: float) -> None:
+    def _stop_timer(self, start: float, loss: Tensor) -> None:
         # Sync only here, at the measurement point, so training itself never blocks the host.
+        # `loss` (the last gradient step's) is read after that sync: the device is idle, so
+        # the read waits on no work.
         self._sync()
         self._wall_ms = (time.perf_counter() - start) * 1000.0
+        self._loss = float(loss.detach())
 
     def _check_width(self, features: Tensor) -> None:
         if features.ndim != 2:
@@ -114,7 +131,16 @@ class _SideModel(BaseScore):
                 f"start_features needs one row per IC ({self._capacity}), "
                 f"got {features.shape[0]}"
             )
-        return features.to(self._device, torch.float32)
+        features = features.to(self._device, torch.float32)
+        if self._norm is None:
+            self._norm = RunningNorm((features.shape[1],)).to(self._device)
+        # Update first, then standardise: this rollout's features are scaled by stats that
+        # include them, so the first rollout trains on standardised input too.
+        self._norm.update(features)
+        std = self._norm.var.sqrt()
+        constant = std <= _STD_REL_MIN * self._norm.mean.abs().clamp(min=1.0)
+        z = (features - self._norm.mean) / torch.where(constant, 1.0, std)
+        return torch.where(constant, 0.0, z)
 
     def _present(self, ic_ids: Tensor) -> Tensor:
         """`(capacity,)` bool: which ICs appear in the rollout. `-1` is ignored."""
@@ -142,7 +168,8 @@ class SuccessClassifier(_SideModel):
     over the ICs that have at least one recorded outcome. `observe_rollout` stores the
     features and runs `steps_per_update` full-batch Adam steps. Until any success has been
     recorded every IC is untrusted (so lp is flat 0); afterwards every IC is trusted, since
-    the classifier can score any feature row.
+    the classifier can score any feature row. Trust lasts: `forget` clears the replaced ICs'
+    outcomes but not the flag (spec 5.6).
     """
 
     def __init__(
@@ -173,9 +200,13 @@ class SuccessClassifier(_SideModel):
         self._net: nn.Sequential | None = None
         self._opt: torch.optim.Adam | None = None
         self._features = torch.zeros(capacity, 0, device=device)
+        # Set at the first recorded success and never cleared; a device tensor, so `record`
+        # never syncs with the host.
+        self._ever_success = torch.zeros((), dtype=torch.bool, device=device)
 
     def record(self, outcomes: Outcomes) -> None:
         self._table.record(outcomes)
+        self._ever_success |= self._table.ever_succeeded(self._all_ids).any()
 
     def forget(self, ic_ids: Tensor) -> None:
         self._table.forget(ic_ids)
@@ -202,7 +233,7 @@ class SuccessClassifier(_SideModel):
             self._opt.zero_grad()
             loss.backward()
             self._opt.step()
-        self._stop_timer(start)
+        self._stop_timer(start, loss)  # pyright: ignore[reportPossiblyUnboundVariable] # steps_per_update > 0, checked in __init__
 
     def success_prob(self, ic_ids: Tensor) -> Tensor:
         """Predicted success probability from the features stored at the last rollout."""
@@ -217,8 +248,7 @@ class SuccessClassifier(_SideModel):
         if self._net is None:
             zeros = torch.zeros(ic_ids.shape, device=self._device)
             return zeros, torch.zeros_like(zeros, dtype=torch.bool)
-        any_success = self._table.ever_succeeded(self._all_ids).any()
-        trusted = any_success.expand(ic_ids.shape)
+        trusted = self._ever_success.expand(ic_ids.shape)
         lp = band_lp(self.success_prob(ic_ids), self._band)
         return median_fill(lp, trusted), trusted
 
@@ -299,7 +329,7 @@ class RND(_SideModel):
             self._opt.zero_grad()
             loss.backward()
             self._opt.step()
-        self._stop_timer(start)
+        self._stop_timer(start, loss)  # pyright: ignore[reportPossiblyUnboundVariable] # steps_per_update > 0, checked in __init__
 
     def values(self, ic_ids: Tensor) -> tuple[Tensor, Tensor]:
         self._check_ids(ic_ids)
@@ -404,4 +434,4 @@ class StepDistance(_SideModel):
             self._opt.zero_grad()
             loss.backward()
             self._opt.step()
-        self._stop_timer(start)
+        self._stop_timer(start, loss)  # pyright: ignore[reportPossiblyUnboundVariable] # steps_per_update > 0, checked in __init__

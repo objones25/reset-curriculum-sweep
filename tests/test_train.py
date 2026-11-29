@@ -17,6 +17,7 @@ from resetsweep.methods.uniform import Uniform
 from resetsweep.ppo.networks import ActorCritic
 from resetsweep.ppo.normalizer import RunningNorm
 from resetsweep.ppo.update import PPOConfig
+from resetsweep.scores.side_models import SuccessClassifier
 from resetsweep.sim.env import VecEnv
 from resetsweep.tasks.base import TASKS, Task
 from resetsweep.train import (
@@ -494,6 +495,37 @@ def test_run_logs_side_model_cost() -> None:
     run(spec, sink)
 
     assert "side/wall_ms_per_update" in sink.logged_keys()
+    assert "side/loss" in sink.logged_keys()
+
+
+def test_the_side_model_loss_does_not_change_the_fingerprint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Task 18: `side/loss` is logged every iteration (NaN until the first training step)
+    # but the fingerprint hashes only FINGERPRINT_KEYS, so dropping it changes nothing.
+    def fingerprinted() -> tuple[train.RunResult, _Recorder]:
+        torch.manual_seed(0)
+        sink = _Recorder()
+        spec = _spec(
+            method="walk",
+            method_kw={"R": 2},
+            score="success_classifier",
+            step_budget=_FP_BUDGET,
+        )
+        return run(spec, sink), sink
+
+    with_loss, sink = fingerprinted()
+    assert "side/loss" in sink.last_iteration_row()  # guard: it was logged
+    original = SuccessClassifier.extra_metrics
+
+    def without_loss(self: SuccessClassifier) -> dict[str, float]:
+        return {k: v for k, v in original(self).items() if k != "loss"}
+
+    monkeypatch.setattr(SuccessClassifier, "extra_metrics", without_loss)
+    without, bare = fingerprinted()
+    assert "side/loss" not in bare.last_iteration_row()
+
+    assert with_loss.train_fingerprint == without.train_fingerprint
 
 
 def test_reached_success_ignores_rewards_from_curriculum_starts(
