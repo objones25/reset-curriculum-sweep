@@ -20,7 +20,14 @@ from typing import Any, Final
 from resetsweep.launch.env_file import MissingSecret, load_secrets
 from resetsweep.results.analysis import DUPLICATE, FINGERPRINT_UNKNOWN
 from resetsweep.results.dashboard.datasets import export_datasets, store_batch
-from resetsweep.results.questions import analyse, require_current
+from resetsweep.results.questions import (
+    ANALYSIS_META,
+    CROSS_CHECK_MISMATCH,
+    CROSS_CHECK_NOT_COMPARABLE,
+    CROSS_CHECK_NOTHING_COMPARED,
+    analyse,
+    require_current,
+)
 from resetsweep.results.report_tables import REPORT_TABLES, fill_markers, marker_names
 from resetsweep.results.state_source import apply_state, load_state
 from resetsweep.results.store import (
@@ -196,14 +203,28 @@ def _analyse(args: argparse.Namespace) -> int:
         names = analyse(conn, report=report)
         _log.info("analysed: %d result tables", len(names))
         tables = read_result_tables(conn)
-        mismatches = tables.get("cross_check", [])
     print(_duplicate_line(tables["duplicate_training"]))
-    if mismatches:
-        print("res_cross_check: the sweep's own report disagrees with the analysis:")
-        for row in mismatches:
-            print(f"  {row['problem']}")
-        return 1
-    return 0
+    (meta,) = tables[ANALYSIS_META]
+    header = _CROSS_CHECK_HEADERS.get(meta["cross_check"])
+    if header is None:
+        return 0
+    print(f"res_cross_check: {header}")
+    for row in tables["cross_check"]:
+        print(f"  {row['problem']}")
+    return 1
+
+
+# What `analyse` prints for each cross-check status that blocks publishing.
+_CROSS_CHECK_HEADERS: Final = {
+    CROSS_CHECK_MISMATCH: "the sweep's own report disagrees with the analysis:",
+    CROSS_CHECK_NOT_COMPARABLE: (
+        "the sweep's own report cannot be compared with this analysis:"
+    ),
+    CROSS_CHECK_NOTHING_COMPARED: (
+        "no arm was compared: the sweep's own report and the leaderboards share no arm, "
+        "so the report confirms nothing."
+    ),
+}
 
 
 def _duplicate_line(rows: Sequence[Mapping[str, Any]]) -> str:

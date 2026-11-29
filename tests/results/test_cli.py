@@ -131,9 +131,20 @@ def test_cli_analyse_prints_the_duplicate_training_count(
     assert "fingerprint unknown for " in out and " ok runs" in out
 
 
-def test_cli_analyse_exits_1_and_prints_a_cross_check_mismatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+# A format-2 report (`sweep.report.build_report`) with no group: every leaderboard group of
+# the ingested runs is a mismatch.
+_EMPTY_REPORT: dict[str, Any] = {
+    "report_format": 2,
+    "error": None,
+    "seed_policy": "all_ok_seeds",
+    "final_rung": 2,
+    "groups": [],
+}
+
+
+def _analyse_with_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: dict[str, Any]
+) -> int:
     from resetsweep.results.state_source import SweepState
 
     db = tmp_path / "s.sqlite"
@@ -146,14 +157,34 @@ def test_cli_analyse_exits_1_and_prints_a_cross_check_mismatch(
         arm_status={},
         run_status={},
         code_commit=None,
-        report={"rank_rung": 2, "groups": []},
+        report=report,
         arm_label={},
     )
     monkeypatch.setattr(cli, "load_state", lambda d: state)
     (tmp_path / "st").mkdir()
-    code = cli.main(["analyse", "--db", str(db), "--state-dir", str(tmp_path / "st")])
-    assert code == 1
-    assert "cross_check" in capsys.readouterr().out
+    return cli.main(["analyse", "--db", str(db), "--state-dir", str(tmp_path / "st")])
+
+
+def test_cli_analyse_exits_1_and_prints_a_cross_check_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _analyse_with_report(tmp_path, monkeypatch, _EMPTY_REPORT) == 1
+    out = capsys.readouterr().out
+    assert "res_cross_check: the sweep's own report disagrees with the analysis:" in out
+    assert "is in the leaderboard but not in the report" in out
+
+
+def test_cli_analyse_says_a_format_1_report_is_not_comparable_not_a_disagreement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report: dict[str, Any] = {"rank_rung": 2, "groups": []}
+    assert _analyse_with_report(tmp_path, monkeypatch, report) == 1
+    out = capsys.readouterr().out
+    assert (
+        "res_cross_check: the sweep's own report cannot be compared with this analysis:\n"
+        "  not comparable: the report has no seed_policy (written before 2026-11-28)\n"
+    ) in out
+    assert "disagrees" not in out
 
 
 def _mark_authoritative(db: Path) -> None:
@@ -339,7 +370,7 @@ def test_a_cross_check_mismatch_blocks_the_read_commands(
     db = tmp_path / "s.sqlite"
     assert cli.main(["ingest", "--db", str(db)]) == 0
     with closing(connect(db)) as conn:  # an analysis the sweep's own report contradicts
-        analyse(conn, report={"rank_rung": 2, "groups": []})
+        analyse(conn, report=_EMPTY_REPORT)
         n = len(read_result_tables(conn)["cross_check"])
     assert n >= 1
     capsys.readouterr()

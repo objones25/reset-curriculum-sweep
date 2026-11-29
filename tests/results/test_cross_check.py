@@ -12,7 +12,11 @@ from typing import Any
 
 import pytest
 
-from resetsweep.results.analysis import CROSS_CHECK_TOLERANCE, cross_check
+from resetsweep.results.analysis import (
+    CROSS_CHECK_TOLERANCE,
+    check_against_report,
+    cross_check,
+)
 
 # One format-2 group, `maze`, with three arms on the final round. The `visited_count` arm has
 # two method settings: the report labels it in declared order, the leaderboard (records.py)
@@ -367,10 +371,14 @@ def test_a_tie_in_the_report_that_the_leaderboard_breaks_is_an_order_problem():
     assert any("order differs" in p for p in cross_check(board, report))
 
 
-def test_each_group_is_checked_at_its_own_rung():
-    board = [*_board(round=1), *_board(round=2, iqm={VC_ID: 0.123})]
-    assert cross_check(board, _report(state="partial", rung=1)) == []
-    problems = cross_check(board, _report(rung=2))
+def test_each_group_is_checked_at_its_own_rung_and_rows_below_it_are_not_compared():
+    # Round-1 rows differ from the report's values only at round 2, so the round-1 rows of
+    # a rung-2 group are not compared (the report does not describe round 1).
+    board = [*_board(round=1, iqm={VC_ID: 0.123}), *_board(round=2)]
+    assert cross_check(board, _report(rung=2)) == []
+    problems = cross_check(
+        _board(round=1, iqm={VC_ID: 0.123}), _report(state="partial", rung=1)
+    )
     assert len(problems) == 1 and "iqm_auc differs" in problems[0]
 
 
@@ -418,3 +426,69 @@ def test_leaderboard_rows_with_mixed_status_sources_are_an_error():
     board = [*_board(), *_board(group="claw", statuses="inferred")]
     with pytest.raises(ValueError, match="statuses"):
         cross_check(board, _report())
+
+
+# --- fix round 1 ------------------------------------------------------------------------------
+
+ABOVE = "group maze has leaderboard rows at round 2, above the report's rung 1"
+
+
+def test_leaderboard_rows_above_the_reports_rung_are_a_problem():
+    board = [*_board(round=1), *_board(round=2)]
+    assert cross_check(board, _report(state="partial", rung=1)) == [ABOVE]
+
+
+def test_rows_above_the_rung_of_a_group_with_no_ok_seed_there_are_a_problem():
+    report = _report(state="partial", rung=1)
+    report["groups"][0]["arms"] = [FAILED]
+    assert cross_check(_board(round=2), report) == [ABOVE]
+
+
+def test_report_ranks_out_of_list_order_are_a_problem():
+    report = _report()
+    for arm, rank in zip(report["groups"][0]["arms"], (2, 1, 3), strict=True):
+        arm["rank"] = rank
+    assert cross_check(_board(), report) == [
+        "group maze: report ranks are not in list order: [2, 1, 3]"
+    ]
+
+
+def test_a_ranked_group_with_a_full_live_arm_left_unranked_is_a_problem():
+    report = _report()
+    uniform = report["groups"][0]["arms"][2]
+    uniform["rank"] = uniform["normalised"] = None
+    assert cross_check(_board(), report) == [
+        "group maze arm maze/uniform/- (id-uniform): live with every planned seed but "
+        "has no rank in a ranked group"
+    ]
+
+
+def test_a_group_with_task_settings_out_of_key_order_matches():
+    report = _report()
+    report["groups"][0]["task_kw"] = {"lanes": 5, "doors": 2}  # declared, not sorted
+    assert cross_check(_board(group="maze[doors=2,lanes=5]"), report) == []
+
+
+def test_arms_compared_counts_the_arms_on_both_sides():
+    assert check_against_report(_board(), _report()).arms_compared == 3
+    assert check_against_report(_board(drop=VC_ID), _report()).arms_compared == 2
+    report = _report(extra=[FAILED, PRUNED])  # expected absent: nothing to compare
+    assert check_against_report(_board(), report).arms_compared == 3
+
+
+def test_an_empty_report_against_an_empty_board_compares_nothing():
+    report = _report()
+    report["groups"] = []
+    result = check_against_report([], report)
+    assert (result.problems, result.arms_compared, result.not_comparable) == (
+        (),
+        0,
+        False,
+    )
+
+
+def test_a_not_comparable_report_is_flagged():
+    old = _report()
+    del old["seed_policy"]
+    result = check_against_report(_board(), old)
+    assert result.not_comparable and result.arms_compared == 0

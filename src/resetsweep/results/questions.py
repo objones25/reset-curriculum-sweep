@@ -51,9 +51,10 @@ from resetsweep.results.analysis import (
     VERDICT_ONE_SEED,
     VERDICT_TOO_FEW_SEEDS,
     VERDICT_WORSE,
+    CrossCheck,
     Row,
     arm_rounds,
-    cross_check,
+    check_against_report,
     duplicate_training,
     leaderboards,
 )
@@ -127,6 +128,10 @@ ANALYSIS_META: Final = "analysis_meta"
 CROSS_CHECK_MATCH: Final = "match"
 CROSS_CHECK_MISMATCH: Final = "mismatch"
 CROSS_CHECK_NOT_CHECKED: Final = "not checked"
+# Both block publishing (`require_current`), like a mismatch: a report that cannot be
+# compared, and a cross-check that found no arm on both sides, confirm nothing.
+CROSS_CHECK_NOT_COMPARABLE: Final = "not comparable"
+CROSS_CHECK_NOTHING_COMPARED: Final = "nothing compared"
 _META_SNAPSHOT_KEYS: Final = (
     "taken_at",
     "statuses_authoritative",
@@ -894,8 +899,11 @@ def analyse(
 
     `analysis_meta` (one row) binds the tables to the snapshot they were computed from: its
     `taken_at`, `statuses_authoritative`, `sweep_finished` and `code_commit`, the
-    `cross_check` status (``match`` / ``mismatch`` / ``not checked``) and the number of
-    `mismatches`. `require_current` compares it with the snapshot.
+    `cross_check` status and the number of `mismatches` and of `arms_compared` (None when not
+    checked). `require_current` compares it with the snapshot. The status is the first that
+    holds of: ``not checked`` (no report), ``not comparable`` (a report this analysis cannot
+    read), ``mismatch`` (some problem), ``nothing compared`` (no problem, but no arm was on
+    both sides), ``match``.
 
     Arm statuses come from `state_arms` when the snapshot says they are authoritative, else
     they are inferred from the runs; every description names which, and whether the sweep had
@@ -903,8 +911,9 @@ def analyse(
     not stored in the database): when given, `cross_check` compares it with the leaderboards
     of every round (each report group at its own rung) and the mismatches are written to
     `cross_check` (no rows = the two agree); without it no `cross_check` table is left
-    behind. A report from before 2026-11-28 (no `seed_policy`) gives one "not comparable"
-    mismatch, so tables checked against it cannot be published (`require_current`).
+    behind. A report from before 2026-11-28 (no `seed_policy`) gives the status ``not
+    comparable`` with its one line in `cross_check`; only ``match`` and ``not checked`` can be
+    published (`require_current`).
 
     Raises ValueError when the snapshot row is missing (no ingest yet) or says the statuses
     are authoritative while `state_arms` is empty, and for the errors `cross_check` raises.
@@ -1061,10 +1070,13 @@ def analyse(
             ),
         ),
     ]
-    checked, problems = CROSS_CHECK_NOT_CHECKED, list[str]()
+    checked, problems, compared = CROSS_CHECK_NOT_CHECKED, list[str](), None
     if report is not None:
-        problems = cross_check([row for r in _ROUNDS for row in boards[r]], report)
-        checked = CROSS_CHECK_MISMATCH if problems else CROSS_CHECK_MATCH
+        result = check_against_report(
+            [row for r in _ROUNDS for row in boards[r]], report
+        )
+        problems, compared = list(result.problems), result.arms_compared
+        checked = _cross_check_status(result)
         tables.append(
             (
                 "cross_check",
@@ -1083,6 +1095,7 @@ def analyse(
         "code_commit": snapshot["code_commit"],
         "cross_check": checked,
         "mismatches": len(problems),
+        "arms_compared": compared,
     }
     tables.insert(
         0,
@@ -1099,6 +1112,17 @@ def analyse(
     return [name for name, _, _ in tables]
 
 
+def _cross_check_status(result: CrossCheck) -> str:
+    """The `analysis_meta` status of a cross-check (`analyse`)."""
+    if result.not_comparable:
+        return CROSS_CHECK_NOT_COMPARABLE
+    if result.problems:
+        return CROSS_CHECK_MISMATCH
+    if result.arms_compared == 0:
+        return CROSS_CHECK_NOTHING_COMPARED
+    return CROSS_CHECK_MATCH
+
+
 def require_current(
     tables: Mapping[str, Sequence[Mapping[str, Any]]],
     snapshot: Mapping[str, Any] | None,
@@ -1108,7 +1132,8 @@ def require_current(
 
     Raises ValueError when there is no snapshot, when `analysis_meta` is missing, when its
     `taken_at`, `statuses_authoritative`, `sweep_finished` or `code_commit` differ from the
-    snapshot's (the tables are stale), and when the cross-check found mismatches.
+    snapshot's (the tables are stale), and when the cross-check found mismatches, could not
+    compare the report, or compared no arm.
     """
     if snapshot is None:
         raise ValueError("no snapshot row: run `sweep-results ingest` first")
@@ -1134,6 +1159,16 @@ def require_current(
         raise ValueError(
             "the analysis disagrees with the sweep's own report: "
             f"{n} mismatch{'es' if n != 1 else ''}, see res_cross_check"
+        )
+    if meta["cross_check"] == CROSS_CHECK_NOT_COMPARABLE:
+        raise ValueError(
+            "the sweep's own report cannot be compared with this analysis, see "
+            "res_cross_check"
+        )
+    if meta["cross_check"] == CROSS_CHECK_NOTHING_COMPARED:
+        raise ValueError(
+            "the cross-check compared no arm: the sweep's own report confirms nothing, "
+            "see res_cross_check"
         )
     if meta["cross_check"] not in (CROSS_CHECK_MATCH, CROSS_CHECK_NOT_CHECKED):
         raise ValueError(f"unknown cross_check status {meta['cross_check']!r}")

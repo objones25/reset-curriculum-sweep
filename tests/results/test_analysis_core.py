@@ -1437,7 +1437,13 @@ def test_a_real_format_2_report_matches_the_leaderboards_built_from_the_same_run
     tables = read_result_tables(conn)
     assert tables["cross_check"] == []
     (meta,) = tables["analysis_meta"]
-    assert (meta["cross_check"], meta["mismatches"]) == ("match", 0)
+    # maze: uniform, ball, visited_count (genetic and phased are expected absent);
+    # arm_sparse: uniform, visited (walk has no ok seed).
+    assert (meta["cross_check"], meta["mismatches"], meta["arms_compared"]) == (
+        "match",
+        0,
+        5,
+    )
 
 
 # --- duplicate training (spec 5.8) -------------------------------------------------------------

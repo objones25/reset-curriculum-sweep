@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Final
 
 import numpy as np
@@ -650,6 +651,25 @@ def _check_order(
     ]
 
 
+def _check_ranks(group: str, theirs: Mapping[str, Any]) -> list[str]:
+    """The report's own ranks: non-decreasing in list order, and in a ranked group on every
+    live row with every planned seed (`report._rank_and_normalise`)."""
+    problems: list[str] = []
+    ranks = [a["rank"] for a in theirs["arms"] if a["rank"] is not None]
+    if ranks != sorted(ranks):
+        problems.append(f"group {group}: report ranks are not in list order: {ranks}")
+    if theirs["ranked"]:
+        problems.extend(
+            f"group {group} arm {a['label']} ({a['arm_id']}): live with every planned "
+            "seed but has no rank in a ranked group"
+            for a in theirs["arms"]
+            if a["rank"] is None
+            and a["status"] in LIVE_STATUSES
+            and a["seeds_ok"] >= theirs["seeds_planned"]
+        )
+    return problems
+
+
 def _check_group(
     group: str,
     ours: Sequence[Mapping[str, Any]],
@@ -657,12 +677,14 @@ def _check_group(
     *,
     live_only: bool,
     error: str | None,
-) -> list[str]:
+) -> tuple[list[str], int]:
+    """(problems, arms compared) for one report group and its leaderboard rows at its rung."""
     report_rows = _by_arm_id(
         theirs["arms"], side="report", group=group, label_key="label"
     )
     board = _by_arm_id(ours, side="leaderboard", group=group, label_key="arm")
     problems: list[str] = []
+    compared = 0
     for arm_id, arm in report_rows.items():
         name = f"group {group} arm {arm['label']} ({arm_id})"
         row = board.get(arm_id)
@@ -675,60 +697,83 @@ def _check_group(
         elif row is None:
             problems.append(f"{name}: only in the report")
         else:
+            compared += 1
             problems.extend(_compare_arm(name, row, arm, values=error is None))
     problems.extend(
         f"group {group} arm {row['arm']} ({arm_id}): only in the leaderboard"
         for arm_id, row in board.items()
         if arm_id not in report_rows
     )
+    if error is None:
+        problems.extend(_check_ranks(group, theirs))
     if error is None and theirs["state"] == "complete" and theirs["ranked"]:
         problems.extend(_check_order(group, ours, theirs["arms"], board))
-    return problems
+    return problems, compared
 
 
-def cross_check(
+@dataclass(frozen=True)
+class CrossCheck:
+    """`check_against_report`'s answer: the problem lines (empty = match), how many arms
+    were compared on both sides, and whether the report could not be compared at all (then
+    `problems` is the one "not comparable" line)."""
+
+    problems: tuple[str, ...]
+    arms_compared: int
+    not_comparable: bool
+
+
+def _not_comparable(line: str) -> CrossCheck:
+    return CrossCheck(problems=(line,), arms_compared=0, not_comparable=True)
+
+
+def check_against_report(
     leaderboard_rows: Sequence[Mapping[str, Any]], report: Mapping[str, Any]
-) -> list[str]:
-    """Mismatches between the leaderboards and the sweep's format-2 `report.json`
-    (`sweep.report.build_report`, spec 8.2). Empty = match.
+) -> CrossCheck:
+    """The leaderboards against the sweep's format-2 `report.json`
+    (`sweep.report.build_report`, spec 8.2).
 
     `leaderboard_rows` may hold several rounds: each report group is compared with its rows
     at the group's `rung`, arm by arm on `arm_id` (labels are not compared: the report
-    writes settings in declared order, the records sorted by key). Every arm on either side
-    is either compared or a problem:
+    writes settings in declared order, the records sorted by key). Rows of a report group
+    at a round above its rung are one problem for the group (the report is behind the
+    runs); rows below its rung are earlier rounds, which the report does not describe, and
+    are not compared. Every arm at the rung, on either side, is either compared or a
+    problem:
 
     - A report row the leaderboard cannot have by construction must have no row there: one
       with no ok seed, and at the final round with authoritative statuses one that is not
-      live. Every other report row without a leaderboard row, and every leaderboard row
-      without a report row, is a problem, as is a leaderboard group the report lacks.
+      live (pruned, failed or halted there). Nothing else is compared for these rows, by
+      design: the leaderboard has no value for them. Every other report row without a
+      leaderboard row, and every leaderboard row without a report row, is a problem, as is
+      a leaderboard group the report lacks.
     - Per arm: `seeds_ok`, `iqm_auc` (the leaderboard's `iqm_k`), and `normalised` where
       the report ranks the arm; an unranked report row must have no normalised score.
-      Values match within `CROSS_CHECK_TOLERANCE`, NaN only NaN.
+      Values match within `CROSS_CHECK_TOLERANCE`, NaN only NaN. These are the
+      `arms_compared`.
+    - The report's ranks: non-decreasing in list order, and in a ranked group on every live
+      row with every planned seed (`_check_ranks`).
     - The order, in a complete, ranked group only, as tie blocks (`_check_order`).
     - A report with an `error` ranks nothing: only the arm ids and `seeds_ok` are compared,
       and a first problem line says so, so such a report never reads as a match.
 
     A report without `seed_policy` (format 1, before 2026-11-28), of another format, or with
-    another final rung is answered with one "not comparable" line. Raises ValueError for a
-    row without an `arm_id`, an `arm_id` on two rows of one side in a group, a group listed
-    twice in the report, and leaderboard rows whose statuses mix sources."""
+    another final rung is `not_comparable`, with one "not comparable" line. Raises
+    ValueError for a row without an `arm_id`, an `arm_id` on two rows of one side in a
+    group, a group listed twice in the report, and leaderboard rows whose statuses mix
+    sources."""
     if "seed_policy" not in report:
-        return [NOT_COMPARABLE_OLD_REPORT]
+        return _not_comparable(NOT_COMPARABLE_OLD_REPORT)
     fmt = report["report_format"]
     if fmt != REPORT_FORMAT:
-        return [
-            (
-                f"not comparable: the report is format {fmt}, this analysis reads "
-                f"format {REPORT_FORMAT}"
-            )
-        ]
+        return _not_comparable(
+            f"not comparable: the report is format {fmt}, this analysis reads format "
+            f"{REPORT_FORMAT}"
+        )
     if report["final_rung"] != FINAL_ROUND:
-        return [
-            (
-                f"not comparable: the report's final rung is {report['final_rung']}, "
-                f"the analysis's final round is {FINAL_ROUND}"
-            )
-        ]
+        return _not_comparable(
+            f"not comparable: the report's final rung is {report['final_rung']}, the "
+            f"analysis's final round is {FINAL_ROUND}"
+        )
     sources = {r["statuses"] for r in leaderboard_rows}
     if len(sources) > 1:
         raise ValueError(f"leaderboard rows mix statuses {sorted(sources)}")
@@ -744,6 +789,7 @@ def cross_check(
     for row in leaderboard_rows:
         by_group.setdefault(row["group"], []).append(row)
     seen: set[str] = set()
+    compared = 0
     for group in report["groups"]:
         # Sorted like the records' labels (records.py `_sorted_kw`).
         label = group_label((group["task"], tuple(sorted(group["task_kw"].items()))))
@@ -751,21 +797,37 @@ def cross_check(
             raise ValueError(f"group {label} is twice in the report")
         seen.add(label)
         rung = group["rung"]
-        ours = [r for r in by_group.get(label, []) if r["round"] == rung]
-        problems.extend(
-            _check_group(
-                label,
-                ours,
-                group,
-                live_only=authoritative and rung == FINAL_ROUND,
-                error=error,
+        mine = by_group.get(label, [])
+        above = sorted({r["round"] for r in mine if r["round"] > rung})
+        if above:
+            problems.append(
+                f"group {label} has leaderboard rows at round {above[-1]}, above the "
+                f"report's rung {rung}"
             )
+        found, n = _check_group(
+            label,
+            [r for r in mine if r["round"] == rung],
+            group,
+            live_only=authoritative and rung == FINAL_ROUND,
+            error=error,
         )
+        problems.extend(found)
+        compared += n
     problems.extend(
         f"group {label} is in the leaderboard but not in the report"
         for label in sorted(set(by_group) - seen)
     )
-    return problems
+    return CrossCheck(
+        problems=tuple(problems), arms_compared=compared, not_comparable=False
+    )
+
+
+def cross_check(
+    leaderboard_rows: Sequence[Mapping[str, Any]], report: Mapping[str, Any]
+) -> list[str]:
+    """The problem lines of `check_against_report` (see there). Empty means no problem was
+    found, which is a match only when some arm was compared (`CrossCheck.arms_compared`)."""
+    return list(check_against_report(leaderboard_rows, report).problems)
 
 
 # --- duplicate training (spec 5.8) -------------------------------------------------------------

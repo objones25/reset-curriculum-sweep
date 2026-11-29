@@ -775,11 +775,11 @@ def test_analyse_writes_the_cross_check_only_when_given_the_report(tmp_path: Pat
     ]
 
 
-def test_analyse_answers_a_format_1_report_with_one_not_comparable_mismatch(
+def test_analyse_answers_a_format_1_report_as_not_comparable_and_blocks_publishing(
     tmp_path: Path,
 ):
-    # A report from before 2026-11-28 cannot confirm the analysis, so the tables cannot be
-    # published as matching it (`require_current` refuses a mismatch).
+    # A report from before 2026-11-28 cannot confirm the analysis: not a disagreement, but
+    # the tables still cannot be published as matching it.
     conn = _database(tmp_path, authoritative=True)
     analyse(conn, report={"rank_rung": 2, "groups": []})
     tables = read_result_tables(conn)
@@ -790,7 +790,37 @@ def test_analyse_answers_a_format_1_report_with_one_not_comparable_mismatch(
         }
     ]
     (meta,) = tables["analysis_meta"]
-    assert (meta["cross_check"], meta["mismatches"]) == ("mismatch", 1)
+    assert (meta["cross_check"], meta["mismatches"], meta["arms_compared"]) == (
+        "not comparable",
+        1,
+        0,
+    )
+    with pytest.raises(ValueError) as e:
+        questions.require_current(tables, read_snapshot(conn))
+    assert str(e.value) == (
+        "the sweep's own report cannot be compared with this analysis, see res_cross_check"
+    )
+
+
+def test_a_cross_check_that_compared_no_arm_is_nothing_compared_and_blocks_publishing(
+    tmp_path: Path,
+):
+    conn = _database(tmp_path, runs=[])
+    analyse(conn, report=_EMPTY_REPORT)  # an empty report against an empty board
+    tables = read_result_tables(conn)
+    assert tables["cross_check"] == []
+    (meta,) = tables["analysis_meta"]
+    assert (meta["cross_check"], meta["mismatches"], meta["arms_compared"]) == (
+        "nothing compared",
+        0,
+        0,
+    )
+    with pytest.raises(ValueError) as e:
+        questions.require_current(tables, read_snapshot(conn))
+    assert str(e.value) == (
+        "the cross-check compared no arm: the sweep's own report confirms nothing, see "
+        "res_cross_check"
+    )
 
 
 def test_analyse_needs_the_snapshot(tmp_path: Path):
@@ -865,6 +895,7 @@ def test_analyse_records_the_snapshot_it_used(tmp_path: Path):
         "code_commit": "abc",
         "cross_check": "not checked",
         "mismatches": 0,
+        "arms_compared": None,
     }
     analyse(conn, report=_EMPTY_REPORT)
     (meta,) = read_result_tables(conn)["analysis_meta"]
