@@ -19,9 +19,13 @@ index.
     bucket in priority order: one arm per method not yet covered, then one per score family not
     yet covered, then by priority. Coverage stays within the quota (ruling R-A); the tied
     bucket's methods and families left with no promoted arm are recorded as uncovered.
-- **Duplicates.** Arms of one exact-duplicate class count once for coverage: picking a member
-  covers the methods and families of every member, and the two coverage passes pick no second
-  member of a class.
+- **Duplicates.** Arms of one exact-duplicate class count once for score-family coverage:
+  picking a member covers the families of every member, so the family pass picks no second
+  member of a class. Method coverage is credited to the promoted member's own method only
+  (task 8 fix round 1 ruling, which narrows spec 4.3's "covers the methods ... of every
+  member"): arms identical at a short rung can diverge later, so the method pass may pick a
+  second member of a class for a method no promoted arm has, and a method left out for lack
+  of places is recorded in `uncovered_methods`.
 - **Monotone.** The rule reads only (bucket, priority, method, score family, duplicate class),
   so raising an arm's score can only keep a promoted arm promoted, and lowering it can only
   keep a cut arm cut.
@@ -77,8 +81,8 @@ class Selection:
     tied: tuple[str, ...]  # the bucket at the cut when it straddles the cut, else ()
     # len(promoted) == min(quota, len(candidates)): coverage never adds places.
     quota: int
-    # Methods of the tied bucket that no promoted arm covers, sorted. A promoted arm covers the
-    # methods and families of every member of its duplicate class (module docstring).
+    # Methods of the tied bucket that no promoted arm has, sorted. A promoted arm covers its own
+    # method and the families of every member of its duplicate class (module docstring).
     uncovered_methods: tuple[str, ...] = ()
     uncovered_families: tuple[str, ...] = ()  # the same for score families
 
@@ -310,9 +314,12 @@ def _stratify(
     covered_families: set[str] = set()
 
     def cover(arms: Iterable[Candidate]) -> None:
+        # A promoted arm covers its own method only (fix round 1 ruling on task 8: arms that
+        # are identical at a short rung can diverge later, so a class spanning methods must
+        # not leave a method out), and the score families of every member of its class.
         for a in arms:
+            covered_methods.add(a.method)
             for m in members(a):
-                covered_methods.add(m.method)
                 covered_families.add(m.score_family)
 
     cover(above)
@@ -324,8 +331,8 @@ def _stratify(
         picked.add(c.key)
         cover([c])
 
-    # Picking a class member covers every member's methods and families, so the coverage passes
-    # can never pick a second member of a class.
+    # Picking a class member covers every member's families, so the family pass never picks a
+    # second member of a class; the method pass may, for a method no promoted arm has yet.
     for wants in (
         lambda c: c.method not in covered_methods,
         lambda c: c.score_family not in covered_families,

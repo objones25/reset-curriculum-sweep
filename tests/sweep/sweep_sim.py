@@ -12,6 +12,7 @@ mode each test file's directory goes on `sys.path`, so a top-level `sim` would b
 """
 
 import hashlib
+import json
 import math
 import random
 from collections.abc import Callable, Mapping, Sequence
@@ -93,8 +94,10 @@ class World:
     gains: tuple[float, float, float]
     noise_seed: int
     fail: FailFn = _no_failure
-    # The noise identity of an arm. `arm_key` by default; a rename test passes the original
-    # arm's key, so a renamed arm keeps its AUCs and only its name changes.
+    # The training identity of an arm: it keys the AUC noise and the training fingerprint.
+    # `arm_key` by default; a rename test passes the original arm's key, so a renamed arm
+    # keeps its AUCs and only its name changes; two arms given one identity (and one quality)
+    # train identically, so they form a duplicate class (spec 5.8).
     identity: Callable[[Arm], str] = arm_key
     _blocks: dict[tuple[int, int], float] = field(
         default_factory=dict[tuple[int, int], float], repr=False, compare=False
@@ -116,6 +119,12 @@ class World:
         rng = decision_rng(self.noise_seed, "eps", self.identity(arm), rung, seed)
         eps = float(rng.normal(0.0, NOISE_SD))
         return min(1.0, max(0.0, mean + block + eps))
+
+    def fingerprint(self, arm: Arm, rung: int, seed: int) -> str:
+        """The training fingerprint of (arm, rung, seed): a pure function of the arm's
+        identity, so arms of one identity share it on every seed."""
+        text = json.dumps([self.noise_seed, self.identity(arm), rung, seed])
+        return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 def sim_arm_id(arm: Arm, step_budget: int) -> str:
@@ -156,6 +165,7 @@ def result_of(world: World, s: Scheduler, job: Job) -> RunResult:
         auc=auc,
         final_success=auc,
         env_steps_train=job.step_budget,
+        train_fingerprint=world.fingerprint(job.arm, job.rung, job.seed),
     )
 
 

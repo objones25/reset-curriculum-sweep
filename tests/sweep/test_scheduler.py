@@ -3245,6 +3245,62 @@ def test_a_duplicate_class_counts_once_for_coverage_in_the_scheduler() -> None:
     assert ["ball", "ball", "walk"] in without_rule
 
 
+def test_a_class_spanning_two_methods_still_promotes_both_methods() -> None:
+    # Review of f604db7 (fix round 1 ruling): every non-protected arm of the group trains
+    # identically. Before the fix, tie seed 4 promoted ball, ball, ball and recorded no
+    # uncovered method; a class now credits only the promoted member's method.
+    arms = _dup_group()
+    others = {a for a in arms if a.method not in PROTECTED_METHODS}
+    for tie_seed in range(10):
+        s = _new(None, arms, tie_seed=tie_seed)
+        _step(s, 100, _by_label({}), fingerprint_of=_dup_fingerprint(others))
+        s.promotions()
+        d = _promotion(s, _TASK_D)
+        assert d.duplicates == (tuple(sorted(a.label() for a in others)),)  # guard
+        assert {_method_of(x) for x in d.promoted} == {"ball", "walk"}, (tie_seed, d)
+        assert d.uncovered_methods == ()
+
+
+def test_a_duplicate_class_survives_save_load_and_continue(tmp_path: Path) -> None:
+    # Rung 0 of the ball class is reported; the state is loaded from disk before the cut, so
+    # the class must be found again from the fingerprints in results.jsonl. Then rung 1 runs
+    # to its cut on both, and every decision and status must agree with the uninterrupted run.
+    arms = _dup_group()
+    ball = {a for a in arms if a.method == "ball"}
+    fp = _dup_fingerprint(ball)
+
+    def finish(s: Scheduler) -> Scheduler:
+        s.promotions()
+        _step(s, 1000, _by_label({}), fingerprint_of=fp)  # rung 1, all zero
+        s.promotions()
+        return s
+
+    straight = _new(None, arms)
+    _step(straight, 100, _by_label({}), fingerprint_of=fp)
+    straight = finish(straight)
+
+    saved = _new(tmp_path, arms)
+    _step(saved, 100, _by_label({}), fingerprint_of=fp)
+    resumed = finish(Scheduler.load(tmp_path, arm_id_of=_arm_id))
+
+    rungs = {
+        (d.rung, d.duplicates) for d in straight.decisions() if d.kind == "promotion"
+    }
+    assert (
+        0,
+        (tuple(sorted(a.label() for a in ball)),),
+    ) in rungs  # guard: a class at rung 0
+    assert max(r for r, _ in rungs) >= 1  # guard: the resumed run reached a second cut
+
+    def strip(s: Scheduler) -> list[Decision]:
+        return [replace(d, n_results=0) for d in s.decisions()]
+
+    assert strip(resumed) == strip(straight)
+    assert sorted(
+        (arm_key(st.arm), st.rung, st.status) for st in resumed.states()
+    ) == sorted((arm_key(st.arm), st.rung, st.status) for st in straight.states())
+
+
 def _dup_outcome(
     *, tie_seed: int, order_seed: int | None, arrival_seed: int | None
 ) -> tuple[list[tuple[str, int, str, str | None]], list[Decision], set[str]]:

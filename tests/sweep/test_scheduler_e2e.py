@@ -298,6 +298,8 @@ def _fixture_module() -> ModuleType:
 def test_committed_fixture_still_replays_to_its_saved_state() -> None:
     saved = json.loads((FIXTURE_DIR / STATE_FILE).read_text(encoding="utf-8"))
     assert saved["version"] == 4
+    # guard: the fixture holds a duplicate class, so the replay checks its decisions too
+    assert any(d["kind"] == "promotion" and d["duplicates"] for d in saved["decisions"])
     rung0_arms = [
         _arm_from_json(row)
         for row in json.loads((FIXTURE_DIR / "arms.json").read_text(encoding="utf-8"))

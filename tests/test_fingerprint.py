@@ -140,3 +140,11 @@ def test_the_encoding_is_pinned() -> None:
     # sha256 over each row's keys in FINGERPRINT_KEYS order, each as a little-endian double.
     expected = hashlib.sha256(struct.pack("<3d", 0.1, 2.0, -0.5)).hexdigest()[:16]
     assert fingerprint_rows([ROW]) == expected
+
+
+def test_minus_zero_and_zero_differ() -> None:
+    # Intentional: the detector looks for bit-identical training, and identical training
+    # gives identical bits, signs of zero included.
+    assert fingerprint_rows([{**ROW, "ppo/value_loss": -0.0}]) != fingerprint_rows(
+        [{**ROW, "ppo/value_loss": 0.0}]
+    )

@@ -12,7 +12,9 @@ it.
   (`struct.pack("<d")`), so two series hash equal only when every value has the same bits. A
   text form such as `repr` or a fixed number of digits would be one more rule to get right,
   and a rounded one would merge runs that differ in the last digits. Rows are fixed-width
-  (one double per key), so no two different series give the same byte stream.
+  (one double per key), so no two different series give the same byte stream. So -0.0 and
+  0.0 hash differently, on purpose: the detector looks for bit-identical training, and
+  identical training gives identical bits, signs of zero included.
 - **Non-finite values.** NaN is a value, not a wildcard: every NaN is first replaced by one
   canonical NaN, so the bytes do not depend on the NaN's sign or payload, and a NaN matches
   only a NaN (a rollout in which no episode ended has a NaN curriculum return). An infinity is

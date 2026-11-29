@@ -105,8 +105,9 @@ Decisions (all binding rulings unless marked "ours"):
   `train_fingerprint`); the classes go into the promotion record, by label, and a warning
   names them. Flag, do not remove: each candidate's `dup_class` is the first label of its
   class (classes are sorted, so the id does not depend on arrival or list order), and
-  `select` counts a class once in the coverage passes only. Which member of a class takes
-  the place is the one first in the seeded per-arm priority order that the pass wants, so it
+  `select` counts a class once for score-family coverage and credits method coverage to the
+  promoted member's own method only (task 8 fix round 1). Which member of a class takes a
+  place is the one first in the seeded per-arm priority order that the pass wants, so it
   does not depend on list position, names or arrival; the id itself only groups. A class
   holding a protected arm reaches `select` with its candidates only (protected arms are not
   candidates).

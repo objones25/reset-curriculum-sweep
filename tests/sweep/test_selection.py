@@ -204,6 +204,34 @@ def test_a_large_group_covers_every_method_and_family():  # G4: room in the quot
     assert len(s.promoted) == _q(cands)
 
 
+def test_a_cross_method_class_credits_only_the_picked_members_method():
+    # Fix round 1 ruling on task 8: one class spanning two methods (3 ball, 4 walk), all zero,
+    # quota 3. The class's families are covered by any pick (spec 4.3), but its methods only by
+    # the members promoted, so the method pass also takes a walk arm.
+    cands = [_c(f"b{i}", 0.0, "ball", f"f{i}", dup_class="X") for i in range(3)] + [
+        _c(f"w{i}", 0.0, "walk", f"g{i}", dup_class="X") for i in range(4)
+    ]
+    for seed in range(20):
+        s = _sel(cands, quota=3, seed=seed)
+        assert {k[0] for k in s.promoted} == {"b", "w"}, (seed, s.promoted)
+        assert s.uncovered_methods == ()
+        assert s.uncovered_families == ()  # one pick covers the whole class's families
+
+
+def test_a_class_method_left_out_for_lack_of_places_is_recorded():
+    # quota 1: the one place goes to one member; the class's other method is uncovered.
+    cands = [
+        _c("b0", 0.0, "ball", "f0", dup_class="X"),
+        _c("w0", 0.0, "walk", "g0", dup_class="X"),
+    ]
+    cands += [_c(f"u{i}", 0.0, "buf", f"h{i}") for i in range(1)]
+    for seed in range(10):
+        s = _sel(cands, quota=1, seed=seed)
+        (up,) = s.promoted
+        promoted_method = {"b": "ball", "w": "walk", "u": "buf"}[up[0]]
+        assert set(s.uncovered_methods) == {"ball", "walk", "buf"} - {promoted_method}
+
+
 def test_a_duplicate_class_counts_once_for_coverage():  # spec 4.3, review 1 worst case 6
     # 6 ball arms that are one duplicate class (families f0..f5) and 6 distinct buf arms
     # (g0..g5); all zero. quota 4: one ball pick covers f0..f5, so the family pass gives the

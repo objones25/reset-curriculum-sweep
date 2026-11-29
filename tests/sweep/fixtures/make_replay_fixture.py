@@ -6,7 +6,9 @@ One in-memory-sized sweep (`sweep_sim.run_sweep`) on the first 2 score settings 
 simulated methods (6 arms) and the `pendulum_sparse` controls, `tie_seed=1`, `noise_seed=1`,
 gains (0.0, 0.6, 1.0), with one arm failing every attempt, timeouts on 5% of attempts (so
 some rows are same-seed reissues, attempt > 0), and the `arm_dense` anchor `uniform` failing
-every attempt (that dense group halts with `anchor_failed` at the final rung), written to
+every attempt (that dense group halts with `anchor_failed` at the final rung), and the first
+arm of the second method training exactly like the first arm of the first (a duplicate class
+across two methods, recorded in the promotion decisions), written to
 `results.jsonl` and
 `scheduler.json` by the scheduler itself, and the rung-0 arms to `arms.json` with the
 scheduler's arm codec. Every input is seeded, so the files are a pure function of the code:
@@ -36,6 +38,7 @@ from resetsweep.sweep.scheduler import (
     RESULTS_FILE,
     STATE_FILE,
     _arm_to_json,  # pyright: ignore[reportPrivateUsage] # the scheduler's own arm codec
+    arm_key,
 )
 from resetsweep.train import FailureKind
 
@@ -73,8 +76,22 @@ def write_fixture(out_dir: Path) -> None:
         return timeouts(arm, seed, attempt)
 
     quality, _ = sweep_sim.qualities(arms, seed=NOISE_SEED)
+    # The first arm of the second method trains exactly like the first arm of the first: one
+    # identity and one quality, so every promotion of their group records a duplicate class
+    # spanning two methods (spec 5.8, task 8 fix round 1).
+    ordinary = [a for a in arms if a.method not in PROTECTED_METHODS]
+    original, twin = ordinary[0], ordinary[2]
+    assert original.method != twin.method and twin != doomed
+
+    def as_original(arm: Arm) -> Arm:
+        return original if arm == twin else arm
+
     world = sweep_sim.World(
-        quality=quality, gains=GAINS, noise_seed=NOISE_SEED, fail=fail
+        quality=lambda arm: quality(as_original(arm)),
+        gains=GAINS,
+        noise_seed=NOISE_SEED,
+        fail=fail,
+        identity=lambda arm: arm_key(as_original(arm)),
     )
     sweep_sim.run_sweep(arms, world, tie_seed=TIE_SEED, state_dir=out_dir)
     rows = [_arm_to_json(a) for a in arms]
