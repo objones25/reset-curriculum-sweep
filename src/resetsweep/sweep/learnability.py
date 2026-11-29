@@ -17,11 +17,17 @@ exactly 0.02 and passes; an eval success is k / eval_n, which prints exactly.
 
 **Order of the checks** (each group gets exactly one `reason`):
 1. `failure_storm`: the storm rule of spec 4.5, `selection.storm_halts` (ruling F13: imported,
-   never copied), over the group's arms. A pilot is one fixed job list, so there is one count,
-   not one per seed slot: `n` is the arms with a counted result (an ok, training or
-   non-finite result), and an arm is failing when any of its runs had a training or non-finite
-   failure. It counts arms, not runs, so one arm that fails every seed is not a storm. Checked
-   before learning: a storming group fails whatever its other arms learned.
+   never copied), **per seed level**, as the sweep counts per slot (ruling R-C; controller
+   ruling on the review of dc990ba). A seed level is a base seed: a run belongs to the level
+   ``seed % RETRY_SEED_OFFSET``, so a training-failure retry on seed + 1000 counts with its
+   base seed. On each level, `n` is the arms with a counted result there (an ok, training or
+   non-finite result) and an arm is failing when any of its runs there had a training or
+   non-finite failure. The group storms when any level meets `storm_halts`; `storm_seed` is
+   the smallest such base seed. Never pooled over seeds: isolated failures on different seeds
+   do not add up (pooled, 10 arms at a 5% failure rate storm by chance with probability 0.066
+   at 2 seeds and 0.40 at 5, against 0.0115 per level). It counts arms, not runs, so one arm
+   that fails is that arm's failure, not a storm. Checked before learning: a storming group
+   fails whatever its other arms learned.
 2. `no_ok_runs`: no ok run at all (every run failed, below the storm count). Never
    "no learning": nothing was measured.
 3. `learned` (the only passing reason) or `no_learning`.
@@ -42,10 +48,11 @@ the pilot spec's name and the sha256 of its canonical content (`PilotSpec.digest
 budget, the settings per task family (env count and PPO config) the verdicts were measured at,
 and one verdict per group in group order, each with its reason, statistic, thresholds, storm
 thresholds, counts and per-arm numbers. It is written with sorted keys, so one record is
-always the same bytes. The loader is strict, as `decisions.py` is: another format, a missing
-or extra field anywhere, a value of the wrong type, a non-finite number, a threshold or
-statistic other than this code's, or a `passed` that disagrees with its reason is refused
-(ValueError or TypeError).
+always the same bytes. The loader is strict, as `decisions.py` is: a format that is not the
+int `GATE_FORMAT`, a missing or extra field anywhere, a value of the wrong type, a
+non-finite number, a statistic, threshold or storm threshold other than this code's, a
+`passed` that disagrees with its reason, or a `learned` verdict with no arm with a passing
+run is refused (ValueError or TypeError).
 
 **`check_gate`** (spec 9.2) compares a record against the sweep about to start.
 """
@@ -61,7 +68,12 @@ from typing import Any, Final, Literal, get_args
 
 from resetsweep.sweep.arms import group_label
 from resetsweep.sweep.calibration import family_of
-from resetsweep.sweep.scheduler import EVIDENCE_KINDS, GroupKey, SchedulerConfig
+from resetsweep.sweep.scheduler import (
+    EVIDENCE_KINDS,
+    RETRY_SEED_OFFSET,
+    GroupKey,
+    SchedulerConfig,
+)
 from resetsweep.sweep.selection import storm_halts
 from resetsweep.train import RunResult
 
@@ -109,8 +121,11 @@ class GateVerdict:
     best_seed: int | None
     best_success: float | None
     best_rise: float | None
-    n_arms: int  # arms with a counted result: the storm rule's n
-    n_arms_failed: int  # of those, arms with a training or non-finite failure
+    # The storm counts of one seed level: `storm_seed` when the group storms, else the level
+    # with the most failing arms (ties: the smallest base seed); see the module docstring.
+    storm_seed: int | None  # the smallest base seed whose level storms, if any
+    n_arms: int  # arms with a counted result on that level: the storm rule's n
+    n_arms_failed: int  # of those, arms with a training or non-finite failure there
     n_ok: int  # runs
     n_failed: int  # runs with a training or non-finite failure
     n_infra: int  # runs lost to the infrastructure
@@ -196,6 +211,8 @@ def _rise(r: RunResult) -> Fraction:
 def _passes(r: RunResult) -> bool:
     return (
         r.status == "ok"
+        # The floor is implied by the rise, since success_at_start >= 0; it is kept because
+        # the spec states both (9.1).
         and _dec(r.best_success) >= _dec(GATE_MIN_SUCCESS)
         and _rise(r) >= _dec(GATE_MIN_RISE)
     )
@@ -218,6 +235,29 @@ def _arm_numbers(arm: str, runs: Sequence[RunResult]) -> ArmNumbers:
     )
 
 
+def _seed_levels(
+    runs: Sequence[tuple[str, RunResult]],
+) -> list[tuple[int, int, int]]:
+    """(base seed, arms with a counted result there, of those arms failing there) per seed
+    level, by base seed. A level's base seed is its smallest run seed: a retry is on base +
+    1000 a and an infrastructure reissue on the base itself."""
+    counted: dict[int, set[str]] = {}
+    failing: dict[int, set[str]] = {}
+    seeds: dict[int, int] = {}
+    for arm, r in runs:
+        if r.status != "ok" and not _is_evidence(r):
+            continue  # infrastructure: never counted
+        level = r.seed % RETRY_SEED_OFFSET
+        seeds[level] = min(seeds.get(level, r.seed), r.seed)
+        counted.setdefault(level, set()).add(arm)
+        if _is_evidence(r):
+            failing.setdefault(level, set()).add(arm)
+    return [
+        (seeds[lv], len(counted[lv]), len(failing.get(lv, set())))
+        for lv in sorted(counted, key=lambda lv: seeds[lv])
+    ]
+
+
 def gate_verdict(
     group: str,
     runs: Sequence[tuple[str, RunResult]],
@@ -238,15 +278,23 @@ def gate_verdict(
             _check_ok(arm, r)
         by_arm.setdefault(arm, []).append(r)
     arms = tuple(_arm_numbers(a, rs) for a, rs in sorted(by_arm.items()))
-    counted = [a for a in arms if a.n_ok + a.n_failed > 0]
-    n_arms_failed = sum(a.n_failed > 0 for a in counted)
-    storm = storm_halts(
-        len(counted),
-        n_arms_failed,
-        share=storm_share,
-        min_failures=storm_min_failures,
-        min_results=storm_min_results,
+    levels = _seed_levels(ordered)
+    storming = [
+        (seed, n, n_failed)
+        for seed, n, n_failed in levels
+        if storm_halts(
+            n,
+            n_failed,
+            share=storm_share,
+            min_failures=storm_min_failures,
+            min_results=storm_min_results,
+        )
+    ]
+    storm = bool(storming)
+    shown = (
+        storming[0] if storm else max(levels, key=lambda x: (x[2], -x[0]), default=None)
     )
+    n_arms, n_arms_failed = (0, 0) if shown is None else (shown[1], shown[2])
     ok = [(a, r) for a, r in ordered if r.status == "ok"]
     passing = [(a, r) for a, r in ok if _passes(r)]
     reason: Reason
@@ -273,7 +321,8 @@ def gate_verdict(
         best_seed=None if best is None else best[1].seed,
         best_success=None if best is None else best[1].best_success,
         best_rise=None if best is None else float(_rise(best[1])),
-        n_arms=len(counted),
+        storm_seed=storming[0][0] if storm else None,
+        n_arms=n_arms,
         n_arms_failed=n_arms_failed,
         n_ok=sum(a.n_ok for a in arms),
         n_failed=sum(a.n_failed for a in arms),
@@ -431,9 +480,22 @@ def _verdict_from_json(row: object) -> GateVerdict:
         raise TypeError(f"{group}: passed must be a bool, got {passed!r}")
     if passed != (reason == "learned"):
         raise ValueError(f"{group}: passed {passed} disagrees with reason {reason!r}")
-    for name, want in (("min_success", GATE_MIN_SUCCESS), ("min_rise", GATE_MIN_RISE)):
+    for name, want in (
+        ("min_success", GATE_MIN_SUCCESS),
+        ("min_rise", GATE_MIN_RISE),
+        ("storm_share", _STORM_SHARE),
+    ):
         if _float(r, name) != want:
             raise ValueError(f"{group}: {name} {r[name]!r} is not this code's {want}")
+    for name, want in (
+        ("storm_min_failures", _STORM_MIN_FAILURES),
+        ("storm_min_results", _STORM_MIN_RESULTS),
+    ):
+        if _int(r, name) != want:
+            raise ValueError(f"{group}: {name} {r[name]!r} is not this code's {want}")
+    arms = tuple(_arm_from_json(a) for a in _list(r, "arms"))
+    if reason == "learned" and not any(a.n_passing > 0 for a in arms):
+        raise ValueError(f"{group}: a learned verdict with no arm with a passing run")
     return GateVerdict(
         group=group,
         passed=passed,
@@ -453,7 +515,8 @@ def _verdict_from_json(row: object) -> GateVerdict:
         n_ok=_int(r, "n_ok"),
         n_failed=_int(r, "n_failed"),
         n_infra=_int(r, "n_infra"),
-        arms=tuple(_arm_from_json(a) for a in _list(r, "arms")),
+        storm_seed=_opt_int(r, "storm_seed"),
+        arms=arms,
     )
 
 
@@ -473,7 +536,7 @@ def _settings_from_json(value: object) -> dict[str, dict[str, Any]]:
 def _record_from_json(row: object) -> GateRecord:
     r = _keys(row, _TOP_FIELDS, "gate file")
     version = r["format"]
-    if isinstance(version, bool) or version != GATE_FORMAT:
+    if type(version) is not int or version != GATE_FORMAT:
         raise ValueError(
             f"gate file format {version!r} is not {GATE_FORMAT}, the one this code reads"
         )

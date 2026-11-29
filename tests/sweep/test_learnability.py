@@ -163,6 +163,68 @@ def test_an_arm_counts_once_however_many_seeds_fail(make_result: MakeResult) -> 
     assert (v.reason, v.n_arms, v.n_arms_failed, v.n_failed) == ("learned", 8, 1, 6)
 
 
+def test_isolated_failures_on_different_seeds_are_not_a_storm(
+    make_result: MakeResult,
+) -> None:
+    # Per seed level (spec 4.5, ruling R-C): 10 arms, 4 seeds, one arm fails on each seed.
+    # Pooled over seeds that is 4 failing arms of 10 (>= max(3, 3)); per seed it is 1 of 10.
+    runs: list[tuple[str, RunResult]] = []
+    for i in range(10):
+        for s in range(4):
+            if i < 4 and s == i:
+                runs.append((f"a{i}", make_result(seed=s, status="failed", error="x")))
+            else:
+                runs.append((f"a{i}", _ok(make_result, seed=s, best_success=0.5)))
+    v = gate_verdict("g", runs)
+    assert (v.reason, v.storm_seed, v.n_arms, v.n_arms_failed) == (
+        "learned",
+        None,
+        10,
+        1,
+    )
+
+
+def test_three_failing_arms_on_one_seed_are_a_storm(make_result: MakeResult) -> None:
+    runs: list[tuple[str, RunResult]] = []
+    for i in range(10):
+        for s in range(2):
+            failing = i < 3 and s == 1
+            runs.append(
+                (
+                    f"a{i}",
+                    make_result(
+                        seed=s, status="failed", failure_kind="non_finite", error="x"
+                    )
+                    if failing
+                    else _ok(make_result, seed=s, best_success=0.5),
+                )
+            )
+    v = gate_verdict("g", runs)
+    assert (v.reason, v.storm_seed, v.n_arms, v.n_arms_failed) == (
+        "failure_storm",
+        1,
+        10,
+        3,
+    )
+
+
+def test_a_retry_counts_on_its_base_seed(make_result: MakeResult) -> None:
+    # A training failure on seed 0 and its ok retry on 1000 are one seed level: the arm had a
+    # training failure there, as a sweep slot counts its first attempt.
+    runs: list[tuple[str, RunResult]] = []
+    for i in range(3):
+        runs.append((f"a{i}", make_result(seed=0, status="failed", error="x")))
+        runs.append((f"a{i}", _ok(make_result, seed=1000, best_success=0.5)))
+    runs += [(f"b{i}", _ok(make_result, seed=0, best_success=0.5)) for i in range(5)]
+    v = gate_verdict("g", runs)
+    assert (v.reason, v.storm_seed, v.n_arms, v.n_arms_failed) == (
+        "failure_storm",
+        0,
+        8,
+        3,
+    )
+
+
 def test_fewer_than_8_arms_never_storm(make_result: MakeResult) -> None:
     runs = [(f"a{i}", _failed(make_result, "training")) for i in range(4)] + [
         (f"b{i}", _ok(make_result, best_success=0.5)) for i in range(3)
@@ -378,7 +440,7 @@ def _load_row(tmp_path: Path, row: dict[str, Any]) -> GateRecord:
 
 
 def test_loader_refuses_another_format(tmp_path: Path, record: GateRecord) -> None:
-    for version in (0, GATE_FORMAT + 1, "1", None):
+    for version in (0, GATE_FORMAT + 1, "1", None, 1.0, True):
         row = {**_saved(tmp_path, record), "format": version}
         with pytest.raises(ValueError, match="format"):
             _load_row(tmp_path, row)
@@ -427,6 +489,10 @@ def test_loader_refuses_a_missing_field(
         (("verdicts", 0, "best_success"), "high"),
         (("verdicts", 0, "statistic"), "median"),
         (("verdicts", 0, "min_success"), 0.0),
+        (("verdicts", 0, "storm_share"), 0.5),
+        (("verdicts", 0, "storm_min_failures"), 4),
+        (("verdicts", 0, "storm_min_results"), 9),
+        (("verdicts", 0, "storm_seed"), "0"),
         (("verdicts", 0, "arms"), {}),
         (("settings", "maze_dense", "num_envs"), 0),
         (("settings", "maze_dense", "ppo"), []),
@@ -441,6 +507,17 @@ def test_loader_refuses_a_bad_value(
         target = target[key]
     target[path[-1]] = value
     with pytest.raises((ValueError, TypeError)):
+        _load_row(tmp_path, row)
+
+
+def test_loader_refuses_a_learned_verdict_with_no_passing_run(
+    tmp_path: Path, record: GateRecord
+) -> None:
+    row = _saved(tmp_path, record)
+    maze = row["verdicts"][0]
+    assert maze["reason"] == "learned"
+    maze["arms"][0]["n_passing"] = 0
+    with pytest.raises(ValueError, match="passing"):
         _load_row(tmp_path, row)
 
 
