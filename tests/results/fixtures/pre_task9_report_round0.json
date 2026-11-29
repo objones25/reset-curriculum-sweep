@@ -1,0 +1,177 @@
+{
+  "rank_rung": 0,
+  "provisional": null,
+  "step_budget": 1,
+  "groups": [
+    {
+      "task": "maze",
+      "task_kw": {},
+      "scaled": true,
+      "common_seeds": 1,
+      "insufficient_seeds": true,
+      "arms": [
+        {
+          "label": "maze/genetic/rnd",
+          "config": "genetic/rnd",
+          "method": "genetic",
+          "iqm_auc": 0.2,
+          "ci": [
+            0.2,
+            0.2
+          ],
+          "seeds_ok": 1,
+          "seeds_used": 1,
+          "seeds_total": 1,
+          "zero_seeds": 0,
+          "rung": 0,
+          "normalised": 1.0
+        },
+        {
+          "label": "maze/ball/rnd",
+          "config": "ball/rnd",
+          "method": "ball",
+          "iqm_auc": 0.0,
+          "ci": [
+            0.0,
+            0.0
+          ],
+          "seeds_ok": 1,
+          "seeds_used": 1,
+          "seeds_total": 1,
+          "zero_seeds": 1,
+          "rung": 0,
+          "normalised": 0.0
+        },
+        {
+          "label": "maze/uniform/-",
+          "config": "uniform/-",
+          "method": "uniform",
+          "iqm_auc": 0.0,
+          "ci": [
+            0.0,
+            0.0
+          ],
+          "seeds_ok": 1,
+          "seeds_used": 1,
+          "seeds_total": 1,
+          "zero_seeds": 1,
+          "rung": 0,
+          "normalised": 0.0
+        },
+        {
+          "label": "maze/visited/-",
+          "config": "visited/-",
+          "method": "visited",
+          "iqm_auc": 0.0,
+          "ci": [
+            0.0,
+            0.0
+          ],
+          "seeds_ok": 1,
+          "seeds_used": 1,
+          "seeds_total": 1,
+          "zero_seeds": 1,
+          "rung": 0,
+          "normalised": 0.0
+        },
+        {
+          "label": "maze/walk/rnd",
+          "config": "walk/rnd",
+          "method": "walk",
+          "iqm_auc": 0.0,
+          "ci": [
+            0.0,
+            0.0
+          ],
+          "seeds_ok": 1,
+          "seeds_used": 1,
+          "seeds_total": 1,
+          "zero_seeds": 1,
+          "rung": 0,
+          "normalised": 0.0
+        }
+      ]
+    }
+  ],
+  "overall": [
+    {
+      "config": "genetic/rnd",
+      "iqm_normalised": 1.0,
+      "n_tasks": 1
+    },
+    {
+      "config": "ball/rnd",
+      "iqm_normalised": 0.0,
+      "n_tasks": 1
+    },
+    {
+      "config": "uniform/-",
+      "iqm_normalised": 0.0,
+      "n_tasks": 1
+    },
+    {
+      "config": "visited/-",
+      "iqm_normalised": 0.0,
+      "n_tasks": 1
+    },
+    {
+      "config": "walk/rnd",
+      "iqm_normalised": 0.0,
+      "n_tasks": 1
+    }
+  ],
+  "unranked": [],
+  "not_started": 0,
+  "arms": [
+    {
+      "arm": "maze/uniform/-",
+      "group": "maze",
+      "status": "active",
+      "rung": 0,
+      "mean_auc": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "seeds_ok": 1
+    },
+    {
+      "arm": "maze/visited/-",
+      "group": "maze",
+      "status": "active",
+      "rung": 0,
+      "mean_auc": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "seeds_ok": 1
+    },
+    {
+      "arm": "maze/walk/rnd",
+      "group": "maze",
+      "status": "active",
+      "rung": 0,
+      "mean_auc": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "seeds_ok": 1
+    },
+    {
+      "arm": "maze/ball/rnd",
+      "group": "maze",
+      "status": "active",
+      "rung": 0,
+      "mean_auc": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "seeds_ok": 1
+    },
+    {
+      "arm": "maze/genetic/rnd",
+      "group": "maze",
+      "status": "active",
+      "rung": 0,
+      "mean_auc": 0.2,
+      "ci_low": 0.2,
+      "ci_high": 0.2,
+      "seeds_ok": 1
+    }
+  ]
+}

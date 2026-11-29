@@ -701,6 +701,14 @@ class Scheduler:
             raise ValueError(f"rung {rung} out of range 0..{self._last_rung}")
         return list(self._rung_results(self._index[arm], rung))
 
+    def arm_id(self, arm: Arm, rung: int) -> str:
+        """The `RunResult.arm_id` of `arm`'s runs at `rung`. Raises ValueError for a rung the
+        arm never entered."""
+        arm_id = self._id_at.get((self._index[arm], rung))
+        if arm_id is None:
+            raise ValueError(f"{arm.label()} never entered rung {rung}")
+        return arm_id
+
     def seed_failures(self, arm: Arm) -> int:
         """Seed slots of `arm` at its current rung that ended with no ok result."""
         i = self._index[arm]

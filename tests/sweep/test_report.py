@@ -1,106 +1,707 @@
-"""Final report (spec section 6): per-task table, overall normalised IQM, unranked arms.
+"""The sweep's own report (spec 8.1): group states, provisional status, pruned finalists, stop
+reasons, duplicate classes, all ok seeds per arm.
 
-A real `Scheduler` is driven to the end with a fake arm id and hand-picked AUCs, the way
-tests/sweep/test_scheduler.py does. Every seed of an arm gets the same AUC, so each IQM is
-that AUC and the normalised values below are hand-computed.
+Most tests read a hand-built `FakeSource`: `_source(...)` returns exactly the arm states,
+results, group states and decisions its arguments describe. Each named group has `uniform`,
+`point`, one `ball` and one `walk` arm on the final round (rung 2, 5 planned seeds), so the
+group count is the number of groups named. Every seed of an arm has the same AUC unless
+`seeds` says otherwise, so IQMs and normalised scores are hand-computed. One test drives a
+real in-memory `Scheduler` to the end, to pin that it satisfies the report's source protocol.
 """
 
-import dataclasses
 import hashlib
 import json
 import math
-from collections.abc import Callable, Mapping
+import random
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from result_factory import make_result
 
-from resetsweep.sweep.arms import Arm, arm_space
+from resetsweep.sweep.arms import Arm, arm_space, group_label
+from resetsweep.sweep.decisions import Decision, ReasonClass, StopReason
 from resetsweep.sweep.report import (
-    NullReportSink,
     WandbReportSink,
     build_report,
+    render_markdown,
     write_report,
 )
-from resetsweep.sweep.scheduler import Job, Scheduler, SchedulerConfig
+from resetsweep.sweep.scheduler import (
+    LIVE_STATUSES,
+    ArmState,
+    GroupKey,
+    GroupState,
+    Job,
+    Scheduler,
+    SchedulerConfig,
+    Status,
+    group_of,
+)
 from resetsweep.train import RunResult
 
-TASK_A = "acrobot_swingup_sparse"
-TASK_B = "arm_sparse"
 BUDGETS = (10, 30, 90)
-CONFIG = SchedulerConfig(rung_budgets=BUDGETS, tie_seed=7)
-TAILS = (
-    "uniform/-",
-    "point/-",
-    "visited[p_task=0.0]/-",
-    "visited[p_task=0.2]/-",
-    "visited[p_task=0.5]/-",
+SEEDS_PER_RUNG = (2, 3, 5)
+FINAL = 2
+PLANNED = SEEDS_PER_RUNG[FINAL]
+TIE_SEED = 7
+METHODS = ("uniform", "point", "ball", "walk")
+DEFAULT_AUC = {"uniform": 0.1, "point": 0.3, "ball": 0.5, "walk": 0.7}
+PS, RD, AC = "pendulum_sparse", "ramp_deceptive", "acrobot_swingup_sparse"
+
+
+def _arm(task: str, method: str, score: str | None = "random") -> Arm:
+    if method in ("uniform", "point"):
+        return Arm(task, (), method, (), None, ())
+    return Arm(task, (), method, (("p_task", 0.5),), score, ())
+
+
+def _arm_id(arm: Arm, rung: int) -> str:
+    return hashlib.sha256(f"{arm.label()}@{rung}".encode()).hexdigest()[:16]
+
+
+def _results(
+    arm: Arm, rung: int, aucs: Sequence[float | None], *, shared_training: bool = False
+) -> list[RunResult]:
+    """One result per slot k, on seed 100 rung + k; None is a failed slot. With
+    `shared_training` the fingerprint depends on the group and seed only, so every arm built
+    with it trains identically."""
+    out: list[RunResult] = []
+    for k, auc in enumerate(aucs):
+        seed = 100 * rung + k
+        if auc is None:
+            out.append(make_result(_arm_id(arm, rung), seed, status="failed"))
+            continue
+        extra: dict[str, Any] = {}
+        if shared_training:
+            key = f"{group_label(group_of(arm))}@{seed}"
+            extra["train_fingerprint"] = hashlib.sha256(key.encode()).hexdigest()[:16]
+        out.append(
+            make_result(
+                _arm_id(arm, rung),
+                seed,
+                auc=auc,
+                final_success=0.0 if auc == 0.0 else auc,
+                **extra,
+            )
+        )
+    return out
+
+
+def _ok(results: Iterable[RunResult]) -> int:
+    return sum(r.status == "ok" for r in results)
+
+
+@dataclass
+class FakeSource:
+    """A `ReportSource` that returns exactly what it was built with."""
+
+    arm_states: list[ArmState]
+    groups: dict[GroupKey, GroupState]
+    log: list[Decision] = field(default_factory=list[Decision])
+    rung_budgets: tuple[int, ...] = BUDGETS
+
+    def _state(self, arm: Arm) -> ArmState:
+        (st,) = [s for s in self.arm_states if s.arm == arm]
+        return st
+
+    def states(self) -> tuple[ArmState, ...]:
+        return tuple(self.arm_states)
+
+    def rung_results(self, arm: Arm, rung: int) -> list[RunResult]:
+        return [r for r in self._state(arm).results if r.arm_id == _arm_id(arm, rung)]
+
+    def group_states(self) -> dict[GroupKey, GroupState]:
+        return dict(self.groups)
+
+    def decisions(self) -> tuple[Decision, ...]:
+        return tuple(self.log)
+
+    def seed_failures(self, arm: Arm) -> int:
+        st = self._state(arm)
+        results = self.rung_results(arm, st.rung)
+        slots = {r.seed % 1000 for r in results}
+        return len(slots - {r.seed % 1000 for r in results if r.status == "ok"})
+
+    def arm_id(self, arm: Arm, rung: int) -> str:
+        return _arm_id(arm, rung)
+
+
+def _decision(
+    kind: str, group: str, rung: int, reason: ReasonClass, stopped: Iterable[str]
+) -> Decision:
+    return Decision(
+        kind=kind,  # type: ignore[arg-type]
+        group=group,
+        rung=rung,
+        reason=reason,
+        stopped=tuple(sorted(stopped)),
+        tie_seed=TIE_SEED,
+        n_results=0,
+    )
+
+
+def _group_state(
+    group: GroupKey, state: str, rung: int, states: Sequence[ArmState]
+) -> GroupState:
+    return GroupState(
+        group=group,
+        state=state,  # type: ignore[arg-type]
+        rung=rung,
+        seeds_ok={
+            st.arm.label(): _ok(
+                r for r in st.results if r.arm_id == _arm_id(st.arm, rung)
+            )
+            for st in states
+            if st.status in LIVE_STATUSES and st.rung == rung
+        },
+        seeds_planned=SEEDS_PER_RUNG[rung],
+    )
+
+
+def _source(
+    *,
+    complete: Sequence[str] = (),
+    partial: Sequence[str] = (),
+    halted: Sequence[str] = (),
+    pruned_in_final: Sequence[str] = (),
+    seeds: Mapping[str, Sequence[float | None]] | None = None,
+    same_training: Sequence[str] = (),
+) -> FakeSource:
+    """`seeds[method]`: that method's final-round AUCs by slot in every group (a missing slot
+    is a failed one). `pruned_in_final`: arm tails (label without the task) pruned as
+    `dominated` at the final round's checkpoint 2. `same_training`: methods whose runs share a
+    fingerprint on every seed."""
+    seeds = seeds or {}
+    arm_states: list[ArmState] = []
+    groups: dict[GroupKey, GroupState] = {}
+    log: list[Decision] = []
+    for state, tasks in (
+        ("complete", complete),
+        ("partial", partial),
+        ("halted", halted),
+    ):
+        for task in tasks:
+            mine: list[ArmState] = []
+            pruned: list[str] = []
+            for method in METHODS:
+                arm = _arm(task, method)
+                aucs = list(seeds.get(method, [DEFAULT_AUC[method]] * PLANNED))
+                aucs += [None] * (PLANNED - len(aucs))
+                status: Status = "final"
+                reason: StopReason | None = None
+                if arm.label().split("/", 1)[1] in pruned_in_final:
+                    status, reason, aucs = "pruned", "dominated", aucs[:2]
+                    pruned.append(arm.label())
+                elif state == "halted":
+                    status, reason = "halted", "halted"
+                results = _results(
+                    arm, FINAL, aucs, shared_training=method in same_training
+                )
+                mine.append(ArmState(arm, FINAL, results, status, reason))
+            label = group_label((task, ()))
+            if pruned:
+                log.append(_decision("prune", label, FINAL, "dominated", pruned))
+            if state == "halted":
+                stopped = [st.arm.label() for st in mine if st.status == "halted"]
+                log.append(_decision("halt", label, FINAL, "halt", stopped))
+            groups[(task, ())] = _group_state((task, ()), state, FINAL, mine)
+            arm_states += mine
+    return FakeSource(arm_states, groups, log)
+
+
+# The all-zero sweep: pendulum_sparse after an all-zero rung 0. Four arms cut at the promotion
+# by `no_evidence`, and walk/random failed at rung 1 (every seed a training failure).
+_CUT_AT_RUNG0 = (
+    ("genetic", "random"),
+    ("genetic", "rnd"),
+    ("ball", "rnd"),
+    ("walk", "rnd"),
 )
+_n_stopped_arms = len(_CUT_AT_RUNG0) + 1
 
 
-def _arm(task: str, tail: str) -> Arm:
-    (match,) = [a for a in arm_space("rung0") if a.label() == f"{task}/{tail}"]
-    return match
+def _source_after_all_zero_round() -> FakeSource:
+    group: GroupKey = (PS, ())
+    label = group_label(group)
+    states: list[ArmState] = []
+    for method, score in _CUT_AT_RUNG0:
+        arm = _arm(PS, method, score)
+        states.append(
+            ArmState(arm, 0, _results(arm, 0, [0.0, 0.0]), "pruned", "cut_no_evidence")
+        )
+    for method in METHODS:
+        arm = _arm(PS, method)
+        aucs: list[float | None] = (
+            [None, None, None] if method == "walk" else [0.2, 0.2, 0.2]
+        )
+        results = _results(arm, 0, [0.0, 0.0]) + _results(arm, 1, aucs)
+        if method == "walk":
+            states.append(ArmState(arm, 1, results, "failed", "failure"))
+        else:
+            states.append(ArmState(arm, 1, results, "promoted"))
+    cut = [_arm(PS, m, s).label() for m, s in _CUT_AT_RUNG0]
+    log = [
+        _decision("promotion", label, 0, "no_evidence", cut),
+        _decision("fail", label, 1, "failure", [_arm(PS, "walk").label()]),
+    ]
+    return FakeSource(states, {group: _group_state(group, "partial", 1, states)}, log)
 
 
-ARMS = [_arm(t, tail) for t in (TASK_A, TASK_B) for tail in TAILS]
-# A: visited[0.0] wins; B: visited[0.2] wins. uniform below point below the winner.
-AUC = {
-    f"{TASK_A}/uniform/-": 0.1,
-    f"{TASK_A}/point/-": 0.3,
-    f"{TASK_A}/visited[p_task=0.0]/-": 0.9,
-    f"{TASK_B}/uniform/-": 0.2,
-    f"{TASK_B}/point/-": 0.4,
-    f"{TASK_B}/visited[p_task=0.2]/-": 0.6,
-}
-DEFAULT_AUC = 0.15  # the visited arms that get pruned at rung 0
+def _groups(report: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    return {g["task"]: g for g in report["groups"]}
 
 
-def _arm_id(arm: Arm, step_budget: int) -> str:
-    return hashlib.sha256(f"{arm.label()}@{step_budget}".encode()).hexdigest()[:16]
+def _rows(group: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    return {a["method"]: a for a in group["arms"]}
 
 
-def _result(job: Job, auc: float, status: str = "ok") -> RunResult:
-    return make_result(
-        arm_id=_arm_id(job.arm, job.step_budget),
-        seed=job.seed,
-        auc=auc if status == "ok" else math.nan,
-        status=status,
-        error=None if status == "ok" else "CUDA OOM",
-        final_success=0.0 if auc == 0.0 else auc,
-        env_steps_train=job.step_budget,
-        wall_s=1.0,
+# --- provisional and group states ----------------------------------------------------------------
+
+
+def test_report_is_provisional_until_every_group_is_complete() -> None:
+    r = build_report(_source(complete=[PS], partial=[RD]))
+    assert r["provisional"] == "provisional: 1 of 2 groups complete"
+    assert build_report(_source(complete=[PS, RD]))["provisional"] is None
+
+
+def test_a_halted_group_keeps_the_report_provisional() -> None:
+    r = build_report(_source(complete=[PS], halted=[AC]))
+    assert r["provisional"] == "provisional: 1 of 2 groups complete"
+
+
+def test_partial_and_halted_groups_are_listed_not_ranked() -> None:
+    r = build_report(_source(complete=[PS], partial=[RD], halted=[AC]))
+    g = _groups(r)
+    assert (g[RD]["state"], g[RD]["ranked"]) == ("partial", False)
+    assert (g[AC]["state"], g[AC]["ranked"]) == ("halted", False)
+    assert (g[PS]["state"], g[PS]["ranked"]) == ("complete", True)
+    assert all(a["normalised"] is None for a in g[RD]["arms"])
+    assert all(a["rank"] is None for a in g[RD]["arms"] + g[AC]["arms"])
+    assert len(g[RD]["arms"]) == len(g[AC]["arms"]) == len(METHODS)  # listed
+    assert {row["config"] for row in r["overall"]} <= {
+        a["config"] for a in g[PS]["arms"]
+    }
+    assert {row["n_tasks"] for row in r["overall"]} == {
+        1
+    }  # the partial group is left out
+    assert {a["stop_reason"] for a in g[AC]["arms"]} == {"halted"}
+
+
+def test_a_group_short_of_the_final_round_is_not_ranked() -> None:
+    # Rung 1 is the group's highest rung, with every rung-1 seed in: no earlier-rung ranking.
+    r = build_report(_source_after_all_zero_round())
+    (g,) = r["groups"]
+    assert (g["state"], g["ranked"], g["rung"]) == ("partial", False, 1)
+    assert {a["rank"] for a in g["arms"]} == {None}
+    assert {a["normalised"] for a in g["arms"]} == {None}
+    assert r["overall"] == []
+    assert r["provisional"] == "provisional: 0 of 1 groups complete"
+
+
+# --- rows, ranking and normalisation -------------------------------------------------------------
+
+
+def test_a_complete_group_is_ranked_and_normalised_between_uniform_and_the_best() -> (
+    None
+):
+    r = build_report(_source(complete=[PS]))
+    (g,) = r["groups"]
+    assert [(a["method"], a["rank"]) for a in g["arms"]] == [
+        ("walk", 1),
+        ("ball", 2),
+        ("point", 3),
+        ("uniform", 4),
+    ]
+    norm = {a["method"]: a["normalised"] for a in g["arms"]}
+    # (x - 0.1) / (0.7 - 0.1)
+    assert norm == {
+        "walk": pytest.approx(1.0),
+        "ball": pytest.approx(4 / 6),
+        "point": pytest.approx(2 / 6),
+        "uniform": 0.0,
+    }
+    assert g["normalised_reason"] is None
+
+
+def test_overall_is_the_iqm_over_complete_groups_of_each_configs_normalised_score() -> (
+    None
+):
+    r = build_report(
+        _source(complete=[PS, RD], partial=[AC], seeds={"point": [0.4] * PLANNED})
+    )
+    overall = [
+        (row["config"], row["iqm_normalised"], row["n_tasks"]) for row in r["overall"]
+    ]
+    # point: (0.4 - 0.1) / 0.6 = 0.5 in both complete groups
+    assert overall == [
+        ("walk[p_task=0.5]/random", pytest.approx(1.0), 2),
+        ("ball[p_task=0.5]/random", pytest.approx(4 / 6), 2),
+        ("point/-", pytest.approx(0.5), 2),
+        ("uniform/-", 0.0, 2),
+    ]
+
+
+def test_arms_pruned_in_the_final_round_are_in_their_groups_table() -> None:
+    r = build_report(
+        _source(complete=[PS], pruned_in_final=["walk[p_task=0.5]/random"])
+    )
+    row = next(a for a in r["groups"][0]["arms"] if "walk" in a["label"])
+    assert (row["status"], row["stop_reason"], row["normalised"]) == (
+        "pruned",
+        "dominated",
+        None,
+    )
+    assert (row["rank"], row["seeds_ok"], row["iqm_auc"]) == (
+        None,
+        2,
+        pytest.approx(0.7),
+    )
+    # the best ranked arm is now ball, so ball is the top of the scale
+    assert _rows(r["groups"][0])["ball"]["normalised"] == pytest.approx(1.0)
+    assert (
+        r["groups"][0]["arms"][-1]["method"] == "walk"
+    )  # stopped rows after ranked ones
+    assert row["label"] not in {u["label"] for u in r["unranked"]}
+
+
+def test_each_arm_is_scored_on_all_its_ok_seeds() -> None:
+    r = build_report(
+        _source(
+            complete=[PS],
+            seeds={"ball": [0.1, 0.2, 0.3, 0.4, 0.5], "walk": [0.9, 0.9, 0.9, 0.9]},
+        )
+    )
+    rows = _rows(r["groups"][0])
+    assert (
+        rows["ball"]["iqm_auc"] == pytest.approx(0.3) and rows["ball"]["seeds_ok"] == 5
+    )
+    assert (
+        rows["walk"]["seeds_ok"],
+        rows["walk"]["seed_failures"],
+        rows["walk"]["short_seeds"],
+    ) == (
+        4,
+        1,
+        True,
+    )
+    assert rows["ball"]["short_seeds"] is False
+    assert r["seed_policy"] == "all_ok_seeds" and "common_seeds" not in r["groups"][0]
+
+
+def test_an_arm_with_fewer_seeds_than_the_anchor_is_shown_but_not_ranked() -> None:
+    r = build_report(_source(complete=[PS], seeds={"walk": [0.9, 0.9, 0.9, 0.9]}))
+    rows = _rows(r["groups"][0])
+    assert rows["walk"]["iqm_auc"] == pytest.approx(0.9)  # shown, with its 4 seeds
+    assert (rows["walk"]["rank"], rows["walk"]["normalised"]) == (None, None)
+    assert [a["method"] for a in r["groups"][0]["arms"] if a["rank"]] == [
+        "ball",
+        "point",
+        "uniform",
+    ]
+    assert rows["ball"]["normalised"] == pytest.approx(
+        1.0
+    )  # ball, not walk, is the best
+    assert "walk[p_task=0.5]/random" not in {row["config"] for row in r["overall"]}
+
+
+def test_a_short_anchor_gives_no_normalised_score_and_says_why() -> None:
+    r = build_report(_source(complete=[PS], seeds={"uniform": [0.1, 0.1, 0.1, 0.1]}))
+    (g,) = r["groups"]
+    assert {a["normalised"] for a in g["arms"]} == {None}
+    assert g["normalised_reason"] == "uniform has 4 of 5 final seeds"
+    assert r["overall"] == []
+    assert g["ranked"] is True  # ranked by raw AUC among arms with the anchor's seeds
+    assert "uniform has 4 of 5 final seeds" in render_markdown(r)
+
+
+def test_a_group_whose_best_arm_is_uniform_is_not_normalised() -> None:
+    flat = {m: [0.2] * PLANNED for m in METHODS}
+    r = build_report(_source(complete=[PS], seeds=flat))
+    (g,) = r["groups"]
+    assert {a["normalised"] for a in g["arms"]} == {None}
+    assert g["normalised_reason"] == "uniform is the best arm: nothing to scale by"
+    assert r["overall"] == []
+
+
+def test_a_group_without_a_live_uniform_ranks_only_full_arms_and_is_not_normalised() -> (
+    None
+):
+    source = _source(complete=[PS], seeds={"walk": [0.9, 0.9, 0.9, 0.9]})
+    uniform = _arm(PS, "uniform")
+    source.arm_states = [st for st in source.arm_states if st.arm != uniform]
+    gs = source.groups[(PS, ())]
+    seeds_ok = {k: v for k, v in gs.seeds_ok.items() if k != uniform.label()}
+    source.groups[(PS, ())] = replace(gs, seeds_ok=seeds_ok)
+    (g,) = build_report(source)["groups"]
+    assert g["normalised_reason"] == "no live uniform on the final round"
+    assert [(a["method"], a["rank"]) for a in g["arms"]] == [
+        ("ball", 1),
+        ("point", 2),
+        ("walk", None),
+    ]
+
+
+def test_ties_in_a_ranked_group_are_ordered_by_label() -> None:
+    r = build_report(_source(complete=[PS], seeds={"ball": [0.7] * PLANNED}))
+    assert [a["method"] for a in r["groups"][0]["arms"]][:2] == ["ball", "walk"]
+
+
+def test_seeds_ending_at_zero_success_are_counted() -> None:
+    r = build_report(
+        _source(complete=[PS], seeds={"uniform": [0.0, 0.0, 0.1, 0.1, 0.1]})
+    )
+    assert _rows(r["groups"][0])["uniform"]["zero_seeds"] == 2
+
+
+def test_arm_rows_carry_the_arm_id_of_the_ranked_rung() -> None:
+    r = build_report(_source(complete=[PS]))
+    assert all(len(a["arm_id"]) == 16 for a in r["groups"][0]["arms"])
+    assert {a["arm_id"] for a in r["groups"][0]["arms"]} == {
+        _arm_id(_arm(PS, m), FINAL) for m in METHODS
+    }
+
+
+def test_a_seed_count_that_disagrees_with_the_group_state_is_refused() -> None:
+    source = _source(complete=[PS])
+    gs = source.groups[(PS, ())]
+    source.groups[(PS, ())] = replace(
+        gs, seeds_ok={**gs.seeds_ok, _arm(PS, "ball").label(): 4}
+    )
+    with pytest.raises(RuntimeError, match="seeds_ok"):
+        build_report(source)
+
+
+# --- stops and unranked arms ---------------------------------------------------------------------
+
+
+def test_stops_table_counts_arms_by_group_method_and_reason() -> None:
+    r = build_report(_source_after_all_zero_round())
+    assert sum(x["n"] for x in r["stops"]) == _n_stopped_arms
+    assert {"group", "method", "reason", "n"} == set(r["stops"][0])
+    assert any(x["reason"] == "cut_no_evidence" for x in r["stops"])
+    assert [(x["method"], x["reason"], x["n"]) for x in r["stops"]] == [
+        ("ball", "cut_no_evidence", 1),
+        ("genetic", "cut_no_evidence", 2),
+        ("walk", "cut_no_evidence", 1),
+        ("walk", "failure", 1),
+    ]
+    assert {x["group"] for x in r["stops"]} == {PS}
+
+
+def test_stops_count_final_round_prunes_and_halts_once_each() -> None:
+    r = build_report(
+        _source(complete=[PS], halted=[AC], pruned_in_final=["walk[p_task=0.5]/random"])
+    )
+    stops = {(x["group"], x["method"], x["reason"]): x["n"] for x in r["stops"]}
+    assert stops == {
+        (AC, "ball", "halted"): 1,
+        (AC, "point", "halted"): 1,
+        (AC, "uniform", "halted"): 1,
+        (AC, "walk", "dominated"): 1,
+        (PS, "walk", "dominated"): 1,
+    }
+
+
+def test_a_stopped_arm_without_its_logged_decision_is_refused() -> None:
+    source = _source_after_all_zero_round()
+    source.log = source.log[1:]  # drop the promotion that cut four arms
+    with pytest.raises(RuntimeError, match="decision log"):
+        build_report(source)
+
+
+def test_a_stopped_arm_logged_twice_is_refused() -> None:
+    source = _source_after_all_zero_round()
+    source.log.append(source.log[-1])
+    with pytest.raises(RuntimeError, match="twice"):
+        build_report(source)
+
+
+def test_arms_stopped_before_the_final_round_are_listed_as_unranked() -> None:
+    r = build_report(_source_after_all_zero_round())
+    assert [
+        (u["label"], u["status"], u["stop_reason"], u["rung"], u["seeds_ok"])
+        for u in r["unranked"]
+    ] == sorted(
+        (_arm(PS, m, s).label(), "pruned", "cut_no_evidence", 0, 2)
+        for m, s in _CUT_AT_RUNG0
+    )
+    (g,) = r["groups"]
+    walk = _rows(g)["walk"]
+    assert (walk["status"], walk["stop_reason"], walk["seeds_ok"], walk["iqm_auc"]) == (
+        "failed",
+        "failure",
+        0,
+        None,
     )
 
 
-def _drive(
-    s: Scheduler,
-    fails: Callable[[Job], bool] = lambda job: False,
-    auc: Mapping[str, float] = AUC,
+def test_the_arm_table_lists_every_arm_with_status_stop_reason_and_seeds() -> None:
+    source = _source_after_all_zero_round()
+    r = build_report(source)
+    rows = {a["arm"]: a for a in r["arms"]}
+    assert len(r["arms"]) == len(source.arm_states)
+    assert [a["arm"] for a in r["arms"]] == sorted(rows)
+    cut = rows[_arm(PS, "genetic", "rnd").label()]
+    assert (cut["status"], cut["stop_reason"], cut["rung"], cut["seeds_ok"]) == (
+        "pruned",
+        "cut_no_evidence",
+        0,
+        2,
+    )
+    ball = rows[_arm(PS, "ball").label()]
+    assert (ball["status"], ball["rung"], ball["mean_auc"], ball["seeds_ok"]) == (
+        "promoted",
+        1,
+        pytest.approx(0.2),
+        3,
+    )
+
+
+# --- duplicate classes ---------------------------------------------------------------------------
+
+
+def test_duplicate_classes_are_listed_per_group_as_arm_labels() -> None:
+    r = build_report(_source(complete=[PS, RD], same_training=["ball", "walk"]))
+    for task in (PS, RD):
+        assert _groups(r)[task]["duplicates"] == [
+            [_arm(task, "ball").label(), _arm(task, "walk").label()]
+        ]
+    text = render_markdown(r)
+    assert "| class | arms |" in text
+    assert f"| 1 | {_arm(PS, 'ball').label()}, {_arm(PS, 'walk').label()} |" in text
+
+
+def test_a_group_with_no_duplicates_has_an_empty_list() -> None:
+    assert build_report(_source(complete=[PS]))["groups"][0]["duplicates"] == []
+
+
+def test_a_group_whose_runs_carry_no_fingerprint_shows_unknown() -> None:
+    failed = {m: [None] * PLANNED for m in METHODS}
+    r = build_report(_source(halted=[AC], seeds=failed))
+    assert r["groups"][0]["duplicates"] == "unknown"
+    assert "Duplicate classes: unknown" in render_markdown(r)
+
+
+# --- determinism ---------------------------------------------------------------------------------
+
+
+def _shuffled(source: FakeSource, seed: int) -> FakeSource:
+    rng = random.Random(seed)
+    states = [
+        replace(st, results=rng.sample(st.results, len(st.results)))
+        for st in source.arm_states
+    ]
+    rng.shuffle(states)
+    groups = dict(rng.sample(list(source.groups.items()), len(source.groups)))
+    return FakeSource(states, groups, list(source.log))
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: _source(
+            complete=[PS, RD],
+            partial=[AC],
+            pruned_in_final=["walk[p_task=0.5]/random"],
+            seeds={"ball": [0.1, 0.5, 0.3, 0.9, 0.2], "point": [0.4, 0.4, 0.4, 0.4]},
+        ),
+        _source_after_all_zero_round,
+    ],
+)
+def test_the_report_does_not_depend_on_arm_or_result_order(
+    make: Callable[[], FakeSource],
 ) -> None:
-    for _ in range(50):
-        if s.done():
-            return
-        for job in s.next_jobs(1000):
-            status = "failed" if fails(job) else "ok"
-            s.report(_result(job, auc.get(job.arm.label(), DEFAULT_AUC), status))
-    raise AssertionError("scheduler did not finish in 50 passes")
+    want = json.dumps(build_report(make()), allow_nan=False)
+    for seed in range(3):
+        assert (
+            json.dumps(build_report(_shuffled(make(), seed)), allow_nan=False) == want
+        )
 
 
-def _finished(
-    tmp_path: Path, fails: Callable[[Job], bool] = lambda job: False
-) -> Scheduler:
-    s = Scheduler(
-        arms=ARMS, config=CONFIG, state_dir=tmp_path / "state", arm_id_of=_arm_id
+# --- markdown and writing ------------------------------------------------------------------------
+
+
+def test_markdown_shows_the_provisional_line_and_the_stop_table() -> None:
+    text = render_markdown(build_report(_source(complete=[PS], partial=[RD])))
+    assert (
+        "**provisional: 1 of 2 groups complete**" in text
+        and "| group | method | reason | n |" in text
     )
-    _drive(s, fails)
-    return s
 
 
-def _write(tmp_path: Path, s: Scheduler, **kw: object) -> dict:
-    return write_report(
-        s, tmp_path / "report.md", tmp_path / "report.json", NullReportSink(), **kw
-    )  # type: ignore[arg-type]
+def test_markdown_states_each_arms_ok_seeds_and_flags_short_ones() -> None:
+    text = render_markdown(
+        build_report(
+            _source(complete=[PS], seeds={"walk": [0.9, 0.9, 0.9, 0.9], "ball": []})
+        )
+    )
+    walk, ball = _arm(PS, "walk").label(), _arm(PS, "ball").label()
+    (walk_line,) = [
+        line for line in text.splitlines() if line.startswith(f"| - | {walk} |")
+    ]
+    (ball_line,) = [
+        line for line in text.splitlines() if line.startswith(f"| - | {ball} |")
+    ]
+    assert "| 4/5 short |" in walk_line
+    assert "| 0/5 none |" in ball_line
+    assert "| 1 | " + _arm(PS, "point").label() + " |" in text
+
+
+def test_markdown_says_a_partial_group_is_not_ranked() -> None:
+    text = render_markdown(build_report(_source(complete=[PS], partial=[RD])))
+    assert f"### {RD} (partial: listed, not ranked)" in text
+    assert f"### {PS} (complete: ranked on the final round)" in text
+
+
+def test_report_writes_markdown_json_and_tables(tmp_path: Path) -> None:
+    sink = RecordingSink()
+    source = _source(complete=[PS], partial=[RD], same_training=["ball", "walk"])
+
+    report = write_report(
+        source,
+        tmp_path / "report.md",
+        tmp_path / "report.json",
+        sink,
+        extra={"spent_usd": 1.5},
+    )
+
+    assert json.loads((tmp_path / "report.json").read_text()) == json.loads(
+        json.dumps(report)
+    )
+    assert (tmp_path / "report.md").read_text() == render_markdown(report)
+    assert report["extra"] == {"spent_usd": 1.5}
+    assert sorted(sink.tables) == [
+        "arms",
+        "duplicates",
+        "overall",
+        "per_task",
+        "stops",
+        "unranked",
+    ]
+    columns, rows = sink.tables["per_task"]
+    assert columns[:4] == ["group", "arm", "arm_id", "state"]
+    assert len(rows) == 2 * len(METHODS)
+    assert sink.tables["duplicates"][1] == [
+        [PS, 1, _arm(PS, "ball").label()],
+        [PS, 1, _arm(PS, "walk").label()],
+        [RD, 1, _arm(RD, "ball").label()],
+        [RD, 1, _arm(RD, "walk").label()],
+    ]
+    assert sink.summaries[-1]["provisional"] == "provisional: 1 of 2 groups complete"
+    assert sink.summaries[-1]["complete_groups"] == 1.0
+    assert sink.closed is False  # the caller owns the sink
+
+
+def test_build_report_calls_tick_for_each_arm_and_group() -> None:
+    ticks: list[int] = []
+    source = _source(complete=[PS], partial=[RD])
+
+    build_report(source, tick=lambda: ticks.append(1))
+
+    assert len(ticks) >= len(source.arm_states) + len(source.groups)
 
 
 class RecordingSink:
@@ -124,187 +725,6 @@ class RecordingSink:
         self.closed = True
 
 
-def test_report_ranks_only_final_rung_arms_and_lists_pruned(tmp_path: Path) -> None:
-    s = _finished(tmp_path)
-
-    report = _write(tmp_path, s)
-
-    ranked = {
-        g["task"]: [(a["label"], a["rung"], a["seeds_ok"]) for a in g["arms"]]
-        for g in report["groups"]
-        if g["task"] in (TASK_A, TASK_B)
-    }
-    assert ranked == {
-        TASK_A: [
-            (f"{TASK_A}/visited[p_task=0.0]/-", 2, 5),
-            (f"{TASK_A}/point/-", 2, 5),
-            (f"{TASK_A}/uniform/-", 2, 5),
-        ],
-        TASK_B: [
-            (f"{TASK_B}/visited[p_task=0.2]/-", 2, 5),
-            (f"{TASK_B}/point/-", 2, 5),
-            (f"{TASK_B}/uniform/-", 2, 5),
-        ],
-    }
-    unranked = sorted(
-        (a["label"], a["status"], a["rung"])
-        for a in report["unranked"]
-        if a["label"].split("/")[0] in (TASK_A, TASK_B)
-    )
-    assert unranked == sorted(
-        [
-            (f"{TASK_A}/visited[p_task=0.2]/-", "pruned", 0),
-            (f"{TASK_A}/visited[p_task=0.5]/-", "pruned", 0),
-            (f"{TASK_B}/visited[p_task=0.0]/-", "pruned", 0),
-            (f"{TASK_B}/visited[p_task=0.5]/-", "pruned", 0),
-        ]
-    )
-
-
-def test_report_normalises_per_task_between_uniform_and_best(tmp_path: Path) -> None:
-    report = _write(tmp_path, _finished(tmp_path))
-
-    norm = {
-        a["label"]: a["normalised"]
-        for g in report["groups"]
-        if g["task"] in (TASK_A, TASK_B)
-        for a in g["arms"]
-    }
-
-    # A: (0.3 - 0.1) / (0.9 - 0.1) = 0.25; B: (0.4 - 0.2) / (0.6 - 0.2) = 0.5
-    assert norm == {
-        f"{TASK_A}/visited[p_task=0.0]/-": pytest.approx(1.0),
-        f"{TASK_A}/point/-": pytest.approx(0.25),
-        f"{TASK_A}/uniform/-": 0.0,
-        f"{TASK_B}/visited[p_task=0.2]/-": pytest.approx(1.0),
-        f"{TASK_B}/point/-": pytest.approx(0.5),
-        f"{TASK_B}/uniform/-": 0.0,
-    }
-
-
-def test_report_overall_is_iqm_of_normalised_scores_across_tasks(
-    tmp_path: Path,
-) -> None:
-    report = _write(tmp_path, _finished(tmp_path))
-
-    overall = [
-        (row["config"], row["iqm_normalised"], row["n_tasks"])
-        for row in report["overall"]
-    ]
-
-    # The dense groups that rung 1 adds score DEFAULT_AUC for every arm, uniform included, so
-    # best == uniform: they have no scale and stay out of the overall IQM.
-    # point: IQM of [0.25, 0.5] keeps both (floor(0.25 * 2) = 0 trimmed) = 0.375
-    assert overall == [
-        ("visited[p_task=0.0]/-", pytest.approx(1.0), 1),
-        ("visited[p_task=0.2]/-", pytest.approx(1.0), 1),
-        ("point/-", pytest.approx(0.375), 2),
-        ("uniform/-", 0.0, 2),
-    ]
-
-
-def test_report_counts_seeds_ending_at_zero(tmp_path: Path) -> None:
-    AUC_ZERO = {**AUC, f"{TASK_A}/uniform/-": 0.0}
-    s = Scheduler(
-        arms=ARMS, config=CONFIG, state_dir=tmp_path / "state", arm_id_of=_arm_id
-    )
-    _drive(s, auc=AUC_ZERO)
-
-    report = _write(tmp_path, s)
-
-    zeros = {a["label"]: a["zero_seeds"] for g in report["groups"] for a in g["arms"]}
-    assert (zeros[f"{TASK_A}/uniform/-"], zeros[f"{TASK_A}/point/-"]) == (5, 0)
-
-
-def test_report_a_group_whose_uniform_failed_is_halted_not_ranked(
-    tmp_path: Path,
-) -> None:
-    # Spec 4.5: a uniform with no ok seed at the rung's last checkpoint halts its group
-    # (`anchor_failed`), so the report has no anchorless group to rank by raw AUC.
-    uniform_a = _arm(TASK_A, "uniform/-")
-    s = _finished(tmp_path, fails=lambda job: job.arm == uniform_a)
-
-    report = _write(tmp_path, s)
-
-    assert s.halted_groups() == [(TASK_A, ())]  # guard: the halt happened
-    assert TASK_A not in {g["task"] for g in report["groups"]}
-    unranked = {a["label"]: (a["status"], a["rung"]) for a in report["unranked"]}
-    assert unranked[f"{TASK_A}/uniform/-"] == ("failed", 0)
-    assert unranked[f"{TASK_A}/point/-"] == ("halted", 0)
-    point = next(row for row in report["overall"] if row["config"] == "point/-")
-    assert point["n_tasks"] == 1  # task B only
-
-
-def test_report_group_without_a_ranked_uniform_is_unscaled(tmp_path: Path) -> None:
-    # A sweep stopped before uniform's rung-0 results came in: no uniform row to scale by.
-    uniform_a = _arm(TASK_A, "uniform/-")
-    s = Scheduler(arms=ARMS, config=CONFIG, state_dir=None, arm_id_of=_arm_id)
-    for job in s.next_jobs(1000):
-        if job.arm != uniform_a:
-            s.report(_result(job, AUC.get(job.arm.label(), DEFAULT_AUC)))
-
-    report = build_report(s, rank_rung=0)
-
-    group_a = next(g for g in report["groups"] if g["task"] == TASK_A)
-    assert f"{TASK_A}/uniform/-" not in {a["label"] for a in group_a["arms"]}
-    assert group_a["scaled"] is False
-    assert {a["normalised"] for a in group_a["arms"]} == {None}
-
-
-def test_report_rank_rung_zero_ranks_rung0_survivors(tmp_path: Path) -> None:
-    s = Scheduler(
-        arms=ARMS, config=CONFIG, state_dir=tmp_path / "state", arm_id_of=_arm_id
-    )
-    for job in s.next_jobs(1000):
-        s.report(_result(job, AUC.get(job.arm.label(), DEFAULT_AUC)))
-    s.promotions()
-
-    report = _write(tmp_path, s, rank_rung=0)
-
-    group_a = next(g for g in report["groups"] if g["task"] == TASK_A)
-    assert [(a["label"], a["rung"], a["seeds_ok"]) for a in group_a["arms"]] == [
-        (f"{TASK_A}/visited[p_task=0.0]/-", 0, 2),
-        (f"{TASK_A}/point/-", 0, 2),
-        (f"{TASK_A}/uniform/-", 0, 2),
-    ]
-
-
-def test_report_writes_markdown_and_json(tmp_path: Path) -> None:
-    s = _finished(tmp_path)
-
-    report = _write(tmp_path, s, extra={"spent_usd": 12.5})
-
-    md = (tmp_path / "report.md").read_text()
-    assert json.loads((tmp_path / "report.json").read_text()) == json.loads(
-        json.dumps(report)
-    )
-    assert report["extra"] == {"spent_usd": 12.5}
-    assert f"| {TASK_A}/visited[p_task=0.0]/- |" in md
-    assert "## Unranked arms" in md
-
-
-def test_report_logs_wandb_tables_to_sink(tmp_path: Path) -> None:
-    sink = RecordingSink()
-
-    write_report(_finished(tmp_path), tmp_path / "r.md", tmp_path / "r.json", sink)
-
-    assert sorted(sink.tables) == ["arms", "overall", "per_task", "unranked"]
-    columns, rows = sink.tables["per_task"]
-    assert columns[:3] == ["group", "arm", "iqm_auc"]
-    assert {f"{TASK_A}/point/-", f"{TASK_B}/point/-"} <= {row[1] for row in rows}
-    assert sink.closed is False  # the caller owns the sink
-
-
-def test_report_group_where_uniform_is_best_has_no_scale(tmp_path: Path) -> None:
-    report = _write(tmp_path, _finished(tmp_path))
-
-    dense = next(g for g in report["groups"] if g["task"] == "pendulum_dense")
-
-    # every arm on pendulum_dense scored DEFAULT_AUC: best == uniform, nothing to divide by
-    assert dense["scaled"] is False
-    assert {a["normalised"] for a in dense["arms"]} == {None}
-
-
 def test_wandb_report_sink_logs_tables_in_disabled_mode(tmp_path: Path) -> None:
     sink = WandbReportSink(
         project="p", group="sweep-test", mode="disabled", config={"sweep_id": "x"}
@@ -312,12 +732,12 @@ def test_wandb_report_sink_logs_tables_in_disabled_mode(tmp_path: Path) -> None:
     try:
         sink.log(1.0, {"spent_usd": 0.5, "jobs_running": 2.0})
         report = write_report(
-            _finished(tmp_path), tmp_path / "r.md", tmp_path / "r.json", sink
+            _source(complete=[PS]), tmp_path / "r.md", tmp_path / "r.json", sink
         )
     finally:
         sink.close()
 
-    assert report["rank_rung"] == 2
+    assert report["provisional"] is None
 
 
 def test_wandb_report_sink_rejects_secret_like_config_keys() -> None:
@@ -327,169 +747,78 @@ def test_wandb_report_sink_rejects_secret_like_config_keys() -> None:
         )
 
 
-def _to_final_rung(tmp_path: Path) -> tuple[Scheduler, list[Job]]:
-    """Drive every rung below the last; return the scheduler and its first final-rung jobs."""
+# --- a real scheduler ----------------------------------------------------------------------------
+
+TASK_A = "acrobot_swingup_sparse"
+TASK_B = "arm_sparse"
+REAL_TAILS = (
+    "uniform/-",
+    "point/-",
+    "visited[p_task=0.0]/-",
+    "visited[p_task=0.2]/-",
+    "visited[p_task=0.5]/-",
+)
+REAL_AUC = {
+    f"{TASK_A}/uniform/-": 0.1,
+    f"{TASK_A}/point/-": 0.3,
+    f"{TASK_A}/visited[p_task=0.0]/-": 0.9,
+    f"{TASK_B}/uniform/-": 0.2,
+    f"{TASK_B}/point/-": 0.4,
+    f"{TASK_B}/visited[p_task=0.2]/-": 0.6,
+}
+
+
+def _real_arm(task: str, tail: str) -> Arm:
+    (match,) = [a for a in arm_space("rung0") if a.label() == f"{task}/{tail}"]
+    return match
+
+
+def _real_result(job: Job) -> RunResult:
+    auc = REAL_AUC.get(job.arm.label(), 0.15)
+    return make_result(
+        hashlib.sha256(f"{job.arm.label()}@{job.step_budget}".encode()).hexdigest()[
+            :16
+        ],
+        job.seed,
+        auc=auc,
+        final_success=auc,
+        env_steps_train=job.step_budget,
+    )
+
+
+def test_a_finished_real_scheduler_gives_a_complete_report() -> None:
+    arms = [_real_arm(t, tail) for t in (TASK_A, TASK_B) for tail in REAL_TAILS]
     s = Scheduler(
-        arms=ARMS, config=CONFIG, state_dir=tmp_path / "state", arm_id_of=_arm_id
+        arms=arms,
+        config=SchedulerConfig(rung_budgets=BUDGETS, tie_seed=TIE_SEED),
+        state_dir=None,
+        arm_id_of=lambda arm, b: hashlib.sha256(
+            f"{arm.label()}@{b}".encode()
+        ).hexdigest()[:16],
     )
     for _ in range(50):
-        jobs = s.next_jobs(1000)
-        final = [j for j in jobs if j.rung == 2]
-        if final:
-            return s, final
-        for job in jobs:
-            s.report(_result(job, AUC.get(job.arm.label(), DEFAULT_AUC)))
-    raise AssertionError("never reached the final rung")
+        if s.done():
+            break
+        for job in s.next_jobs(1000):
+            s.report(_real_result(job))
+    assert s.done()  # guard: the sweep finished
 
+    r = build_report(s)
 
-def test_report_ranks_on_common_seed_count_after_budget_stop_mid_final_rung(
-    tmp_path: Path,
-) -> None:
-    # The budget stops the sweep with uniform at 3 final seeds, point at 4, visited[0.0] at 5.
-    s, final = _to_final_rung(tmp_path)
-    v00 = _arm(TASK_A, "visited[p_task=0.0]/-")
-    seeds = {_arm(TASK_A, "uniform/-"): 3, _arm(TASK_A, "point/-"): 4, v00: 5}
-    # slots 3 and 4 (seeds 203 and 204: the final rung runs 200 .. 204) must not count
-    v00_auc = {0: 0.9, 1: 0.9, 2: 0.9, 3: 0.1, 4: 0.1}
-    for job in final:
-        slot = job.seed - 200
-        if job.arm in seeds and slot < seeds[job.arm]:
-            auc = v00_auc[slot] if job.arm == v00 else AUC[job.arm.label()]
-            s.report(_result(job, auc))
-
-    report = _write(tmp_path, s)
-
-    group_a = next(g for g in report["groups"] if g["task"] == TASK_A)
-    rows = {
-        a["label"]: (a["seeds_ok"], a["seeds_used"], a["iqm_auc"])
-        for a in group_a["arms"]
-    }
-    assert (group_a["common_seeds"], group_a["insufficient_seeds"]) == (3, False)
-    # With all 5 seeds the IQM would be mean(0.1, 0.9, 0.9) = 0.633; on seeds 200-202 it is 0.9.
-    assert rows == {
-        v00.label(): (5, 3, pytest.approx(0.9)),
-        f"{TASK_A}/point/-": (4, 3, pytest.approx(0.3)),
-        f"{TASK_A}/uniform/-": (3, 3, pytest.approx(0.1)),
-    }
-
-
-def test_report_flags_group_with_fewer_than_two_common_seeds(tmp_path: Path) -> None:
-    s = Scheduler(
-        arms=ARMS, config=CONFIG, state_dir=tmp_path / "state", arm_id_of=_arm_id
-    )
-    # Only seed 0 of each arm has come back (seed 1 still running): one common seed.
-    for job in [j for j in s.next_jobs(1000) if j.seed == 0]:
-        s.report(_result(job, AUC.get(job.arm.label(), DEFAULT_AUC)))
-
-    report = _write(tmp_path, s, rank_rung=0)
-
-    group_a = next(g for g in report["groups"] if g["task"] == TASK_A)
-    md = (tmp_path / "report.md").read_text()
-    assert (group_a["common_seeds"], group_a["insufficient_seeds"]) == (1, True)
-    assert "insufficient seeds: ranked on 1 seed per arm" in md
-
-
-def test_report_arm_table_has_mean_ci_rung_and_status(tmp_path: Path) -> None:
-    sink = RecordingSink()
-
-    report = write_report(
-        _finished(tmp_path), tmp_path / "r.md", tmp_path / "r.json", sink
-    )
-
-    columns, rows = sink.tables["arms"]
-    by_arm = {row[0]: dict(zip(columns, row, strict=True)) for row in rows}
-    v00 = by_arm[f"{TASK_A}/visited[p_task=0.0]/-"]
-    pruned = by_arm[f"{TASK_A}/visited[p_task=0.5]/-"]
-    assert columns == [
-        "arm",
-        "group",
-        "status",
-        "rung",
-        "mean_auc",
-        "ci_low",
-        "ci_high",
-        "seeds_ok",
+    assert r["provisional"] is None
+    assert {g["state"] for g in r["groups"]} == {"complete"}
+    a = _groups(r)[TASK_A]
+    assert [(row["label"], row["rank"]) for row in a["arms"] if row["rank"]] == [
+        (f"{TASK_A}/visited[p_task=0.0]/-", 1),
+        (f"{TASK_A}/point/-", 2),
+        (f"{TASK_A}/uniform/-", 3),
     ]
-    assert (v00["status"], v00["rung"], v00["mean_auc"], v00["seeds_ok"]) == (
-        "final",
-        2,
-        pytest.approx(0.9),
-        5,
-    )
-    assert (pruned["status"], pruned["rung"], pruned["seeds_ok"]) == ("pruned", 0, 2)
-    assert len(report["arms"]) == len(rows)
-
-
-def test_build_report_calls_tick_for_each_group(tmp_path: Path) -> None:
-    ticks: list[int] = []
-
-    report = build_report(_finished(tmp_path), tick=lambda: ticks.append(1))
-
-    assert len(ticks) >= len(report["groups"]) > 0
-
-
-# --- provisional fallback (final-review ruling C2c) ----------------------------------------------
-
-PROVISIONAL_1 = "provisional: ranked at rung 1, final rung not reached"
-
-
-def test_report_falls_back_to_highest_rung_with_two_common_seeds(
-    tmp_path: Path,
-) -> None:
-    s, final = _to_final_rung(
-        tmp_path
-    )  # rung 1 done (3 seeds each); no final result yet
-    assert final
-    sink = RecordingSink()
-
-    report = write_report(s, tmp_path / "report.md", tmp_path / "report.json", sink)
-
-    assert report["rank_rung"] == 1
-    assert report["provisional"] == PROVISIONAL_1
-    assert {g["common_seeds"] for g in report["groups"]} == {3}
-    assert PROVISIONAL_1 in (tmp_path / "report.md").read_text()
-    assert (
-        json.loads((tmp_path / "report.json").read_text())["provisional"]
-        == PROVISIONAL_1
-    )
-    assert sink.summaries[-1]["provisional"] == PROVISIONAL_1
-
-
-def test_report_at_rung0_orders_rows_by_iqm_then_label(tmp_path: Path) -> None:
-    # Two arms of task A have an AUC; the rest tie at 0. visited[0.2] reached success early
-    # at AUC 0, which the old rung-0 key ranked above the other zeros: it must not move.
-    s = Scheduler(
-        arms=ARMS, config=CONFIG, state_dir=tmp_path / "state", arm_id_of=_arm_id
-    )
-    v02 = _arm(TASK_A, "visited[p_task=0.2]/-")
-    aucs = {
-        _arm(TASK_A, "visited[p_task=0.5]/-").label(): 0.3,
-        _arm(TASK_A, "point/-").label(): 0.1,
+    assert _rows(a)["point"]["normalised"] == pytest.approx(0.25)  # (0.3 - 0.1) / 0.8
+    assert {row["arm_id"] for row in a["arms"]} == {
+        s.arm_id(st.arm, FINAL)
+        for st in s.states()
+        if group_of(st.arm) == (TASK_A, ()) and st.rung == FINAL
     }
-    for job in s.next_jobs(1000):
-        result = _result(job, aucs.get(job.arm.label(), 0.0))
-        if job.arm == v02:
-            result = dataclasses.replace(
-                result, reached_success=True, steps_to_first_success=5
-            )
-        s.report(result)
-
-    report = _write(tmp_path, s)
-
-    assert report["rank_rung"] == 0
-    assert (
-        report["provisional"] == "provisional: ranked at rung 0, final rung not reached"
-    )
-    group_a = next(g for g in report["groups"] if g["task"] == TASK_A)
-    rows = [(r["iqm_auc"], r["label"]) for r in group_a["arms"]]
-    assert len(rows) > 3 and rows == sorted(rows, key=lambda r: (-r[0], r[1]))
-    assert [label for _, label in rows[:2]] == list(aucs)
-    assert rows[2][1] != v02.label()  # the zeros are in label order; v02 is not first
-
-
-def test_report_on_finished_sweep_is_not_provisional(tmp_path: Path) -> None:
-    report = _write(tmp_path, _finished(tmp_path))
-
-    assert report["rank_rung"] == 2
-    assert report["provisional"] is None
-    assert "provisional" not in (tmp_path / "report.md").read_text()
+    n_stopped = sum(st.status not in LIVE_STATUSES for st in s.states())
+    assert n_stopped > 0 and sum(x["n"] for x in r["stops"]) == n_stopped
+    assert not math.isnan(sum(row["iqm_normalised"] for row in r["overall"]))

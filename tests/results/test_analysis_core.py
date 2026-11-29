@@ -1,11 +1,15 @@
 """Core analysis: per-round arm rows, leaderboards with verdicts, and the report cross-check.
 
-Records are hand-built. The two `test_cross_check_matches_build_report_*` tests use the sweep's own
-`report.build_report` as the oracle for membership, k, order, IQM and normalisation.
+Records are hand-built. The cross-check tests compare against two reports that the sweep's
+`report.build_report` wrote for the states below before task 9 (the report of spec 8.1 has no
+`rank_rung` or `common_seeds`), frozen in `fixtures/pre_task9_report_round{0,2}.json`; task 25
+moves the cross-check onto the new report (spec 8.2).
 """
 
+import json
 import math
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -20,7 +24,6 @@ from resetsweep.results.analysis import (
 )
 from resetsweep.results.records import RunKind, RunRecord, Status
 from resetsweep.sweep.arms import Arm, group_label
-from resetsweep.sweep.report import build_report
 from resetsweep.sweep.scheduler import ArmState, group_of
 from resetsweep.sweep.stats import bootstrap_ci
 from resetsweep.train import RunResult
@@ -1161,9 +1164,17 @@ def _final_round_states() -> list[ArmState]:
     ]
 
 
+def _pre_task9_report(name: str) -> dict[str, Any]:
+    """`build_report(_Source(states), rank_rung=...)` as it was before task 9, for the states
+    of `_final_round_states` (round2) and of `test_cross_check_matches_build_report_at_round_zero`
+    (round0)."""
+    path = Path(__file__).parent / "fixtures" / f"pre_task9_report_{name}.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def test_cross_check_matches_build_report_at_the_final_round():
     states = _final_round_states()
-    report = build_report(_Source(states), rank_rung=2)
+    report = _pre_task9_report("round2")
     rows = leaderboards(
         arm_rounds(_records(states), _arm_status(states)),
         round=2,
@@ -1207,7 +1218,7 @@ def test_cross_check_matches_build_report_at_round_zero():
         )
         for (method, score), (auc, reached, steps) in arms.items()
     ]
-    report = build_report(_Source(states), rank_rung=0)
+    report = _pre_task9_report("round0")
     rows = leaderboards(
         arm_rounds(_records(states), _arm_status(states)),
         round=0,
@@ -1226,7 +1237,7 @@ def test_cross_check_matches_build_report_at_round_zero():
 
 def _matching_pair() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     states = _final_round_states()
-    report = build_report(_Source(states), rank_rung=2)
+    report = _pre_task9_report("round2")
     rows = leaderboards(
         arm_rounds(_records(states), _arm_status(states)),
         round=2,

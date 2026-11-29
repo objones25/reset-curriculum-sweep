@@ -54,12 +54,14 @@ Live per-sweep metrics (spec 5.6) go to `state_dir/sweep_metrics.jsonl` and the 
 run every `HEARTBEAT_S` and when the loop stops. A W&B failure, at start or mid-run, is logged,
 counted in `sink_errors` (in the JSONL) and never stops the sweep (`GuardedSweepSink`). Metrics: spend, projected spend (spend + the pod time owed to jobs in flight), jobs
 running and done, arms by status, and the current rung per group. The report adds the arm
-table (mean, CI, rung, status) and the final ranking to the same run.
+table (mean, CI, rung, status, stop reason), the per-group tables, the stop counts and the
+duplicate classes to the same run.
 
 `SWEEP_SMOKE=1`: calibrate the pendulum family only (plus the arm-family probes:
 `visited` and `buffer_scored` on arm_sparse), then run only `uniform` and `visited` (p_task 0.5)
-on `pendulum_sparse` and `uniform` on `maze_trap` for one rung of r0, and rank that rung in the
-report (final-review I8). After calibration, smoke also projects the FULL ladder
+on `pendulum_sparse` and `uniform` on `maze_trap` for one rung of r0 (final-review I8). Its
+report lists those groups as partial, not ranked: the report ranks only complete groups, on
+their final round (spec 8.1). After calibration, smoke also projects the FULL ladder
 (`project_full_ladder`, smoke-patch item 2): what `size_rungs` would give the full arm set at
 `SWEEP_PROJECT_CAP_USD` (default 100; the launcher passes the account cap) minus the $5 margin
 and the whole $10 calibration cap, using smoke-calibrated throughput (measured only for the
@@ -1285,7 +1287,6 @@ def _final_report(
     state: Path,
     sink: ReportSink,
     *,
-    smoke: bool,
     extra: Mapping[str, float | str],
     tick: Callable[[], None] = lambda: None,
 ) -> None:
@@ -1294,7 +1295,6 @@ def _final_report(
         state / "report.md",
         state / "report.json",
         sink,
-        rank_rung=0 if smoke else None,
         extra=extra,
         tick=tick,
     )
@@ -1532,9 +1532,7 @@ def _run_sweep(
         "n_workers": float(plan.n_workers),
         **projection,
     }
-    _final_report(
-        scheduler, state, sink, smoke=settings.smoke, extra=extra, tick=guard.heartbeat
-    )
+    _final_report(scheduler, state, sink, extra=extra, tick=guard.heartbeat)
     guard.flush()
     _log.info(
         "report written to %s; stopped: %s; spent %.2f of %.2f USD",
@@ -1641,21 +1639,11 @@ def report_main(argv: list[str] | None = None) -> int:
     if not (state / STATE_FILE).exists():
         _log.error("%s has no %s: nothing to rebuild", state, STATE_FILE)
         return 2
-    meta_path = state / META_FILE
-    meta = (
-        json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
-    )
     scheduler = Scheduler.load(state, arm_id_of=_saved_arm_ids(state))
     sweep_id_path = state / "sweep_id.txt"
     extra: dict[str, float | str] = {"stop_reason": "rebuilt offline by sweep-report"}
     if sweep_id_path.exists():
         extra["sweep_id"] = sweep_id_path.read_text(encoding="utf-8").strip()
-    _final_report(
-        scheduler,
-        state,
-        NullReportSink(),
-        smoke=meta.get("mode") == "smoke",
-        extra=extra,
-    )
+    _final_report(scheduler, state, NullReportSink(), extra=extra)
     _log.info("report rebuilt in %s", state / "report.md")
     return 0

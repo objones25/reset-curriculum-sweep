@@ -138,8 +138,13 @@ and the volume delete command.
   done, arms by status, current rung per group) and, at the end, the arm table and ranking.
 - **Network volume**, mounted at `/workspace`:
   - `/workspace/sweep/` for a full sweep, `/workspace/sweep-smoke/` for a smoke run
-  - `report.md` and `report.json`: arm table (mean, CI, rung, status) and final ranking.
-    If the final rung was not reached, the ranking is marked "provisional: ranked at rung k".
+  - `report.md` and `report.json`: each group with its state (`complete`, `partial` or
+    `halted`) and a table of every arm on its highest rung (status, stop reason, IQM and CI
+    on all its ok seeds, ok seeds of planned), its duplicate classes, the stops per group,
+    method and reason, the arms stopped earlier, and the arm table. Only complete groups are
+    ranked, on their final round, and only they count in the overall score; until every group
+    is complete the report says "provisional: n of m groups complete". A smoke run's groups
+    are listed, not ranked.
     To rebuild both from the saved state (no W&B, while no `sweep-run` uses the dir):
     `uv run sweep-report --state-dir /workspace/sweep`
   - `sweep_metrics.jsonl`: a local copy of every live sweep metric (also holds `sink_errors`

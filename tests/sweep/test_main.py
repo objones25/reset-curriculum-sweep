@@ -674,6 +674,9 @@ def test_smoke_mode_runs_uniform_and_visited_on_pendulum_and_uniform_on_maze_tra
     assert calib_tasks <= {"pendulum_dense", "pendulum_sparse", "arm_sparse"}
     assert probes == {"visited", "buffer_scored"}
     assert sorted(len(g["arms"]) for g in report["groups"]) == [1, 2]
+    # smoke stops after rung 0: its groups are listed, not ranked (spec 8.1, no fallback)
+    assert report["provisional"] == "provisional: 0 of 2 groups complete"
+    assert {(g["state"], g["ranked"]) for g in report["groups"]} == {("partial", False)}
     assert "per_task" in sink.tables
     # every smoke job (3 arms x 2 rung-0 seeds) finished ok under the automatic r0, and the
     # sizing (not a cap) set r0
@@ -689,7 +692,14 @@ def test_main_logs_report_to_sweep_level_sink(
 
     _run(_env(tmp_path, SWEEP_SMOKE="1"), clock, pool_factory, sink)
 
-    assert sorted(sink.tables) == ["arms", "overall", "per_task", "unranked"]
+    assert sorted(sink.tables) == [
+        "arms",
+        "duplicates",
+        "overall",
+        "per_task",
+        "stops",
+        "unranked",
+    ]
     assert sink.summaries[-1]["spent_usd"] > 0
     assert sink.closed is True
 

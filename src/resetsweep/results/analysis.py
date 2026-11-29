@@ -39,7 +39,6 @@ from resetsweep.results.inference import (
 from resetsweep.results.records import RunRecord
 from resetsweep.sweep.arms import group_label
 from resetsweep.sweep.duplicates import RunKey, duplicate_classes
-from resetsweep.sweep.report import MIN_COMMON_SEEDS
 from resetsweep.sweep.scheduler import ANCHOR_METHOD, LIVE_STATUSES
 from resetsweep.sweep.stats import bootstrap_ci, iqm, normalise
 
@@ -51,6 +50,9 @@ BH_Q: Final = 0.10
 # smallest exact p of 2/6, which can never be rejected at q = 0.10.
 MIN_SEEDS_VERDICT: Final = 3
 CROSS_CHECK_TOLERANCE: Final = 1e-12
+# The leaderboard's common-seed floor: a group with fewer common ok seeds is flagged. Kept here
+# since the sweep's report (spec 8.1, task 9) has no common seed count; task 26 replaces it.
+MIN_COMMON_SEEDS: Final = 2
 
 EVIDENCE: Final[Mapping[int, str]] = {
     0: "descriptive",
