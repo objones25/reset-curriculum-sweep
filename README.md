@@ -147,7 +147,7 @@ and the volume delete command.
 | `--repo-url URL` | Repo the pod clones. Default: `git remote get-url origin`. |
 | `--dry-run` | Print the request bodies, create nothing. |
 | `--smoke` | Short GPU smoke run (`SWEEP_SMOKE=1`). Uses state dir `/workspace/sweep-smoke`. |
-| `--pilot PATH` | Run the pilot spec at `PATH` (repo-relative, e.g. `pilots/learnability.toml`, committed in the commit the pod checks out, unchanged on disk) instead of the sweep: `SWEEP_PILOT=PATH`, state dir `/workspace/pilot-<spec name>`. Checked before any RunPod request (exit 2 if bad). Not with `--smoke`. |
+| `--pilot PATH` | Run the pilot spec at `PATH` (repo-relative, e.g. `pilots/learnability.toml`, committed in the commit the pod checks out, byte for byte the same on disk) instead of the sweep: `SWEEP_PILOT=PATH`, state dir `/workspace/pilot-<spec name>`. Checked before any RunPod request (exit 2 if bad). Not with `--smoke`. |
 | `--r0-steps N` | Rung-0 env steps per run (`SWEEP_R0_STEPS`, a positive integer), in place of the in-pod sizing; rung 1 runs 3 N. |
 
 ## Where results land

@@ -69,8 +69,8 @@ state dir made by the other mode.
 Pilots (spec 9.3): `--pilot PATH` (a pilot spec, relative to the repo root, which is the
 working directory, e.g. `pilots/learnability.toml`; not with `--smoke`) runs that pilot
 instead of the sweep. PATH must be repo-relative without `..`, be in the commit the pod
-checks out (`git show <ref>:PATH`) with the same content as on disk, and load; otherwise it
-is refused (exit 2) before any RunPod request. The pod gets `SWEEP_PILOT=PATH` and
+checks out (`git rev-parse <ref>:PATH`) with exactly the bytes on disk (`git hash-object`),
+and load; otherwise it is refused (exit 2) before any RunPod request. The pod gets `SWEEP_PILOT=PATH` and
 `SWEEP_STATE_DIR=/workspace/pilot-<spec name>`. Nothing else changes: the same cap, ledger,
 budget check and dry run.
 
@@ -758,14 +758,14 @@ def _committed_pilot_name(run_git: GitRunner, path: str, ref: str) -> str:
     )  # heavy (tasks, torch): only for --pilot
 
     try:
-        committed = run_git("show", f"{ref}:{path}")
+        committed = run_git("rev-parse", f"{ref}:{path}")
     except GitError as e:
         raise GitError(
             f"{path} is not in commit {ref}, which the pod checks out ({e}); commit and push "
             "it, or pass --ref"
         ) from e
-    local = Path(path).read_text(encoding="utf-8")
-    if committed.strip() != local.strip():
+    # Blob ids compare the exact bytes, whitespace included (the git runner strips output).
+    if run_git("hash-object", "--", path) != committed:
         raise ValueError(
             f"{path} differs from the version in commit {ref}, which the pod would run; "
             "commit and push the change"

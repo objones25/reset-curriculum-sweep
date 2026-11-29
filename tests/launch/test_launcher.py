@@ -5,6 +5,7 @@ volume costs 20 * 0.07 / 730 USD/h. The 4090's fake price is 0.69 USD/h.
 """
 
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -63,11 +64,20 @@ class FakeGit:
             if self.fail_ls_remote:
                 raise GitError("git ls-remote failed (repository not found)")
             return "\n".join(f"{sha}\t{ref}" for ref, sha in self.refs.items())
-        if args[0] == "show" and len(args) == 2:
+        if args[0] == "rev-parse" and len(args) == 2 and ":" in args[1]:
             if args[1] not in self.files:
-                raise GitError(f"git show {args[1]} failed (path not in commit)")
-            return self.files[args[1]].strip()  # _git strips its output
+                raise GitError(f"git rev-parse {args[1]} failed (path not in commit)")
+            return _blob_sha(self.files[args[1]].encode())
+        if args[0] == "hash-object" and len(args) == 3 and args[1] == "--":
+            return _blob_sha(Path(args[2]).read_bytes())
         raise AssertionError(f"unexpected git call {args}")
+
+
+def _blob_sha(data: bytes) -> str:
+    """What `git hash-object` prints for `data`: sha1 of the blob header and the bytes."""
+    import hashlib
+
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 VOLUME_USD_PER_H = 20 * 0.07 / 730
@@ -1630,12 +1640,21 @@ def test_pilot_must_be_a_committed_repo_relative_file(
     assert fake_runpod.requests == []
 
 
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda t: t.replace("budget_steps = 1000", "budget_steps = 2000"),
+        lambda t: t + "\n",  # whitespace only: still not the committed file
+    ],
+    ids=["a value", "a trailing newline"],
+)
 def test_a_pilot_with_uncommitted_changes_is_refused(
     fake_runpod: FakeRunPod,
     env_file: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    edit: Callable[[str], str],
 ) -> None:
     (tmp_path / "pilots").mkdir()
     spec = tmp_path / "pilots" / "p.toml"
@@ -1644,9 +1663,7 @@ def test_a_pilot_with_uncommitted_changes_is_refused(
         '[[groups]]\ntask = "maze"\n'
     )
     git = _committed("pilots/p.toml", root=tmp_path)
-    spec.write_text(
-        spec.read_text().replace("budget_steps = 1000", "budget_steps = 2000")
-    )  # edited after the commit
+    spec.write_text(edit(spec.read_text()))  # edited after the commit
     monkeypatch.chdir(tmp_path)
 
     code = _run(

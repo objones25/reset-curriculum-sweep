@@ -23,6 +23,7 @@ from resetsweep.sweep.calibration import (
     CalibrationRecord,
     FamilyPlan,
     Plan,
+    UnmeasuredSettingsError,
     chosen_lr,
     family_of,
     ppo_for,
@@ -91,11 +92,16 @@ ROLLOUT_LEN = 8
 
 
 def _family_settings(
-    num_envs: int = GATE_NUM_ENVS, lr: float = GATE_LR, rollout_len: int = ROLLOUT_LEN
+    num_envs: int = GATE_NUM_ENVS,
+    lr: float = GATE_LR,
+    rollout_len: int = ROLLOUT_LEN,
+    *,
+    calibrated: bool = True,
 ) -> dict[str, Any]:
     return {
         "num_envs": num_envs,
         "rollout_len": rollout_len,
+        "calibrated": calibrated,
         "ppo": dataclasses.asdict(ppo_for(lr, num_envs, rollout_len)),
     }
 
@@ -168,11 +174,16 @@ def _write_gate(
     minibatch_size: int | None = None,
     spec_sha256: str | None = None,
     best_success: float = 0.5,
+    uncalibrated: dict[str, tuple[int, float]] | None = None,
 ) -> Path:
-    """A gate file for the tests' spec. `ppo` overrides PPO fields after the rest is built."""
+    """A gate file for the tests' spec. `ppo` overrides PPO fields after the rest is built;
+    `uncalibrated` gives families the pilot planned on the fallback, at (num_envs, lr)."""
     settings = {}
     for family in sorted({family_of(t) for t in ALL_SPARSE}):
-        row = _family_settings(num_envs, lr, rollout_len)
+        n, r, calibrated = num_envs, lr, True
+        if uncalibrated and family in uncalibrated:
+            (n, r), calibrated = uncalibrated[family], False
+        row = _family_settings(n, r, rollout_len, calibrated=calibrated)
         row["ppo"].update(ppo or {})
         if minibatch_size is not None:
             row["ppo"]["minibatch_size"] = minibatch_size
@@ -2308,3 +2319,134 @@ def test_a_pilot_resume_without_its_calibration_is_refused(
     errors = _errors(caplog)
     assert code == sweep_main.EXIT_STATE
     assert "calibration.json is missing" in errors and "SWEEP_STATE_DIR" in errors
+
+
+# --- fix round 2: families the gate excluded, and fallback families ----------------------------
+
+ACROBOT = "acrobot_swingup_dense"  # the family of acrobot_swingup_sparse
+REAL_CALIBRATION = Path(__file__).parent / "fixtures" / "calibration_acrobot_nan.json"
+
+
+def _acrobot(spec: RunSpec) -> bool:
+    return family_of(spec.task) == ACROBOT
+
+
+def _acrobot_calibration(spec: RunSpec) -> bool:
+    """Calibration jobs on the acrobot family fail; sweep jobs (r0 = 1e6 steps) do not."""
+    return _acrobot(spec) and spec.step_budget < 100_000
+
+
+def test_a_family_the_gate_excluded_needs_no_measurement_from_the_sweep(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:  # ruling 1: acrobot was calibrated in the pilot, failed the gate, NaN here
+    _write_gate(
+        tmp_path,
+        passed=ALL_GROUPS - {"acrobot_swingup_sparse"},
+        failed={"acrobot_swingup_sparse"},
+    )
+    world.fails = _acrobot
+
+    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="1000000"), clock, pool_factory)
+
+    calibration = CalibrationRecord.load(tmp_path / "sweep" / "calibration.json")
+    assert all(v is None for v in calibration.throughput(ACROBOT).values())  # guard
+    assert code == 0 and _sweep_jobs(world)
+    assert "acrobot_swingup_sparse" not in {a["task"] for a in _state_arms(tmp_path)}
+
+
+def test_an_admitted_fallback_family_runs_on_the_gates_fallback(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:  # ruling 2: the pilot could not measure acrobot either; the sweep follows it
+    _write_gate(
+        tmp_path,
+        passed=ALL_GROUPS,
+        uncalibrated={ACROBOT: (128, 1e-3)},
+    )
+    world.fails = _acrobot_calibration
+
+    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="1000000"), clock, pool_factory)
+
+    acro = [s for s in _sweep_jobs(world) if _acrobot(s.spec)]
+    assert code == 0 and acro
+    assert {(s.spec.num_envs, s.spec.ppo.lr) for s in acro} == {(128, 1e-3)}
+
+
+def test_a_calibrated_gate_family_the_sweep_could_not_measure_is_refused(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _write_gate(tmp_path, passed=ALL_GROUPS)  # every family calibrated
+    world.fails = _acrobot_calibration
+
+    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="1000000"), clock, pool_factory)
+
+    assert code == sweep_main.EXIT_GATE
+    assert f"{ACROBOT} num_envs {GATE_NUM_ENVS}" in _errors(caplog)
+    assert _sweep_jobs(world) == []
+
+
+def test_a_pilot_and_a_sweep_where_acrobot_goes_nan_everywhere(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:
+    """The reviewer's case end to end: every acrobot job is NaN (here: a training failure),
+    so the pilot plans acrobot on the fallback and the gate excludes it as a storm; the sweep,
+    where acrobot fails again, starts."""
+    world.fails = _acrobot
+    spec = _gate_spec(tmp_path)
+    pilot_state = tmp_path / "pilot"
+    pilot_env = _env(tmp_path, SWEEP_PILOT=str(spec), SWEEP_STATE_DIR=str(pilot_state))
+    assert _run(pilot_env, clock, pool_factory) == 0
+    gate = pilot_state / sweep_main.LEARNABILITY_FILE
+    record = GateRecord.load(gate)
+    acro = next(v for v in record.verdicts if v.group == "acrobot_swingup_sparse")
+    assert (acro.passed, acro.reason) == (False, "failure_storm")
+    assert record.settings[ACROBOT]["calibrated"] is False
+    assert all(
+        record.settings[f]["calibrated"] for f in record.settings if f != ACROBOT
+    )
+
+    code = _run(
+        _env(tmp_path, SWEEP_LEARNABILITY_FILE=str(gate), SWEEP_R0_STEPS="1000000"),
+        clock,
+        pool_factory,
+    )
+
+    assert code == 0
+    assert "acrobot_swingup_sparse" not in {a["task"] for a in _state_arms(tmp_path)}
+
+
+def _real_settings() -> Any:
+    # The pod's defaults (grids 2048/4096/8192 x 1/2/4, rollout 24), not this file's _env.
+    return load_settings({"SWEEP_CAP_USD": "100", "SWEEP_GPU_USD_PER_H": "0.69"})
+
+
+def test_on_the_real_calibration_acrobot_is_a_fallback_and_is_not_required() -> None:
+    """From the old sweep's results/state/calibration.json (config and throughput batches,
+    errors cut short): every acrobot_swingup_dense batch failed with a NaN."""
+    record = CalibrationRecord.load(REAL_CALIBRATION)
+    settings = _real_settings()
+    families = sorted({family_of(t) for t in ALL_SPARSE})
+    gate = sweep_main.gate_settings(
+        sweep_main.sweep_plan(record, settings, device="cuda"), families
+    )
+    assert gate[ACROBOT]["calibrated"] is False  # guard: the reviewer's case
+    assert all(gate[f]["calibrated"] for f in families if f != ACROBOT)
+
+    admitted = sweep_main.gate_fixed(
+        gate, families
+    )  # acrobot admitted, on its fallback
+    excluded = sweep_main.gate_fixed(gate, [f for f in families if f != ACROBOT])
+    as_calibrated = {
+        **admitted,
+        ACROBOT: dataclasses.replace(admitted[ACROBOT], calibrated=True),
+    }
+
+    for fixed in (admitted, excluded):
+        plan = sweep_main.sweep_plan(record, settings, device="cuda", fixed=fixed)
+        adopted = sweep_main.gate_settings(plan, fixed)
+        assert adopted == {f: gate[f] for f in fixed}
+    with pytest.raises(UnmeasuredSettingsError, match=ACROBOT):
+        sweep_main.sweep_plan(record, settings, device="cuda", fixed=as_calibrated)

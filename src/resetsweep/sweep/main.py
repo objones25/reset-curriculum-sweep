@@ -66,10 +66,14 @@ to fix it) when:
   other PPO field other than START_CONFIG's;
 - a sparse task has no verdict, or no sparse task passed.
 The sweep ADOPTS the gate's per-family `num_envs` and `ppo.lr` (ruling D2-A; `sweep_plan`
-with `fixed`): its own calibration gives only throughput at those env counts, the worker
-count and overhead, so two pods that calibrate differently agree. A calibration with no
-throughput measurement at the gate's env count for some family at any worker count refuses
-(`calibration.UnmeasuredSettingsError`, `EXIT_GATE`) rather than measuring it. After sizing,
+with `fixed`, `gate_fixed`) for the families of the ADMITTED groups only: its own
+calibration gives only throughput at those env counts, the worker count and overhead, so two
+pods that calibrate differently agree. A family the pilot planned on the fallback
+(`calibrated` false in the gate file) runs on the fallback here too, at the gate's env count
+and lr, with the fallback's cost estimate. A family the pilot measured, but this calibration
+did not at its env count for any worker count, refuses (`calibration.UnmeasuredSettingsError`,
+`EXIT_GATE`) rather than being measured. A family whose groups the gate excluded needs
+nothing from this calibration (fix round 2). After sizing,
 a gate whose budget exceeds the sweep's rung-1 budget (`rungs[1]`, owner decision D1) is
 stale too; the message names that budget, `SWEEP_R0_STEPS` (`sweep-launch --r0-steps`) and
 the spec's `budget_steps`.
@@ -203,6 +207,7 @@ from resetsweep.sweep.calibration import (
     CalibrationError,
     CalibrationRecord,
     CalibrationSettings,
+    FixedFamily,
     Plan,
     UnmeasuredSettingsError,
     calibrate,
@@ -1247,10 +1252,10 @@ def sweep_plan(
     settings: Settings,
     *,
     device: str,
-    fixed: Mapping[str, tuple[int, float]] | None = None,
+    fixed: Mapping[str, FixedFamily] | None = None,
 ) -> Plan:
     """The plan a full sweep runs from `record`, every rung-0 arm's family weighing in. A
-    sweep passes the gate's per-family (num_envs, lr) as `fixed` (ruling D2-A), so its own
+    sweep passes the gate's admitted families as `fixed` (ruling D2-A, `gate_fixed`), so its own
     calibration gives only throughput, the worker count and overhead; the learnability pilot
     plans with it unfixed, so its env counts are chosen under the sweep's weights.
     `choose_plan` reads only the grids and the rollout length of the calibration settings, so
@@ -1271,11 +1276,28 @@ def gate_settings(plan: Plan, families: Iterable[str]) -> dict[str, dict[str, An
         f: {
             "num_envs": plan.for_family(f).num_envs,
             "rollout_len": plan.for_family(f).rollout_len,
+            "calibrated": plan.for_family(f).calibrated,
             "ppo": dataclasses.asdict(plan.for_family(f).ppo),
         }
         for f in sorted(set(families))
     }
     return json.loads(json.dumps(out, allow_nan=False))
+
+
+def gate_fixed(
+    settings: Mapping[str, Mapping[str, Any]], families: Iterable[str]
+) -> dict[str, FixedFamily]:
+    """What the sweep adopts from gate settings (`gate_settings`' form) for `families`: each
+    one's env count and lr, and whether the pilot measured it or planned it on the
+    fallback."""
+    return {
+        f: FixedFamily(
+            num_envs=settings[f]["num_envs"],
+            lr=settings[f]["ppo"]["lr"],
+            calibrated=settings[f]["calibrated"],
+        )
+        for f in sorted(set(families))
+    }
 
 
 META_FILE: Final = "sweep_meta.json"
@@ -1717,7 +1739,7 @@ class _Gate:
     allowed_variants: tuple[GroupKey, ...]  # the task variants admitted, in label order
     groups: tuple[GroupKey, ...]  # every group judged, for messages
     # family -> (num_envs, lr) the sweep adopts from the record (ruling D2-A)
-    fixed: Mapping[str, tuple[int, float]]
+    fixed: Mapping[str, FixedFamily]
     spec_path: Path  # SWEEP_LEARNABILITY_SPEC, for messages
 
 
@@ -1806,11 +1828,9 @@ def _read_gate(settings: Settings) -> tuple[_Gate | None, list[str]]:
         tasks=tuple(sorted(t for t, kw in admitted if not kw)),
         allowed_variants=tuple(g for g in admitted if g in variants),
         groups=groups,
-        fixed={
-            f: (row["num_envs"], row["ppo"]["lr"])
-            for f, row in record.settings.items()
-            if f in {family_of(t) for t, _ in groups}
-        },
+        # Ruling (fix round 2): only the ADMITTED groups' families are adopted and need
+        # anything from this sweep's calibration; an excluded family (e.g. a storm) needs none.
+        fixed=gate_fixed(record.settings, {family_of(t) for t, _ in admitted}),
         spec_path=spec_path,
     ), []
 

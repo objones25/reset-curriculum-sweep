@@ -649,7 +649,12 @@ def test_pilot_report_has_a_row_per_group_arm_and_variant() -> None:
 # --- the gate record --------------------------------------------------------------------------
 
 GATE_SETTINGS: dict[str, dict[str, Any]] = {
-    family: {"num_envs": 4096, "rollout_len": 24, "ppo": {"lr": START_CONFIG.lr}}
+    family: {
+        "num_envs": 4096,
+        "rollout_len": 24,
+        "calibrated": True,
+        "ppo": {"lr": START_CONFIG.lr},
+    }
     for family in ("maze_dense", "acrobot_swingup_dense", "pendulum_dense")
 }
 _GATE_TOML = """

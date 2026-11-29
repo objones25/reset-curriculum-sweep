@@ -45,8 +45,8 @@ decision. A verdict is therefore reproducible from the stored pilot results alon
 
 **The file** (`GateRecord.save` / `GateRecord.load`) is JSON with `format` `GATE_FORMAT` (1),
 the pilot spec's name and the sha256 of its canonical content (`PilotSpec.digest`), the
-budget, the settings per task family (env count, rollout length and PPO config) the verdicts
-were measured at,
+budget, the settings per task family (env count, rollout length, whether calibration measured
+the family or it ran on the fallback plan, and PPO config) the verdicts were measured at,
 and one verdict per group in group order, each with its reason, statistic, thresholds, storm
 thresholds, counts and per-arm numbers. It is written with sorted keys, so one record is
 always the same bytes. The loader is strict, as `decisions.py` is: a format that is not the
@@ -525,7 +525,7 @@ _TOP_FIELDS: Final = frozenset(
 )
 _VERDICT_FIELDS: Final = frozenset(f.name for f in fields(GateVerdict))
 _ARM_FIELDS: Final = frozenset(f.name for f in fields(ArmNumbers))
-_SETTING_FIELDS: Final = frozenset({"num_envs", "rollout_len", "ppo"})
+_SETTING_FIELDS: Final = frozenset({"num_envs", "rollout_len", "calibrated", "ppo"})
 _HEX: Final = frozenset("0123456789abcdef")
 
 
@@ -663,9 +663,15 @@ def _settings_from_json(value: object) -> dict[str, dict[str, Any]]:
         ppo = r["ppo"]
         if not isinstance(ppo, dict):
             raise TypeError(f"settings of {family}: ppo must be an object, got {ppo!r}")
+        calibrated = r["calibrated"]
+        if not isinstance(calibrated, bool):
+            raise TypeError(
+                f"settings of {family}: calibrated must be true or false, got {calibrated!r}"
+            )
         out[str(family)] = {
             "num_envs": _int(r, "num_envs", low=1),
             "rollout_len": _int(r, "rollout_len", low=1),
+            "calibrated": calibrated,
             "ppo": ppo,
         }  # pyright: ignore[reportUnknownArgumentType] # JSON object
     return out

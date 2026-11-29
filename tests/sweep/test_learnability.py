@@ -354,11 +354,13 @@ SETTINGS: dict[str, dict[str, Any]] = {
     "maze_dense": {
         "num_envs": 4096,
         "rollout_len": 24,
+        "calibrated": True,
         "ppo": {"lr": 0.001, "target_kl": None},
     },
     "pendulum_dense": {
         "num_envs": 2048,
         "rollout_len": 24,
+        "calibrated": False,
         "ppo": {"lr": 0.0003, "target_kl": 0.01},
     },
 }
@@ -505,6 +507,8 @@ def test_loader_refuses_a_missing_field(
         (("verdicts", 0, "arms"), {}),
         (("settings", "maze_dense", "num_envs"), 0),
         (("settings", "maze_dense", "rollout_len"), 0),
+        (("settings", "maze_dense", "calibrated"), 1),
+        (("settings", "maze_dense", "calibrated"), None),
         (("settings", "maze_dense", "ppo"), []),
     ],
 )
@@ -664,6 +668,7 @@ def _sweep_settings(num_envs: int = 4096, lr: float = 1e-3) -> dict[str, Any]:
     return {
         "num_envs": num_envs,
         "rollout_len": 24,
+        "calibrated": True,
         "ppo": asdict(ppo_for(lr, num_envs, 24)),
     }
 
