@@ -1,7 +1,7 @@
 """The `Task` protocol: everything a reset method and the env need to know about a task."""
 
 import math
-from typing import Protocol, runtime_checkable
+from typing import Final, Protocol, runtime_checkable
 
 import torch
 from torch import Tensor
@@ -11,6 +11,16 @@ from resetsweep.sim.batch import BatchSim
 from resetsweep.types import Box, StartStates
 
 TASKS = make_registry("task")
+
+# Reward is charged `action_cost * sum(action^2)` each step. A task takes it as the
+# keyword-only setting `action_cost`, so a pilot can run a task without the cost.
+ACTION_COST_DEFAULT: Final = 0.01
+
+
+def checked_action_cost(action_cost: float) -> float:
+    if not action_cost >= 0.0:  # also rejects NaN
+        raise ValueError(f"action_cost must be non-negative, got {action_cost}")
+    return action_cost
 
 
 class Task(Protocol):

@@ -15,7 +15,7 @@ import torch
 from torch import Tensor
 
 from resetsweep.sim.batch import BatchSim
-from resetsweep.tasks.base import TASKS
+from resetsweep.tasks.base import ACTION_COST_DEFAULT, TASKS, checked_action_cost
 from resetsweep.types import Box, StartStates
 
 Layout = Literal["horizontal", "vertical"]
@@ -35,7 +35,6 @@ _BALL_RADIUS_CELLS = (
 )
 _START_NOISE_CELLS = 0.15  # stays clear of the walls: 0.5 - 0.15 = 0.35 > 0.3
 _START_SPEED_NOISE_M_S = 0.05
-_ACTION_COST = 0.01
 # Horizon: 2x the time to walk the shortest path at 1 m/s. Longer mazes get longer episodes.
 _REF_SPEED_M_S = 1.0
 _HORIZON_SLACK = 2.0
@@ -371,8 +370,11 @@ class _Maze:
         lanes: int = 3,
         passage_width: float = 0.4,
         layout: Layout = "horizontal",
+        *,
+        action_cost: float = ACTION_COST_DEFAULT,
         **build: Any,
     ) -> None:
+        self.action_cost = checked_action_cost(action_cost)
         self.mjcf, self.grid = build_maze(
             lanes=lanes, passage_width=passage_width, layout=layout, **build
         )
@@ -450,9 +452,8 @@ class _Maze:
         inside = ((xy >= 0) & (xy < extent * self.grid.cell_m)).all(dim=1)
         return inside & (cell == self._goal_cell)
 
-    @staticmethod
-    def _action_cost(action: Tensor) -> Tensor:
-        return _ACTION_COST * action.square().sum(dim=1)
+    def _action_cost(self, action: Tensor) -> Tensor:
+        return self.action_cost * action.square().sum(dim=1)
 
 
 @TASKS.register("maze")
@@ -469,8 +470,10 @@ class MazeNarrow(Maze):
 
     name = "maze_narrow"
 
-    def __init__(self) -> None:
-        super().__init__(lanes=3, passage_width=0.15, layout="vertical")
+    def __init__(self, *, action_cost: float = ACTION_COST_DEFAULT) -> None:
+        super().__init__(
+            lanes=3, passage_width=0.15, layout="vertical", action_cost=action_cost
+        )
 
 
 @TASKS.register("maze_dense")

@@ -9,7 +9,12 @@ import torch
 from torch import Tensor
 
 from resetsweep.sim.batch import BatchSim
-from resetsweep.tasks.base import TASKS, wrap_columns
+from resetsweep.tasks.base import (
+    ACTION_COST_DEFAULT,
+    TASKS,
+    checked_action_cost,
+    wrap_columns,
+)
 from resetsweep.types import Box, StartStates
 
 # Capsule of mass 1 kg, 0.5 m long, so its centre of mass is l = 0.25 m below the hinge and
@@ -39,7 +44,6 @@ _MAX_STEPS = 100
 _HOLD_STEPS = 10  # 0.5 s upright
 # Holding the band is feasible: gravity torque at 0.2 rad is 2.45 * sin(0.2) = 0.49 N*m < 1.0.
 _UPRIGHT_TOL_RAD = 0.2
-_ACTION_COST = 0.01
 _START_NOISE = 0.1
 _MAX_SPEED_RAD_S = 8.0
 
@@ -63,7 +67,8 @@ class _Pendulum:
     extra_dim = 0
     name: str
 
-    def __init__(self) -> None:
+    def __init__(self, *, action_cost: float = ACTION_COST_DEFAULT) -> None:
+        self.action_cost = checked_action_cost(action_cost)
         self.start_box = Box(
             torch.tensor([-math.pi, -_MAX_SPEED_RAD_S]),
             torch.tensor([math.pi, _MAX_SPEED_RAD_S]),
@@ -106,9 +111,8 @@ class _Pendulum:
         # A local generator: never touches the global torch RNG.
         return self.sample_start(n, torch.Generator().manual_seed(seed))
 
-    @staticmethod
-    def _action_cost(action: Tensor) -> Tensor:
-        return _ACTION_COST * action.square().sum(dim=1)
+    def _action_cost(self, action: Tensor) -> Tensor:
+        return self.action_cost * action.square().sum(dim=1)
 
 
 @TASKS.register("pendulum_sparse")

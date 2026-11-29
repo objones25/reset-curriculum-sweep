@@ -18,7 +18,7 @@ import torch
 from torch import Tensor
 
 from resetsweep.sim.batch import BatchSim
-from resetsweep.tasks.base import TASKS
+from resetsweep.tasks.base import ACTION_COST_DEFAULT, TASKS, checked_action_cost
 from resetsweep.tasks.contacts import InterpenetrationCheck
 from resetsweep.types import Box, StartStates
 
@@ -94,7 +94,6 @@ _START_Y_M = (-0.15, 0.15)
 _START_DISC_NOISE_RAD = 0.05
 _REACH_RADIUS_M = 0.15  # the gripper's pull toward the disc stops inside this distance
 _ANGLE_WEIGHT = 2.0
-_ACTION_COST = 0.01
 
 
 @TASKS.register("claw")
@@ -109,7 +108,8 @@ class Claw:
     extra_dim = 0
     dense_sibling = "claw"
 
-    def __init__(self) -> None:
+    def __init__(self, *, action_cost: float = ACTION_COST_DEFAULT) -> None:
+        self.action_cost = checked_action_cost(action_cost)
         low = torch.tensor(
             [_BASE_X_RANGE_M[0] - _SLIDE_MARGIN_M, -_BASE_Y_RANGE_M - _SLIDE_MARGIN_M]
             + [-_FINGER_STROKE_M - _SLIDE_MARGIN_M] * 2
@@ -168,7 +168,7 @@ class Claw:
         reach_m = (sim.qpos[:, :2] - disc).norm(dim=1).clamp(min=_REACH_RADIUS_M)
         angle_error = (sim.qpos[:, 4] - GOAL_ANGLE_RAD).abs()
         shaped = -(reach_m + _ANGLE_WEIGHT * angle_error)
-        cost = _ACTION_COST * action.square().sum(dim=1)
+        cost = self.action_cost * action.square().sum(dim=1)
         return shaped + self.success_now(sim, extra).float() - cost
 
     def state_features(self, qpos: Tensor, qvel: Tensor, extra: Tensor) -> Tensor:

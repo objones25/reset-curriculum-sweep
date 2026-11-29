@@ -807,12 +807,13 @@ def test_a_variant_may_set_the_kl_policy(tmp_path: Path) -> None:
 REPO = Path(__file__).resolve().parents[2]
 # name -> jobs: groups x pilot arms x variants x seeds. Ruling F5: task 23 adds the
 # `kl_policy` variants (baseline: default and adaptive_lr; ppo_tuning: two learning rates x
-# stop, adaptive_lr, off); task 24 adds baseline's `action_cost` variants.
+# stop, adaptive_lr, off); task 24 adds baseline's `action_cost` variants (ppo_tuning has none:
+# its spec crosses the learning rates and the KL policies only, and ramp takes no cost).
 COMMITTED_SPECS = {
     "learnability": 14 * 10 * 1 * 3,
     "r0_budget": 11 * 10 * 1 * 2,
     "acrobot_nan": 2 * 2 * 1 * 3,
-    "baseline": 5 * 1 * 2 * 5,
+    "baseline": 5 * 1 * 4 * 5,
     "dead_tasks": 5 * 10 * 1 * 2,
     "dense_controls": 2 * 1 * 1 * 5,
     "ppo_tuning": 12 * 1 * 6 * 3,
@@ -867,9 +868,14 @@ def test_ppo_tuning_crosses_the_learning_rates_with_every_kl_policy() -> None:
     }
 
 
-def test_baseline_runs_the_default_and_adaptive_lr() -> None:
+def test_baseline_crosses_the_action_cost_with_the_kl_policy() -> None:
     spec = load_pilot_spec(REPO / "pilots" / "baseline.toml")
-    assert {v.name: dict(v.ppo) for v in spec.variants} == {
-        "default": {},
-        "adaptive_lr": {"kl_policy": "adaptive_lr"},
+    assert {v.name: (dict(v.ppo), dict(v.task_kw)) for v in spec.variants} == {
+        "default": ({}, {}),
+        "no_action_cost": ({}, {"action_cost": 0.0}),
+        "adaptive_lr": ({"kl_policy": "adaptive_lr"}, {}),
+        "adaptive_lr_no_action_cost": (
+            {"kl_policy": "adaptive_lr"},
+            {"action_cost": 0.0},
+        ),
     }
