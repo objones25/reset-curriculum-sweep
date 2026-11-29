@@ -11,8 +11,9 @@ constructing for reproducible runs.
 `SuccessClassifier` and `RND` read `RolloutStats.start_features`, shape `(capacity, f)`, row
 `i` the features of IC `i`'s start state, valid for every IC, raw (train.py passes the task's
 `state_features` unscaled). Each model standardises them with its own `RunningNorm`, updated
-from rollout features only (`observe_rollout`), never by scoring; a feature column whose
-spread is below `_STD_REL_MIN` of its magnitude is treated as constant and maps to 0.
+from rollout features only (`observe_rollout`), never by scoring, and only from the rows
+`RolloutStats.start_filled` marks (all rows when it is None); a feature column whose spread
+is at most `_STD_REL_MIN` of its magnitude is treated as constant and maps to 0.
 `StepDistance` is not a per-IC score: it exposes `embed` for `visited_count`'s near / not-near
 test and is trained by `observe_transitions`; `visited_count` standardises its inputs.
 """
@@ -47,10 +48,12 @@ def band_lp(p: Tensor, band: tuple[float, float]) -> Tensor:
     return (1.0 - dist / max(lo, 1.0 - hi)).clamp(min=0.0)
 
 
-# A column whose standard deviation is below this share of its magnitude (at least 1) is
-# constant up to float32 rounding (relative precision ~6e-8): it standardises to 0, not to
-# rounding noise divided by a near-zero spread.
-_STD_REL_MIN = 1e-5
+# A column whose standard deviation is at most this share of its magnitude (at least 1) is
+# constant up to float32 rounding: it standardises to 0, not to rounding noise divided by a
+# near-zero spread. A truly constant column measures at most ~4 eps (RunningNorm over 5
+# updates, batches 33-4096, |values| up to 1000); 8 eps leaves 2x margin and still keeps a
+# real spread such as std 1e-4 at mean 50 (8 eps * 50 = 4.8e-5).
+_STD_REL_MIN = 8 * torch.finfo(torch.float32).eps
 
 
 def _mlp(width_in: int, hidden: int, width_out: int) -> nn.Sequential:
@@ -132,11 +135,20 @@ class _SideModel(BaseScore):
                 f"got {features.shape[0]}"
             )
         features = features.to(self._device, torch.float32)
+        filled = stats.start_filled
+        if filled is not None:
+            if filled.shape != (self._capacity,) or filled.dtype != torch.bool:
+                raise ValueError(
+                    f"start_filled must be bool of shape ({self._capacity},), got "
+                    f"{filled.dtype} {tuple(filled.shape)}"
+                )
+            filled = filled.to(self._device)
         if self._norm is None:
             self._norm = RunningNorm((features.shape[1],)).to(self._device)
         # Update first, then standardise: this rollout's features are scaled by stats that
-        # include them, so the first rollout trains on standardised input too.
-        self._norm.update(features)
+        # include them, so the first rollout trains on standardised input too. Only filled
+        # rows update the stats (unfilled ones are zero placeholders); every row is scaled.
+        self._norm.update(features, mask=filled)
         std = self._norm.var.sqrt()
         constant = std <= _STD_REL_MIN * self._norm.mean.abs().clamp(min=1.0)
         z = (features - self._norm.mean) / torch.where(constant, 1.0, std)

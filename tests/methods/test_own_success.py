@@ -739,3 +739,18 @@ def test_a_refresh_clears_the_success_bits_of_the_replaced_trajectory(
 
     assert before == 0.5
     assert m.diagnostics()["never_succeeded_share"] == 1.0
+
+
+def test_update_tells_the_score_which_table_rows_are_filled(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    # Task 18 fix round 1: unfilled rows are zero placeholders; the side models must not
+    # learn feature stats from them, so `update` marks the stored slots.
+    capacity = table_capacity(make_ctx().task, max_trajectories=1)
+    score = fixed_score(capacity)
+    m = _full(make_ctx, max_trajectories=1, score=score)
+    m.update(0, _stats(capacity, ic_versions=torch.full((1, 1), -1)))
+    filled = score.observed[-1].start_filled
+    assert filled is not None
+    # trajectory 0 has offers at 8 and 16: its two states are slots 0 and 1
+    assert filled.tolist() == [i < 2 for i in range(capacity)]

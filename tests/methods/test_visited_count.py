@@ -448,3 +448,29 @@ def test_embedding_rule_reports_the_step_distance_loss(make_ctx):
         m
     )  # offer two consecutive visited states per env with the file's _offer, then update
     assert math.isfinite(m.diagnostics()["side/loss"])
+
+
+def test_update_tells_the_score_which_table_rows_are_filled(make_ctx: MakeCtx) -> None:
+    # Task 18 fix round 1: the table's unfilled slots are zero placeholders; `update` marks
+    # the filled prefix so the side models' feature stats skip them.
+    torch.manual_seed(0)
+    method, score = _build(make_ctx, capacity=16, num_envs=4, ic_capacity=8)
+    seen: list[RolloutStats] = []
+    original = VisitCount.observe_rollout
+
+    def spy(self: VisitCount, stats: RolloutStats) -> None:
+        seen.append(stats)
+        original(self, stats)
+
+    score.observe_rollout = spy.__get__(score)  # pyright: ignore[reportAttributeAccessIssue] # instance-level spy
+    method.update(0, _stats(8))  # nothing offered: no filled slot yet
+    _offer(method, torch.rand(4, 1), torch.zeros(4, 1))
+    # The first promotion fills slots after this update's read of the table.
+    method.update(0, _stats(8))
+    size = int(method.diagnostics()["buffer_size"])  # the table the next update reads
+    method.update(0, _stats(8))
+    first, _, third = (s.start_filled for s in seen)
+    assert first is not None and third is not None
+    assert first.tolist() == [False] * 8
+    assert 0 < size < 8  # guard: a half-filled table
+    assert third.tolist() == [i < size for i in range(8)]

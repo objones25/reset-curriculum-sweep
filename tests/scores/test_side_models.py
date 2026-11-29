@@ -37,8 +37,11 @@ def _rnd(*, capacity: int = CAP, **kw: object) -> RND:
 FEATS = torch.randn(64, 5, generator=torch.Generator().manual_seed(1))
 
 
-def _stats(n: int, *, features: Tensor | None = None) -> RolloutStats:
-    """One rollout row that starts from every IC `0..n-1`, with `(n, 5)` start features."""
+def _stats(
+    n: int, *, features: Tensor | None = None, filled: Tensor | None = None
+) -> RolloutStats:
+    """One rollout row that starts from every IC `0..n-1`, with `(n, 5)` start features;
+    `filled` is the `(n,)` filled-row mask (None: every row is filled)."""
     if features is None:
         features = torch.randn(n, 5, generator=torch.Generator().manual_seed(2))
     zeros = torch.zeros(1, n)
@@ -50,6 +53,7 @@ def _stats(n: int, *, features: Tensor | None = None) -> RolloutStats:
         start_obs=torch.zeros(n, 1),
         critic=lambda obs: obs[:, 0],
         start_features=features,
+        start_filled=filled,
     )
 
 
@@ -180,7 +184,10 @@ def test_side_models_report_wall_ms(make_stats, make_outcomes) -> None:
     clf = _classifier(steps_per_update=5)
     rnd = RND(capacity=CAP, device="cpu", steps_per_update=5)
     sd = StepDistance(capacity=CAP, device="cpu", steps_per_update=5)
-    assert clf.extra_metrics()["wall_ms_per_update"] == 0.0
+    m = clf.extra_metrics()
+    assert set(m) == {"wall_ms_per_update", "loss"}
+    assert m["wall_ms_per_update"] == 0.0
+    assert math.isnan(m["loss"])
     clf.record(make_outcomes([(0, True, 1.0)]))
     stats = make_stats(ic_ids=[[0]], start_features=_clusters())
     clf.observe_rollout(stats)
@@ -258,6 +265,81 @@ def test_a_constant_feature_column_standardises_to_zero(make) -> None:
     assert x[:, 2].abs().max().item() == 0.0
     lp, _ = s.values(torch.arange(64))
     assert torch.isfinite(lp).all()
+
+
+@pytest.mark.parametrize("make", [_classifier, _rnd])
+@pytest.mark.parametrize("value", [0.1, 3.3, 50.0, 1000.1, -7.77])
+def test_constant_columns_of_any_magnitude_standardise_to_zero(make, value) -> None:
+    s = make(capacity=40, steps_per_update=1)
+    gen = torch.Generator().manual_seed(5)
+    seen: list[Tensor] = []
+    for i in range(3):
+        feats = torch.randn(40, 5, generator=gen)
+        feats[:, 1] = value
+        s.observe_rollout(_stats(40, features=feats))
+        if i == 0:
+            _spy_first_layer(s, seen)
+    assert seen[-1][:, 1].abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize("make", [_classifier, _rnd])
+def test_a_small_but_real_spread_is_not_zeroed(make) -> None:
+    # Mean 50, std 1e-4: above float32 rounding noise (~8 eps * 50 = 5e-5), so a real feature.
+    s = make(capacity=64, steps_per_update=1)
+    gen = torch.Generator().manual_seed(6)
+    feats = torch.randn(64, 5, generator=gen)
+    feats[:, 3] = 50.0 + 1e-4 * torch.randn(64, generator=gen)
+    s.observe_rollout(_stats(64, features=feats))  # builds the net; same batch twice
+    seen: list[Tensor] = []
+    _spy_first_layer(s, seen)
+    s.observe_rollout(_stats(64, features=feats))
+    col = seen[-1][:, 3]
+    assert col.abs().max().item() > 0.0
+    assert col.std().item() > 0.1
+
+
+@pytest.mark.parametrize("make", [_classifier, _rnd])
+def test_unfilled_rows_do_not_move_the_feature_stats(make) -> None:
+    # Unfilled IC slots hold zeros (methods/base.py ic_states): a half-filled table must
+    # standardise like the filled rows alone, and the unfilled rows are still standardised.
+    gen = torch.Generator().manual_seed(7)
+    filled_feats = [5.0 + 2.0 * torch.randn(32, 5, generator=gen) for _ in range(3)]
+    inputs: list[Tensor] = []
+    for half in (True, False):
+        torch.manual_seed(0)
+        cap = 64 if half else 32
+        s = make(capacity=cap, steps_per_update=1)
+        seen: list[Tensor] = []
+        for i, f in enumerate(filled_feats):
+            if half:
+                feats = torch.cat([f, torch.zeros(32, 5)])
+                stats = _stats(64, features=feats, filled=torch.arange(64) < 32)
+            else:
+                stats = _stats(32, features=f)
+            s.observe_rollout(stats)
+            if i == 0:
+                _spy_first_layer(s, seen)
+        inputs.append(seen[-1])
+    half_x, alone_x = inputs
+    assert torch.allclose(half_x[:32], alone_x, atol=1e-5)
+    # the zero rows are standardised with the filled rows' stats: about -5 / 2 per column
+    assert torch.allclose(half_x[32:], half_x[32:33].expand(32, 5))
+    assert half_x[32:].mean().item() < -1.5
+
+
+@pytest.mark.parametrize("make", [_classifier, _rnd])
+def test_a_rollout_with_no_filled_rows_leaves_the_stats_alone(make) -> None:
+    s = make(capacity=8, steps_per_update=1)
+    s.observe_rollout(_stats(8, filled=torch.zeros(8, dtype=torch.bool)))
+    seen: list[Tensor] = []
+    _spy_first_layer(s, seen)
+    feats = 1000.0 + torch.randn(8, 5, generator=torch.Generator().manual_seed(8))
+    s.observe_rollout(_stats(8, features=feats))
+    x = seen[-1]
+    assert torch.isfinite(x).all()
+    assert (
+        x.mean().abs().item() < 0.1
+    )  # stats from this batch only, not from the empty one
 
 
 @pytest.mark.parametrize("make", [_classifier, _rnd])

@@ -244,7 +244,10 @@ class SlotBuffer(Visited):
 
     def update(self, it: int, stats: RolloutStats) -> dict[str, float]:
         del it
-        self._score.observe_rollout(self._versions.current_cells(stats))
+        cells = self._versions.current_cells(stats)
+        # The table's filled prefix, as of the table train.py read for this rollout.
+        filled = torch.arange(self._ic_capacity, device=self.ctx.device) < self._ic_size
+        self._score.observe_rollout(dataclasses.replace(cells, start_filled=filled))
         now = vector_steps(self.ctx)
         due = now - self._last_promotion_vsteps >= self._interval_vsteps
         if self._ic_size < self._ic_capacity or due:

@@ -399,7 +399,11 @@ class RolloutStats:
     `ic_versions` is `(T, N)` like `ic_ids`: the version of each cell's episode-start IC, from
     the method's `episode_versions()` stacked once per step next to `ic_ids`. Methods whose ICs
     get replaced (`visited_count`, `buffer_scored`) require it and drop cells whose IC was
-    replaced after the episode started; it stays None for methods without versioned ICs."""
+    replaced after the episode started; it stays None for methods without versioned ICs.
+
+    `start_filled` is `(capacity,)` bool: which rows of `start_obs` / `start_features` hold a
+    filled IC (unfilled rows are the table's zero placeholders). None means every row is
+    filled. Methods whose table fills over time set it before `observe_rollout`."""
 
     ic_ids: Tensor
     adv: Tensor
@@ -409,3 +413,4 @@ class RolloutStats:
     critic: Callable[[Tensor], Tensor]
     start_features: Tensor
     ic_versions: Tensor | None = None
+    start_filled: Tensor | None = None

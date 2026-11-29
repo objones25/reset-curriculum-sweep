@@ -254,7 +254,11 @@ class OwnSuccess(MethodBase):
         del it
         cells = self._versions.current_cells(stats)
         if self._score is not None:
-            self._score.observe_rollout(cells)
+            filled = torch.zeros(
+                self._k * self._m, dtype=torch.bool, device=self.ctx.device
+            )
+            filled[self._stored] = True
+            self._score.observe_rollout(dataclasses.replace(cells, start_filled=filled))
         return {}
 
     def episode_versions(self) -> Tensor:
