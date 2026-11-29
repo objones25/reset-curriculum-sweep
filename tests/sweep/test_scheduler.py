@@ -2951,3 +2951,110 @@ def test_load_refuses_a_state_of_the_old_seed_scheme(tmp_path: Path) -> None:
     path.write_text(json.dumps({**state, "version": 3}))
     with pytest.raises(ValueError, match="version 3"):
         Scheduler.load(tmp_path, arm_id_of=_arm_id)
+
+
+# --- fix round 1 of 30b3e8d: dense groups, monotone states, running jobs, live seeds_ok ----
+
+DENSE = ("pendulum_dense", "arm_dense", "claw")
+
+
+def _report_all_but(s: Scheduler, held: Callable[[Job], bool]) -> None:
+    """0.5 for every outstanding job for which `held` is False, until none is left."""
+    _report_until(s, lambda job: None if held(job) else _result(job, 0.5))
+
+
+def _ramp_rung1(job: Job) -> bool:
+    return (job.arm.task, job.rung) == (TASK_R, 1)
+
+
+def test_a_dense_group_is_partial_until_every_group_has_promoted_into_it() -> None:
+    # pendulum_sparse promotes into the final rung and adds the dense copies, which then run
+    # all their seeds while ramp_deceptive is still on rung 1: ramp can still add dense arms.
+    s = _two_groups_at_rung1()
+    _report_all_but(s, _ramp_rung1)
+    dense = [st for st in s.states() if st.arm.task in DENSE]
+    assert dense and all(  # guard: every dense arm so far has all its final seeds
+        sum(r.status == "ok" for r in s.rung_results(st.arm, 2)) == 5 for st in dense
+    )
+    assert any(_ramp_rung1(j) for j in _outstanding(s).values())  # guard: ramp held
+    gs = s.group_states()
+    assert {gs[(t, ())].state for t in DENSE} == {"partial"}
+    _report_all_but(s, lambda job: False)
+    assert s.done()
+    assert {g.state for g in s.group_states().values()} == {"complete"}
+
+
+@pytest.mark.parametrize("order_seed", range(3))
+def test_a_complete_group_never_reverts(order_seed: int) -> None:
+    # Results arrive one at a time from the jobs in flight, in a seeded order; ramp's rung-1
+    # jobs come last, so the dense groups finish their first arms before ramp promotes.
+    s = _new(None, _arms(TASK_P) + _arms(TASK_R))
+    rng = random.Random(order_seed)
+    ever_complete: set[GroupKey] = set()
+    for _ in range(10_000):
+        pool = list(_outstanding(s).values())
+        if not pool:
+            break
+        pool.sort(key=lambda j: (arm_key(j.arm), j.seed))
+        early = [j for j in pool if not _ramp_rung1(j)]
+        job = rng.choice(early or pool)
+        s.report(_result(job, 0.5))
+        for group, g in s.group_states().items():
+            if group in ever_complete:
+                assert g.state == "complete", (group, g.state)
+            elif g.state == "complete":
+                ever_complete.add(group)
+    assert s.done()
+    assert (
+        len(ever_complete) == len(s.group_states()) >= 5
+    )  # guard: every group finished
+
+
+def test_seeds_ok_counts_only_live_arms_on_the_top_rung() -> None:
+    # pendulum_sparse at rung 1 with uniform leading: checkpoint 2 prunes the ordinary arms;
+    # the top rung is still 1 (uniform's and point's rung-1 slots are done, the rung is not
+    # promoted yet because the pruned arms' last slots are still in flight).
+    s = _new(None, _arms(TASK_P))
+    _run_to_rung1(s)
+    _report_until(
+        s,
+        lambda job: (
+            _result(job, 0.9 if job.arm.method == "uniform" else 0.0)
+            if job.rung == 1 and (job.arm.method in PROTECTED_METHODS or _slot(job) < 2)
+            else None
+        ),
+        max_rung=1,
+    )
+    pruned = [
+        st.arm.label() for st in s.states() if st.rung == 1 and st.status == "pruned"
+    ]
+    g = s.group_states()[(TASK_P, ())]
+    assert pruned and g.rung == 1  # guard: arms were pruned on the top rung
+    assert set(g.seeds_ok) == {f"{TASK_P}/uniform/-", f"{TASK_P}/point/-"}
+    assert set(g.seeds_ok.values()) == {3}
+
+
+@pytest.mark.parametrize("tie_seed", range(6))
+def test_jobs_in_flight_count_toward_a_groups_turn(tie_seed: int) -> None:
+    # spec 4.6 item 5: the issued count includes running jobs. Two groups at rung 1, anchors
+    # reported; the ordinary slot-0 level is drawn in batches of 1-3 with nothing reported,
+    # so only the running jobs tell the groups' turns apart across calls.
+    s = _new(None, _arms(TASK_P) + _arms(TASK_R), tie_seed=tie_seed)
+    _report_until(s, lambda job: _result(job, 0.3), max_rung=0)
+    s.promotions()
+    for job in s.next_jobs(12):  # the 2 x 2 anchors' 3 slots each
+        assert job.arm.method in PROTECTED_METHODS
+        s.report(_result(job, 0.3))
+    rng = random.Random(tie_seed)
+    level0: list[str] = []
+    for _ in range(100):
+        jobs = s.next_jobs(rng.randint(1, 3))
+        if not jobs or _slot(jobs[-1]) != 0:
+            level0 += [j.arm.task for j in jobs if _slot(j) == 0]
+            break
+        level0 += [j.arm.task for j in jobs]
+    m = min(Counter(level0).values())
+    assert len(Counter(level0)) == 2 and m >= 2  # guard: both groups drew 2+ arms
+    for n in range(1, 2 * m + 1):
+        tasks = Counter(level0[:n])
+        assert abs(tasks[TASK_P] - tasks[TASK_R]) <= 1, level0[:n]

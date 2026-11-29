@@ -76,8 +76,9 @@ Decisions (all binding rulings unless marked "ours"):
   the state. No AUC is read, and no arm index, list position, name order or arrival order
   (G1); the last key, arm_key, only breaks an exact tie of two draws.
 - Group states (spec 4.7). `group_states()` gives each group `halted` once halted; `complete`
-  on the last rung with no live arm there having a slot pending or running; else `partial`;
-  with the ok seeds of every arm on its highest rung.
+  on the last rung once no arm can still join it, its last checkpoint has run and no live arm
+  there has a slot pending or running (so `complete` never reverts); else `partial`; with the
+  ok seeds of every live arm on its highest rung.
 - Promotion out of rung r for a group happens once the rung is finished for that group (no job
   running at that rung, no live arm with a pending seed, every checkpoint of the rung run).
   Out of rung >= 1 it also waits until every group with rung-0 arms has promoted out of rung
@@ -637,9 +638,14 @@ class Scheduler:
 
     def group_states(self) -> dict[GroupKey, GroupState]:
         """Every group's state (spec 4.7), in label order: `halted` once halted; `complete` on
-        the last rung with no live arm there having a slot pending or running; else `partial`.
-        A stopped arm's job still in flight does not keep its group partial: it is no longer
-        live, and the sweep loop kills it."""
+        the last rung once no arm can still join it (`_members_settled`: a dense group waits for
+        every group to promote into the final rung), its last checkpoint has run, and no live
+        arm there has a slot pending or running; else `partial`. `complete` is final: none of
+        its conditions can be undone. A stopped arm's job still in flight does not keep its
+        group partial: it is no longer live, and the sweep loop kills it. `seeds_ok` counts the
+        live arms on the top rung only (ruling on the review of 30b3e8d): pruned, cut, failed
+        and halted arms are left out, so a `complete` group lists exactly the arms the report
+        ranks."""
         running = {(j.arm, j.rung) for j in self._running.values()}
         members: dict[GroupKey, list[int]] = {}
         for i, st in enumerate(self._states):
@@ -655,7 +661,12 @@ class Scheduler:
             )
             if group in self._halted:
                 state: Literal["complete", "partial", "halted"] = "halted"
-            elif rung == self._last_rung and not busy:
+            elif (
+                rung == self._last_rung
+                and self._members_settled(group, rung)
+                and (group, rung, self._seeds[rung]) in self._checkpoints
+                and not busy
+            ):
                 state = "complete"
             else:
                 state = "partial"
@@ -666,6 +677,7 @@ class Scheduler:
                 seeds_ok={
                     self._states[i].arm.label(): len(self._ok_aucs_by_slot(i, rung))
                     for i in on
+                    if self._is_live(i)
                 },
                 seeds_planned=self._seeds[rung],
             )
@@ -817,6 +829,11 @@ class Scheduler:
         issued count is derived from the recorded results and the running jobs."""
         if k == 0:
             return []
+        # Turn-taking counts attempts (retries and reissues too), as spec 4.6 item 5 says ("jobs
+        # issued"); ruling on the review of 30b3e8d: the lead it gives is bounded by one seed
+        # level, no group is starved, and no decision reads it. After a resume, jobs of arms
+        # stopped meanwhile are dropped from the resubmit list rather than kept running, so
+        # the count can differ from an uninterrupted run: that changes job order only.
         issued: Counter[tuple[GroupKey, int]] = Counter()
         for st in self._states:
             for r in st.results:
@@ -833,7 +850,11 @@ class Scheduler:
             group = group_of(st.arm)
             for seed, attempt in self._pending(i):
                 slot = seed % RETRY_SEED_OFFSET - SEED_STRIDE * st.rung
-                assert 0 <= slot < self._seeds[st.rung], (st.arm.label(), seed)
+                if not 0 <= slot < self._seeds[st.rung]:
+                    raise RuntimeError(
+                        f"{st.arm.label()} has pending seed {seed} outside rung {st.rung}'s "
+                        f"{self._seeds[st.rung]} slots"
+                    )
                 entry = (self._allocation_priority(i), self._key(i), i, seed, attempt)
                 levels.setdefault((st.rung, tier, slot), {}).setdefault(
                     group, []
