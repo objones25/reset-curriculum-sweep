@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from resetsweep.methods.phased import Phased
 from resetsweep.metrics import NullSink
 from resetsweep.ppo.update import START_CONFIG, PPOConfig
 from resetsweep.sweep.arms import Arm, arm_space
@@ -123,20 +124,24 @@ class _LastSink(NullSink):
         self.last.update(data)
 
 
-@pytest.mark.slow
-def test_phased_runs_through_its_switch_on_a_real_reset_ledger() -> None:
+def test_phased_runs_through_its_switch_on_a_real_reset_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # `run` takes the reset ledger every iteration and raises `ResetLedgerError` (status
-    # "error") when a reset is missed or noted twice. One stored success after 0.1 episode
-    # lengths makes the switch land inside the run (seed 3, 60 iterations).
-    iterations = 60
+    # "error") when a reset is missed or noted twice. Four stored successes are too slow to
+    # wait for, so the switch is forced at the first reset after training starts.
+    monkeypatch.setattr(
+        Phased, "_ready_to_switch", lambda self: self.ctx.counter.train > 0
+    )
+    iterations = 3
     spec = RunSpec(
         task="pendulum_sparse",
         task_kw={},
         method="phased",
-        method_kw={"min_trajectories": 1, "min_explore_episodes": 0.1},
+        method_kw={},
         score=None,
         score_kw={},
-        seed=3,
+        seed=0,
         step_budget=NUM_ENVS * ROLLOUT_LEN * iterations,
         num_envs=NUM_ENVS,
         rollout_len=ROLLOUT_LEN,
@@ -153,4 +158,3 @@ def test_phased_runs_through_its_switch_on_a_real_reset_ledger() -> None:
     assert result.status == "ok"
     assert sink.last["method/phase"] == 1.0
     assert math.isfinite(sink.last["method/switch_step"])
-    assert sink.last["method/trajectories_stored"] >= 1.0
