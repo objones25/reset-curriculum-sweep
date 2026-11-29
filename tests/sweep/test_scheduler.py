@@ -573,11 +573,11 @@ def test_a_row_from_a_newer_run_result_is_refused_naming_the_extra_field(
     s.report(_result(s.next_jobs(1)[0], 0.4))
     log = tmp_path / "results.jsonl"
     row = json.loads(log.read_text())
-    row["train_wall_s"] = 1.0
+    row["from_the_future"] = 1.0
     log.write_text(json.dumps(row) + "\n")
 
     with pytest.raises(
-        StaleResultError, match=r"line 1: .*extra \['train_wall_s'\]"
+        StaleResultError, match=r"line 1: .*extra \['from_the_future'\]"
     ) as e:
         Scheduler.load(tmp_path, arm_id_of=_arm_id)
     assert "missing []" in str(e.value)
@@ -619,6 +619,25 @@ def test_a_row_written_before_the_pool_success_share_is_refused(
     with pytest.raises(
         StaleResultError, match=r"line 1: .*missing \['pool_success_share'\]"
     ) as e:
+        Scheduler.load(tmp_path, arm_id_of=_arm_id)
+    assert "extra []" in str(e.value)
+
+
+@pytest.mark.parametrize("name", ["train_wall_s", "eval_wall_s"])
+def test_a_row_written_before_the_wall_time_split_is_refused(
+    tmp_path: Path, name: str
+) -> None:
+    # Task 21 added `train_wall_s` and `eval_wall_s`: a row without them is from run result
+    # v5 and is refused loudly, never read with a default time.
+    s = _new(tmp_path, SMALL_A)
+    s.report(_result(s.next_jobs(1)[0], 0.4))
+    log = tmp_path / "results.jsonl"
+    row = json.loads(log.read_text())
+    assert name in row  # guard: the scheduler writes the field
+    del row[name]
+    log.write_text(json.dumps(row) + "\n")
+
+    with pytest.raises(StaleResultError, match=rf"line 1: .*missing \['{name}'\]") as e:
         Scheduler.load(tmp_path, arm_id_of=_arm_id)
     assert "extra []" in str(e.value)
 
@@ -675,6 +694,8 @@ def test_a_real_failed_result_keeps_its_kind_and_nan_scores_across_load(
         "success_at_start",
         "best_success",
         "pool_success_share",
+        "train_wall_s",
+        "eval_wall_s",
     )
     assert all(math.isnan(getattr(back, name)) for name in nan_fields)
     assert (back.reached_success, back.steps_to_first_success, back.wall_s) == (

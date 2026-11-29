@@ -152,7 +152,7 @@ _FAILURE_KINDS: Final = get_args(FailureKind)
 
 @dataclass(frozen=True)
 class RunResult:
-    """Outcome of one run (run result v5; spec sections 4.5, 5.8 and 6).
+    """Outcome of one run (run result v6; spec sections 4.5, 5.8 and 6).
 
     - `failure_kind` is None exactly when `status == "ok"`; a failed result names its kind.
     - `train_fingerprint` (v4, task 8): the hash of the run's per-iteration training series
@@ -166,6 +166,11 @@ class RunResult:
     - `pool_success_share` (v5, task 13): the success share of the run's full episodes that
       started from the method's pool (`ResetLedger`), in [0, 1]; NaN for a run with no full
       pool episode (plain PPO, a pool that never filled) and for a failed run.
+    - `train_wall_s` / `eval_wall_s` (v6, task 21): seconds in training iterations (rollout to PPO
+      update) and in evals, the step-0 eval included. `wall_s` is everything since the start of
+      `run`, so with a real clock it is a little more than the two together (the build and the
+      logging belong to neither). NaN in a failed result: the pool that builds it sees only the
+      elapsed time, not how a killed worker split it.
     """
 
     arm_id: str
@@ -183,6 +188,8 @@ class RunResult:
     env_steps_train: int
     env_steps_extra: dict[str, int]
     wall_s: float
+    train_wall_s: float
+    eval_wall_s: float
     train_fingerprint: str
 
     def __post_init__(self) -> None:
@@ -778,10 +785,29 @@ def _iteration_metrics(
 # --- the run ---------------------------------------------------------------------------------
 
 
-def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
+def _sync_cuda(device: str) -> None:
+    """Wait for queued kernels on a CUDA device, so a clock read after it measures compute and
+    not launch. A no-op on any other device."""
+    if torch.device(device).type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def run(
+    spec: RunSpec,
+    sink: MetricsSink,
+    *,
+    clock: Callable[[], float] = time.perf_counter,
+) -> RunResult:
     """Train one arm for one seed. Exceptions propagate (the worker pool records them as
-    failed results); the caller owns and closes `sink`."""
-    start_s = time.perf_counter()
+    failed results); the caller owns and closes `sink`.
+
+    `clock` times the run. `train_wall_s` sums the iterations (rollout to PPO update) and
+    `eval_wall_s` the evals; `wall_s` runs from the top, so the build and the logging make it
+    a little more than their sum. On CUDA each timed section is bracketed by a device sync
+    (two per eval, two per iteration, none per step)."""
+    start_s = clock()
+    train_s = 0.0
+    eval_s = 0.0
     torch.manual_seed(spec.seed)
     parts = _build(spec)
     counter, env, method, model, norm = (
@@ -806,7 +832,12 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
     first_success: list[int] = []
 
     def evaluate() -> dict[str, float]:
+        nonlocal eval_s
+        _sync_cuda(spec.device)
+        eval_start_s = clock()
         success, ret, reached = parts.evaluator.run(policy)
+        _sync_cuda(spec.device)
+        eval_s += clock() - eval_start_s
         curve_steps.append(counter.total)
         curve_success.append(success)
         if counter.total > 0 and success > 0 and not first_success:
@@ -832,7 +863,8 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
                 f"iteration bound {max_iters} reached with {counter.total} of "
                 f"{spec.step_budget} steps"
             )
-        iter_start_s = time.perf_counter()
+        _sync_cuda(spec.device)
+        iter_start_s = clock()
         iter_start_steps = counter.total
         roll = collect_rollout(
             env,
@@ -871,11 +903,15 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
         ppo_stats = ppo_update(model, parts.opt, batch, spec.ppo)
         data = _iteration_metrics(parts, roll, ppo_stats, update_stats, capacity)
         fingerprint.add(data)
-        iter_s = time.perf_counter() - iter_start_s
+        _sync_cuda(spec.device)
+        iter_s = clock() - iter_start_s
+        train_s += iter_s
         data["perf/steps_per_s"] = (counter.total - iter_start_steps) / max(
             iter_s, 1e-9
         )
-        data["perf/wall_s"] = time.perf_counter() - start_s
+        data["perf/wall_s"] = clock() - start_s
+        data["perf/train_wall_s"] = train_s
+        data["perf/eval_wall_s"] = eval_s
         if counter.total >= next_eval or counter.total >= spec.step_budget:
             data.update(evaluate())
             while next_eval <= counter.total:
@@ -903,7 +939,9 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
         pool_success_share=parts.resets.pool_success_share(),
         env_steps_train=counter.train,
         env_steps_extra=counter.extra,
-        wall_s=time.perf_counter() - start_s,
+        wall_s=clock() - start_s,
+        train_wall_s=train_s,
+        eval_wall_s=eval_s,
         train_fingerprint=fingerprint.hexdigest(),
     )
     sink.summary(
@@ -921,6 +959,8 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
             "env_steps_train": float(result.env_steps_train),
             **{f"env_steps_{k}": float(v) for k, v in result.env_steps_extra.items()},
             "wall_s": result.wall_s,
+            "train_wall_s": result.train_wall_s,
+            "eval_wall_s": result.eval_wall_s,
             "train_fingerprint": result.train_fingerprint,
         }
     )

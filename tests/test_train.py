@@ -936,3 +936,84 @@ def test_a_pool_success_share_outside_the_unit_interval_is_refused(
         with pytest.raises(ValueError, match="pool_success_share"):
             make_result(pool_success_share=bad)
     assert math.isnan(make_result(pool_success_share=math.nan).pool_success_share)
+
+
+# --- training time apart from eval time (spec section 6) ----------------------------------------
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _run_with_fake_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Any, _Recorder, _FakeClock]:
+    """A run whose every eval costs 10.0 fake seconds and every PPO update 1.0."""
+    c = _FakeClock()
+
+    def slow_eval(
+        self: Evaluator, policy: Callable[[Tensor], Tensor]
+    ) -> tuple[float, float, float]:
+        del self, policy
+        c.t += 10.0
+        return 0.0, 0.0, 0.0
+
+    real_update = train.ppo_update
+
+    def slow_update(*args: Any, **kwargs: Any) -> Any:
+        c.t += 1.0
+        return real_update(*args, **kwargs)
+
+    monkeypatch.setattr(Evaluator, "run", slow_eval)
+    monkeypatch.setattr(train, "ppo_update", slow_update)
+    torch.manual_seed(0)
+    rec = _Recorder()
+    return run(_spec(), rec, clock=c), rec, c
+
+
+def test_training_wall_time_excludes_every_eval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, rec, _ = _run_with_fake_clock(monkeypatch)
+    rows = rec.iteration_rows()
+    n_evals = sum("eval/success" in d for _, d in rec.logs)
+    n_iters = len(rows)
+    assert n_evals >= 2 and n_iters >= 2  # guard: the step-0 eval and a later one
+    assert result.eval_wall_s == 10.0 * n_evals
+    assert result.train_wall_s == 1.0 * n_iters
+    assert result.wall_s == result.train_wall_s + result.eval_wall_s
+    first_eval_row = next(r for r in rows if "eval/success" in r)
+    assert first_eval_row["perf/train_wall_s"] == 1.0 * (rows.index(first_eval_row) + 1)
+    # the step-0 eval; this row's own eval comes after
+    assert first_eval_row["perf/eval_wall_s"] == 10.0
+    assert rec.summary_data["train_wall_s"] == result.train_wall_s
+    assert rec.summary_data["eval_wall_s"] == result.eval_wall_s
+
+
+def test_every_timing_boundary_syncs_the_device_and_no_step_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    syncs: list[str] = []
+    monkeypatch.setattr(train, "_sync_cuda", syncs.append)
+    _, rec, _ = _run_with_fake_clock(monkeypatch)
+    n_evals = sum("eval/success" in d for _, d in rec.logs)
+    n_iters = len(rec.iteration_rows())
+
+    # start and end of each eval and of each iteration, never one per step
+    assert syncs == ["cpu"] * (2 * (n_evals + n_iters))
+
+
+def test_sync_cuda_calls_torch_only_for_a_cuda_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+    monkeypatch.setattr(torch.cuda, "synchronize", calls.append)
+
+    train._sync_cuda("cpu")  # pyright: ignore[reportPrivateUsage] # the helper under test
+    assert calls == []
+    train._sync_cuda("cuda:0")  # pyright: ignore[reportPrivateUsage]
+    assert calls == ["cuda:0"]

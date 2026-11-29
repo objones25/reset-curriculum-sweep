@@ -40,6 +40,8 @@ def make_result(
         "env_steps_train": 0,
         "env_steps_extra": {},
         "wall_s": 0.0,
+        "train_wall_s": math.nan if failed else 0.0,
+        "eval_wall_s": math.nan if failed else 0.0,
         # Distinct per (arm_id, seed), so arms never form a duplicate class by default.
         "train_fingerprint": ""
         if failed

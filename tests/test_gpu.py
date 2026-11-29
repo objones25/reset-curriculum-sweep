@@ -301,7 +301,8 @@ def _g6_fields(result: RunResult) -> dict[str, object]:
     """Every field but `wall_s`, with NaN (no start state ever succeeded) spelled "nan" so
     that equal results compare equal."""
     fields = dataclasses.asdict(result)
-    del fields["wall_s"]
+    for timing in ("wall_s", "train_wall_s", "eval_wall_s"):
+        del fields[timing]
     return {
         k: "nan" if isinstance(v, float) and math.isnan(v) else v
         for k, v in fields.items()

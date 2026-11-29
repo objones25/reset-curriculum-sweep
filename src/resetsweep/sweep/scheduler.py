@@ -260,6 +260,8 @@ _FLOAT_RESULT_FIELDS: Final = (
     "best_success",
     "pool_success_share",
     "wall_s",
+    "train_wall_s",
+    "eval_wall_s",
 )
 _RESULT_FIELDS: Final = frozenset(f.name for f in dataclasses.fields(RunResult))
 # A results.jsonl row: the RunResult fields and the attempt the scheduler gave the job.
@@ -1709,8 +1711,9 @@ def _result_from_json(row: object) -> tuple[RunResult, int]:
         raise TypeError(f"result row is a {type(row).__name__}, not an object")
     if row.keys() != _ROW_FIELDS:
         raise StaleResultError(
-            "result row is from another run result version than this code (v5, which "
-            "adds pool_success_share to v4, which added train_fingerprint to v3): missing "
+            "result row is from another run result version than this code (v6, which "
+            "adds train_wall_s and eval_wall_s to v5, which adds pool_success_share to v4, "
+            "which added train_fingerprint to v3): missing "
             f"{sorted(_ROW_FIELDS - row.keys())}, extra {sorted(row.keys() - _ROW_FIELDS)}; "
             "a sweep is resumed only by the code version that wrote it"
         )
