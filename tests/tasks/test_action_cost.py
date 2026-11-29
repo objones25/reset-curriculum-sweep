@@ -1,5 +1,7 @@
 """The action cost is a per-task setting: `action_cost` (default 0.01), keyword-only."""
 
+import inspect
+
 import pytest
 import torch
 
@@ -78,22 +80,27 @@ def test_a_larger_action_cost_is_charged_in_proportion(name: str) -> None:
     assert torch.allclose(diff, torch.full((2,), 0.04 * base.act_dim))
 
 
+@pytest.mark.parametrize("bad", [-0.1, float("nan")])
 @pytest.mark.parametrize("name", COSTED)
-def test_negative_action_cost_is_rejected(name: str) -> None:
+def test_negative_action_cost_is_rejected(name: str, bad: float) -> None:
     with pytest.raises(ValueError, match="action_cost must be non-negative"):
-        _make(name, action_cost=-0.1)
+        _make(name, action_cost=bad)
 
 
 @pytest.mark.parametrize("name", COSTED)
 def test_action_cost_is_keyword_only(name: str) -> None:
-    with pytest.raises(ValueError):
-        TASKS.construct(name, 0.0)
+    parameter = inspect.signature(TASKS.get(name)).parameters["action_cost"]
+
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
 
 
 def test_the_setting_makes_its_own_group_and_arm_id() -> None:
     arm = Arm("pendulum_sparse", (("action_cost", 0.0),), "uniform", (), None, ())
 
+    default = Arm("pendulum_sparse", (), "uniform", (), None, ())
     assert group_label((arm.task, arm.task_kw)) == "pendulum_sparse[action_cost=0.0]"
+    assert "action_cost=0.0" in arm.label()
+    assert arm.label() != default.label()
 
 
 def test_ramp_takes_no_action_cost() -> None:

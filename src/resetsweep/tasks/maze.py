@@ -486,8 +486,10 @@ class MazeDense(_Maze):
     # V * (vmax - V) is meaningless when every return is negative.
     reward_max = 0.0
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self, *args: Any, action_cost: float = ACTION_COST_DEFAULT, **kwargs: Any
+    ) -> None:
+        super().__init__(*args, action_cost=action_cost, **kwargs)
         grid = self.grid
         free = (~grid.occupied).flatten().nonzero().squeeze(1)
         centres = torch.stack(
