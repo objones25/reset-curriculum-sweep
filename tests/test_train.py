@@ -1229,3 +1229,19 @@ def test_a_non_finite_final_observation_is_named_obs(
         run(_spec(), _Recorder())
 
     assert (e.value.diagnosis["what"], e.value.diagnosis["iteration"]) == ("obs", 1)
+
+
+def test_another_value_error_in_the_rollout_passes_through_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    boom = ValueError("boom")
+
+    def failing(*args: Any, **kwargs: Any) -> train.Rollout:
+        raise boom
+
+    monkeypatch.setattr(train, "collect_rollout", failing)
+
+    with pytest.raises(ValueError) as e:
+        run(_spec(), _Recorder())
+
+    assert e.value is boom  # the env's obs is finite: not relabelled

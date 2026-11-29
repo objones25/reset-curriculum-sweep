@@ -108,6 +108,13 @@ def _explained_variance(values: Tensor, returns: Tensor) -> float:
     return float(1.0 - (returns - values).var(unbiased=False) / var_r)
 
 
+def _first_non_finite_parameter(model: ActorCritic) -> str | None:
+    for name, p in model.named_parameters():
+        if not bool(torch.isfinite(p).all()):
+            return name
+    return None
+
+
 # A standalone call does not know the run's iteration or step count: -1 marks them unknown.
 _NO_RUN_CONTEXT: Final[Mapping[str, float | int | str]] = MappingProxyType(
     {"iteration": -1, "env_steps": -1}
@@ -134,12 +141,19 @@ def ppo_update(
     visible. `kl_stopped` is 1.0 if the stop fired, else 0.0; `n_minibatches` counts optimizer
     steps taken. `explained_var` is of the rollout values. The lr is left as the caller set it.
 
-    NaN guard (spec section 7): each minibatch's policy and value losses are checked before
-    its backward pass, in the same host read as the KL. A non-finite one raises
-    `NonFiniteError` with `context` (the run's iteration, step count and state) plus `what`
-    (`policy_loss` first, then `value_loss`), the `epoch`, the `minibatch` within it,
-    `optimizer_steps` (steps this update took before it) and the current `max_log_std`. The
-    bad minibatch is never stepped on, so it changes neither the parameters nor the Adam
+    NaN guard (spec section 7), per minibatch, each raising `NonFiniteError` with `context`
+    (the run's iteration, step count and state) plus `what`, the `epoch`, the `minibatch`
+    within it, `optimizer_steps` (steps this update took before it) and the current
+    `max_log_std`:
+
+    - `parameters` (with `parameter`, the first bad one's name): torch's `Normal` rejected
+      the policy while a parameter is non-finite (torch's ValueError is the cause; any other
+      ValueError propagates as it was);
+    - `policy_loss`, then `value_loss`: checked before the KL stop and the backward pass, in
+      the same host read as the KL;
+    - `gradients`: the global gradient norm is non-finite, read before `opt.step()`.
+
+    The bad minibatch is never stepped on, so it changes neither the parameters nor the Adam
     state; the minibatches before it did step, and those steps stay.
     """
     t, n = batch.advantages.shape
@@ -161,11 +175,31 @@ def ppo_update(
     kl_threshold = None if cfg.target_kl is None else cfg.kl_stop_factor * cfg.target_kl
     steps = 0
     stop = False
+
+    def non_finite(what: str, epoch: int, k: int, **extra: str) -> NonFiniteError:
+        return NonFiniteError(
+            {
+                **context,
+                "what": what,
+                "epoch": epoch,
+                "minibatch": k,
+                "optimizer_steps": steps,
+                "max_log_std": float(model.log_std.detach().max()),
+                **extra,
+            }
+        )
+
     for epoch in range(cfg.epochs):
         perm = torch.randperm(total, device=adv.device)
         for k in range(num_minibatches):
             idx = perm[k * cfg.minibatch_size : (k + 1) * cfg.minibatch_size]
-            logp, entropy, value = model.evaluate(obs[idx], actions[idx])
+            try:
+                logp, entropy, value = model.evaluate(obs[idx], actions[idx])
+            except ValueError as e:
+                bad = _first_non_finite_parameter(model)
+                if bad is None:
+                    raise
+                raise non_finite("parameters", epoch, k, parameter=bad) from e
             log_ratio = logp - old_logp[idx]
             ratio = log_ratio.exp()
             a = adv[idx]
@@ -183,26 +217,25 @@ def ppo_update(
                         torch.isfinite(value_loss).float(),
                     ]
                 ).tolist()
+            # Before the KL stop: a non-finite ratio gives an inf KL, which must not end the
+            # update as an ordinary stop.
+            if not (policy_ok and value_ok):
+                raise non_finite(
+                    "policy_loss" if not policy_ok else "value_loss", epoch, k
+                )
             kl_sum += approx_kl
             if kl_threshold is not None and kl > kl_threshold:
                 stop = True
                 break
-            if not (policy_ok and value_ok):
-                raise NonFiniteError(
-                    {
-                        **context,
-                        "what": "policy_loss" if not policy_ok else "value_loss",
-                        "epoch": epoch,
-                        "minibatch": k,
-                        "optimizer_steps": steps,
-                        "max_log_std": float(model.log_std.detach().max()),
-                    }
-                )
             entropy_mean = entropy.mean()
             loss = policy_loss + cfg.vf_coef * value_loss - cfg.ent_coef * entropy_mean
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), cfg.max_grad_norm
+            )
+            if not bool(torch.isfinite(grad_norm)):  # one host read per step taken
+                raise non_finite("gradients", epoch, k)
             opt.step()
             with torch.no_grad():
                 clip_frac = ((ratio - 1).abs() > cfg.clip).float().mean()

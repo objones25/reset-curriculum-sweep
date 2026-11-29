@@ -310,6 +310,92 @@ def test_minibatches_before_the_bad_one_stepped_and_the_bad_one_did_not() -> Non
     assert "max_log_std" in d and all(type(v) in (int, float, str) for v in d.values())
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_a_non_finite_gradient_is_refused_before_the_step(bad: float) -> None:
+    # Finite losses, but log_std's gradient poisoned on the 2nd backward of the update
+    # (minibatch 1 of 2 in epoch 0, not the last minibatch). The state at that backward, after
+    # minibatch 0's step, must be the state after the raise.
+    model, opt, batch = _tiny()
+    backwards = [0]
+    at_bad: list[list[Tensor]] = []
+
+    def poison(grad: Tensor) -> Tensor:
+        backwards[0] += 1
+        if backwards[0] != 2:
+            return grad
+        at_bad.append([p.detach().clone() for p in model.parameters()])
+        at_bad.append(_adam_state(opt))
+        return torch.full_like(grad, bad)
+
+    model.log_std.register_hook(poison)
+
+    with pytest.raises(NonFiniteError) as e:
+        ppo_update(model, opt, batch, CFG)
+
+    d = e.value.diagnosis
+    assert (d["what"], d["epoch"], d["minibatch"], d["optimizer_steps"]) == (
+        "gradients",
+        0,
+        1,
+        1,
+    )
+    params_then, adam_then = at_bad
+    assert all(
+        torch.equal(a, b) for a, b in zip(params_then, model.parameters(), strict=True)
+    )
+    assert all(
+        torch.equal(a, b) for a, b in zip(adam_then, _adam_state(opt), strict=True)
+    )
+
+
+def test_non_finite_parameters_that_fail_the_policy_are_named() -> None:
+    model, opt, batch = _tiny()
+    with torch.no_grad():
+        model.log_std.fill_(float("nan"))
+
+    with pytest.raises(NonFiniteError) as e:
+        ppo_update(model, opt, batch, CFG)
+
+    d = e.value.diagnosis
+    assert (d["what"], d["parameter"], d["optimizer_steps"]) == (
+        "parameters",
+        "log_std",
+        0,
+    )
+    assert isinstance(
+        e.value.__cause__, ValueError
+    )  # torch's error is kept as the cause
+
+
+def test_another_value_error_in_the_update_passes_through_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model, opt, batch = _tiny()
+    boom = ValueError("boom")
+
+    def failing(obs: Tensor, action: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        raise boom
+
+    monkeypatch.setattr(model, "evaluate", failing)
+
+    with pytest.raises(ValueError) as e:
+        ppo_update(model, opt, batch, CFG)
+
+    assert e.value is boom  # finite parameters: not relabelled
+
+
+def test_a_non_finite_loss_halts_even_when_the_kl_stop_would_fire() -> None:
+    # Old logp far below the new one: ratio inf, KL inf (the stop would fire), and the
+    # surrogate -inf. The loss guard comes first, so this halts instead of a silent KL stop.
+    model, opt, batch = _tiny()
+    batch = replace(batch, logp=torch.full_like(batch.logp, -500.0))
+
+    with pytest.raises(NonFiniteError) as e:
+        ppo_update(model, opt, batch, _config(epochs=2, target_kl=0.01))
+
+    assert e.value.diagnosis["what"] == "policy_loss"
+
+
 # --- learning test --------------------------------------------------------------------------
 
 

@@ -20,8 +20,9 @@ the counter's hard cap (`_hard_budget`) only catches a runaway method.
 
 Host syncs: none per step beyond `VecEnv`'s accepted `done.nonzero()`; per-step metrics are
 accumulated in device tensors and read with `.item()`/`float()` once per iteration. The NaN
-guard (spec section 7) adds two reads per iteration: one after the rollout, one after the
-update; its loss check shares `ppo_update`'s per-minibatch KL read.
+guard (spec section 7) adds two reads per iteration (one after the rollout, one after the
+update) and one per optimizer step (the gradient norm); its loss check shares `ppo_update`'s
+per-minibatch KL read.
 """
 
 import dataclasses
