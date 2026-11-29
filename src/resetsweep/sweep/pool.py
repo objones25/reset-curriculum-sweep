@@ -180,7 +180,7 @@ def failed_result(
     spec: RunSpec, error: str, *, kind: FailureKind, wall_s: float
 ) -> RunResult:
     """A failed RunResult of `kind` for `spec`: NaN scores and pool success share, no success
-    reached, no steps, no training fingerprint. `wall_s` is the elapsed time; the train/eval split
+    reached, no steps (env or optimizer), no training fingerprint. `wall_s` is the elapsed time; the train/eval split
     is unknown (NaN)."""
     if not error:
         raise ValueError("error text must not be empty")
@@ -203,6 +203,8 @@ def failed_result(
         train_wall_s=math.nan,
         eval_wall_s=math.nan,
         train_fingerprint="",
+        optimizer_steps=0,
+        optimizer_steps_planned=0,
     )
 
 

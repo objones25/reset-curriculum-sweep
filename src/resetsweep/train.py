@@ -156,7 +156,7 @@ _FAILURE_KINDS: Final = get_args(FailureKind)
 
 @dataclass(frozen=True)
 class RunResult:
-    """Outcome of one run (run result v6; spec sections 4.5, 5.8 and 6).
+    """Outcome of one run (run result v7; spec sections 4.5, 5.8, 6 and 7).
 
     - `failure_kind` is None exactly when `status == "ok"`; a failed result names its kind.
     - `train_fingerprint` (v4, task 8): the hash of the run's per-iteration training series
@@ -175,6 +175,10 @@ class RunResult:
       `run`, so with a real clock it is a little more than the two together (the build and the
       logging belong to neither). NaN in a failed result: the pool that builds it sees only the
       elapsed time, not how a killed worker split it.
+    - `optimizer_steps` / `optimizer_steps_planned` (v7, task 23; spec section 7, defect 18): the
+      PPO optimizer steps the run took (the sum of `ppo/n_minibatches`) and the steps its
+      updates planned (`epochs * N*T // minibatch_size` per update); fewer were taken when the
+      KL stop fired. 0 and 0 in a failed result, whose pool does not see the counts.
     """
 
     arm_id: str
@@ -195,6 +199,8 @@ class RunResult:
     train_wall_s: float
     eval_wall_s: float
     train_fingerprint: str
+    optimizer_steps: int
+    optimizer_steps_planned: int
 
     def __post_init__(self) -> None:
         if self.failure_kind is not None and self.failure_kind not in _FAILURE_KINDS:
@@ -220,6 +226,13 @@ class RunResult:
             raise ValueError(
                 f"pool_success_share must be in [0, 1] or NaN, got {share}"
             )
+        if not 0 <= self.optimizer_steps <= self.optimizer_steps_planned:
+            raise ValueError(
+                f"optimizer_steps {self.optimizer_steps} of {self.optimizer_steps_planned} "
+                "planned: need 0 <= taken <= planned"
+            )
+        if self.status == "ok" and self.optimizer_steps_planned == 0:
+            raise ValueError("an ok result has planned optimizer steps, got 0")
         if self.reached_success != (self.steps_to_first_success is not None):
             raise ValueError(
                 f"reached_success {self.reached_success} with steps_to_first_success "
@@ -1034,6 +1047,7 @@ def run(
     max_iters = math.ceil(spec.step_budget / batch_steps) + 1
     fingerprint = Fingerprint()  # spec 5.8: the training series, as logged
     last_ppo: dict[str, float] = {}
+    optimizer_steps = optimizer_steps_planned = 0
     it = 0
     while counter.total < spec.step_budget:
         if it >= max_iters:
@@ -1087,6 +1101,8 @@ def run(
         ppo_stats = ppo_update(model, parts.opt, batch, spec.ppo, context=state)
         _check_parameters(model, state, ppo_stats)
         last_ppo = ppo_stats
+        optimizer_steps += int(ppo_stats["n_minibatches"])
+        optimizer_steps_planned += int(ppo_stats["n_minibatches_planned"])
         data = _iteration_metrics(parts, roll, ppo_stats, update_stats, capacity)
         data["env/max_abs_obs"] = health.max_abs_obs
         data["env/max_abs_qvel"] = health.max_abs_qvel
@@ -1131,6 +1147,8 @@ def run(
         train_wall_s=train_s,
         eval_wall_s=eval_s,
         train_fingerprint=fingerprint.hexdigest(),
+        optimizer_steps=optimizer_steps,
+        optimizer_steps_planned=optimizer_steps_planned,
     )
     sink.summary(
         {
@@ -1150,6 +1168,8 @@ def run(
             "train_wall_s": result.train_wall_s,
             "eval_wall_s": result.eval_wall_s,
             "train_fingerprint": result.train_fingerprint,
+            "optimizer_steps": float(result.optimizer_steps),
+            "optimizer_steps_planned": float(result.optimizer_steps_planned),
         }
     )
     return result

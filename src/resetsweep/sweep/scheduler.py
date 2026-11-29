@@ -1703,7 +1703,8 @@ def _result_from_json(row: object) -> tuple[RunResult, int]:
     """A results.jsonl row as (RunResult, attempt). A row with other fields, older (one
     written before run result v3: `reached_reward`, `ever_succeeded_share`, no
     `failure_kind`; before task 5, no `attempt`; before v4, no `train_fingerprint`; before v5,
-    no `pool_success_share`) or newer
+    no `pool_success_share`; before v6, no `train_wall_s` and `eval_wall_s`; before v7, no
+    `optimizer_steps` and `optimizer_steps_planned`) or newer
     (fields a later version adds), is
     refused with `StaleResultError`, naming the missing and extra fields, never read as
     something else."""
@@ -1711,8 +1712,9 @@ def _result_from_json(row: object) -> tuple[RunResult, int]:
         raise TypeError(f"result row is a {type(row).__name__}, not an object")
     if row.keys() != _ROW_FIELDS:
         raise StaleResultError(
-            "result row is from another run result version than this code (v6, which "
-            "adds train_wall_s and eval_wall_s to v5, which adds pool_success_share to v4, "
+            "result row is from another run result version than this code (v7, which "
+            "adds optimizer_steps and optimizer_steps_planned to v6, which adds "
+            "train_wall_s and eval_wall_s to v5, which adds pool_success_share to v4, "
             "which added train_fingerprint to v3): missing "
             f"{sorted(_ROW_FIELDS - row.keys())}, extra {sorted(row.keys() - _ROW_FIELDS)}; "
             "a sweep is resumed only by the code version that wrote it"

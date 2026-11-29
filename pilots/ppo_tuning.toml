@@ -4,9 +4,9 @@
 # plans on its own arms, not the sweep's; see main._run_pilot). Output: one setting per
 # family, the KL policy, and whether optimizer steps must be matched. Budget: the old sweep's
 # Round 2 (8,071,729 x 3 = 24,215,187 steps).
-# The spec crosses the learning rates with the three KL policies (stop, adaptive_lr, off);
-# kl_policy arrives in task 23, which adds them (preflight ruling F5): until then the
-# variants are the two learning rates only.
+# The spec crosses the learning rates with the three KL policies (stop, adaptive_lr, off),
+# added by task 23 (preflight ruling F5): 2 x 3 variants. adaptive_lr starts from the
+# variant's lr and adapts it within [lr_min, lr_max] = [1e-5, 1e-2]; off ignores target_kl.
 # Seeds 10000-10002: pilot seeds lie in [10000, 11000), apart from every sweep seed.
 name = "ppo_tuning"
 budget_steps = 24215187
@@ -40,9 +40,25 @@ task = "maze_narrow"
 task = "arm_sparse"
 
 [[variants]]
-name = "lr_1e-3"
-ppo = { lr = 0.001 }
+name = "lr_1e-3_stop"
+ppo = { lr = 0.001, kl_policy = "stop" }
 
 [[variants]]
-name = "lr_3e-4"
-ppo = { lr = 0.0003 }
+name = "lr_1e-3_adaptive_lr"
+ppo = { lr = 0.001, kl_policy = "adaptive_lr" }
+
+[[variants]]
+name = "lr_1e-3_off"
+ppo = { lr = 0.001, kl_policy = "off" }
+
+[[variants]]
+name = "lr_3e-4_stop"
+ppo = { lr = 0.0003, kl_policy = "stop" }
+
+[[variants]]
+name = "lr_3e-4_adaptive_lr"
+ppo = { lr = 0.0003, kl_policy = "adaptive_lr" }
+
+[[variants]]
+name = "lr_3e-4_off"
+ppo = { lr = 0.0003, kl_policy = "off" }

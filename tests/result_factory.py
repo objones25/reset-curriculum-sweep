@@ -46,6 +46,9 @@ def make_result(
         "train_fingerprint": ""
         if failed
         else hashlib.sha256(f"{arm_id}@{seed}".encode()).hexdigest()[:16],
+        # An ok run took every planned optimizer step; a failed one reports none.
+        "optimizer_steps": 0 if failed else 1,
+        "optimizer_steps_planned": 0 if failed else 1,
     }
     unknown = sorted(overrides.keys() - fields.keys())
     if unknown:

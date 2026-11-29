@@ -45,6 +45,7 @@ PPO = PPOConfig(
     ent_coef=0.0,
     vf_coef=1.0,
     target_kl=None,
+    kl_policy="off",
 )
 
 

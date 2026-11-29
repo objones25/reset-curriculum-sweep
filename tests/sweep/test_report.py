@@ -65,19 +65,33 @@ def _arm_id(arm: Arm, rung: int) -> str:
     return hashlib.sha256(f"{arm.label()}@{rung}".encode()).hexdigest()[:16]
 
 
+STEPS_PLANNED = (
+    1000  # optimizer steps planned per run; a share s is s * 1000 steps taken
+)
+
+
 def _results(
-    arm: Arm, rung: int, aucs: Sequence[float | None], *, shared_training: bool = False
+    arm: Arm,
+    rung: int,
+    aucs: Sequence[float | None],
+    *,
+    shared_training: bool = False,
+    step_share: float = 1.0,
 ) -> list[RunResult]:
     """One result per slot k, on seed 100 rung + k; None is a failed slot. With
     `shared_training` the fingerprint depends on the group and seed only, so every arm built
-    with it trains identically."""
+    with it trains identically. Each ok run takes `step_share` of `STEPS_PLANNED` optimizer
+    steps."""
     out: list[RunResult] = []
     for k, auc in enumerate(aucs):
         seed = 100 * rung + k
         if auc is None:
             out.append(make_result(_arm_id(arm, rung), seed, status="failed"))
             continue
-        extra: dict[str, Any] = {}
+        extra: dict[str, Any] = {
+            "optimizer_steps": round(step_share * STEPS_PLANNED),
+            "optimizer_steps_planned": STEPS_PLANNED,
+        }
         if shared_training:
             key = f"{group_label(group_of(arm))}@{seed}"
             extra["train_fingerprint"] = hashlib.sha256(key.encode()).hexdigest()[:16]
@@ -179,12 +193,15 @@ def _source(
     pruned_in_final: Sequence[str] = (),
     seeds: Mapping[str, Sequence[float | None]] | None = None,
     same_training: Sequence[str] = (),
+    step_share: Mapping[str, float] | None = None,
 ) -> FakeSource:
     """`seeds[method]`: that method's final-round AUCs by slot in every group (a missing slot
     is a failed one). `pruned_in_final`: arm tails (label without the task) pruned as
     `dominated` at the final round's checkpoint 2. `same_training`: methods whose runs share a
-    fingerprint on every seed."""
+    fingerprint on every seed. `step_share[method]`: the share of planned optimizer steps
+    each of that method's ok runs takes (1.0 when not named)."""
     seeds = seeds or {}
+    step_share = step_share or {}
     arm_states: list[ArmState] = []
     groups: dict[GroupKey, GroupState] = {}
     log: list[Decision] = []
@@ -209,7 +226,11 @@ def _source(
                 elif state == "halted":
                     status, reason = "halted", "halted"
                 results = _results(
-                    arm, FINAL, aucs, shared_training=method in same_training
+                    arm,
+                    FINAL,
+                    aucs,
+                    shared_training=method in same_training,
+                    step_share=step_share.get(method, 1.0),
                 )
                 mine.append(ArmState(arm, FINAL, results, status, reason))
             label = group_label((task, ()))
@@ -1010,3 +1031,117 @@ def test_a_finished_real_scheduler_gives_a_complete_report() -> None:
     n_stopped = sum(st.status not in LIVE_STATUSES for st in s.states())
     assert n_stopped > 0 and sum(x["n"] for x in r["stops"]) == n_stopped
     assert not math.isnan(sum(row["iqm_normalised"] for row in r["overall"]))
+
+
+# --- optimizer steps per arm (spec section 7, task 23) -------------------------------------------
+
+
+def test_report_shows_optimizer_step_share_and_flags_imbalance() -> None:
+    r = build_report(
+        _source(
+            complete=["pendulum_sparse"],
+            step_share={"ball": 0.9, "walk": 0.5, "uniform": 0.6, "point": 0.6},
+        )
+    )
+    g = r["groups"][0]
+    assert g["optimizer_step_imbalance"] is True  # 0.9 / 0.5 = 1.8
+    assert {a["method"]: a["optimizer_step_share"] for a in g["arms"]}[
+        "ball"
+    ] == pytest.approx(0.9)
+    ok = build_report(
+        _source(
+            complete=["pendulum_sparse"],
+            step_share={"ball": 0.9, "walk": 0.7, "uniform": 0.7, "point": 0.7},
+        )
+    )
+    assert ok["groups"][0]["optimizer_step_imbalance"] is False  # 1.29
+
+
+def test_the_imbalance_threshold_is_1_5_and_exclusive() -> None:
+    from resetsweep.sweep import report
+
+    assert report.OPTIMIZER_STEP_IMBALANCE == 1.5
+    at = build_report(
+        _source(
+            complete=[PS],
+            step_share={"ball": 0.9, "walk": 0.6, "uniform": 0.6, "point": 0.6},
+        )
+    )
+    assert at["groups"][0]["optimizer_step_imbalance"] is False  # exactly 1.5
+    above = build_report(
+        _source(
+            complete=[PS],
+            step_share={"ball": 0.91, "walk": 0.6, "uniform": 0.6, "point": 0.6},
+        )
+    )
+    assert above["groups"][0]["optimizer_step_imbalance"] is True
+
+
+def test_equal_step_shares_are_not_an_imbalance() -> None:
+    r = build_report(_source(complete=[PS]))  # every run takes every planned step
+    g = r["groups"][0]
+    assert g["optimizer_step_imbalance"] is False
+    assert all(a["optimizer_step_share"] == 1.0 for a in g["arms"])
+
+
+def test_step_share_is_the_mean_over_ok_seeds_with_its_seed_count() -> None:
+    # walk: 3 of 5 seeds ok. The failed seeds take no steps and must not pull the mean down.
+    r = build_report(
+        _source(
+            partial=[PS],
+            seeds={"walk": [0.7, None, 0.7, None, 0.7]},
+            step_share={"walk": 0.4},
+        )
+    )
+    (walk,) = [a for a in r["groups"][0]["arms"] if a["method"] == "walk"]
+    assert walk["optimizer_step_share"] == pytest.approx(0.4)
+    assert walk["optimizer_step_seeds"] == 3 == walk["seeds_ok"]
+
+
+def test_step_share_is_none_without_an_ok_seed() -> None:
+    r = build_report(_source(partial=[PS], seeds={"walk": [None] * PLANNED}))
+    (walk,) = [a for a in r["groups"][0]["arms"] if a["method"] == "walk"]
+    assert walk["optimizer_step_share"] is None and walk["optimizer_step_seeds"] == 0
+
+
+def test_the_imbalance_is_over_ranked_arms_only() -> None:
+    # walk is pruned in the final round: it is not ranked, so its share does not count.
+    r = build_report(
+        _source(
+            complete=[PS],
+            pruned_in_final=["walk[p_task=0.5]/random"],
+            step_share={"walk": 0.1},
+        )
+    )
+    g = r["groups"][0]
+    assert {a["method"]: a["rank"] is None for a in g["arms"]}["walk"]  # guard
+    assert g["optimizer_step_imbalance"] is False
+
+
+def test_the_markdown_states_the_step_share_and_the_imbalance_in_words() -> None:
+    flagged = render_markdown(
+        build_report(
+            _source(
+                complete=[PS],
+                step_share={"ball": 0.9, "walk": 0.5, "uniform": 0.6, "point": 0.6},
+            )
+        )
+    )
+    assert "optimizer step share" in flagged
+    assert "Optimizer steps are imbalanced" in flagged and "1.80" in flagged
+    assert "| 0.900 |" in flagged
+    even = render_markdown(build_report(_source(complete=[PS])))
+    assert "Optimizer steps are imbalanced" not in even
+    assert "Optimizer steps are balanced" in even
+
+
+def test_the_ranking_does_not_read_the_step_share() -> None:
+    base = build_report(_source(complete=[PS]))
+    skewed = build_report(_source(complete=[PS], step_share={"ball": 0.2, "walk": 0.9}))
+
+    def ranks(rep: dict[str, Any]) -> list[tuple[str, object, object]]:
+        return [
+            (a["label"], a["rank"], a["normalised"]) for a in rep["groups"][0]["arms"]
+        ]
+
+    assert ranks(base) == ranks(skewed)

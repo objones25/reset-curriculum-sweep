@@ -728,6 +728,49 @@ def test_each_settings_field_that_differs_is_named_with_its_family_and_tasks(
     assert "pendulum_sparse" not in problems[0]
 
 
+@pytest.mark.parametrize("removed", ["kl_policy", "lr_min", "lr_max", "lr_factor"])
+def test_a_gate_written_before_the_kl_policy_fields_is_stale(
+    record: GateRecord, removed: str
+) -> None:
+    # Task 23 added these PPOConfig fields: a gate file written before has none of them and is
+    # refused as stale, never read as if it had measured today's defaults.
+    maze = _sweep_settings()
+    del maze["ppo"][removed]
+
+    problems = _problems(record, maze_dense=maze, pendulum_dense=_sweep_settings(2048))
+
+    assert len(problems) == 1
+    assert "stale" in problems[0] and "ppo fields" in problems[0]
+    assert removed in problems[0]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("kl_policy", "off"), ("kl_policy", "adaptive_lr"), ("lr_factor", 2.0)],
+)
+def test_a_gate_measured_at_another_kl_policy_is_stale(
+    record: GateRecord, field: str, value: object
+) -> None:
+    maze = _sweep_settings()
+    maze["ppo"][field] = value
+
+    problems = _problems(record, maze_dense=maze, pendulum_dense=_sweep_settings(2048))
+
+    assert len(problems) == 1
+    assert "stale" in problems[0] and f"ppo.{field} {value}" in problems[0]
+
+
+def test_the_gate_records_every_ppo_field_including_the_kl_policy() -> None:
+    from resetsweep.ppo.update import START_CONFIG
+
+    ppo = _sweep_settings()["ppo"]
+    assert {"kl_policy", "lr_min", "lr_max", "lr_factor"} <= ppo.keys()
+    assert ppo["kl_policy"] == START_CONFIG.kl_policy == "stop"
+    assert (
+        json.loads(json.dumps(ppo, sort_keys=True)) == ppo
+    )  # plain, deterministic data
+
+
 def test_a_family_without_settings_is_a_problem(record: GateRecord) -> None:
     problems = _problems(record, maze_dense=_sweep_settings())
 

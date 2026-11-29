@@ -256,6 +256,8 @@ def _check_ppo(ppo: Mapping[str, Any], what: str) -> None:
             ok = _is_int(v)
         elif isinstance(default, float):
             ok = (_is_int(v) or isinstance(v, float)) and math.isfinite(v)
+        elif isinstance(default, str):  # kl_policy; PPOConfig checks the value
+            ok = isinstance(v, str)
         else:
             ok = default is None and (v is None or isinstance(v, int | float))
         if not ok:

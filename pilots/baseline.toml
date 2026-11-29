@@ -2,8 +2,8 @@
 # not starved? Eval success of uniform, 5 seeds, at the old sweep's final budget
 # (8,071,729 x 9 = 72,645,561 steps). This decides whether AUDIT 4.1 is a curriculum effect.
 # The spec's four variants are default; action_cost = 0; kl_policy = "adaptive_lr"; both.
-# Only `default` is here for now (preflight ruling F5): the task setting action_cost arrives
-# in task 24 and the PPO field kl_policy in task 23, which add the other three variants.
+# Task 23 added kl_policy and its variant (preflight ruling F5); the task setting action_cost
+# arrives in task 24, which adds the other two.
 # Seeds 10000-10004 stand for the spec's 0-4: pilot seeds lie in [10000, 11000).
 name = "baseline"
 budget_steps = 72645561
@@ -21,3 +21,10 @@ task = "maze_coinflip"
 task = "maze_infeasible"
 [[groups]]
 task = "maze_narrow"
+
+[[variants]]
+name = "default"
+
+[[variants]]
+name = "adaptive_lr"
+ppo = { kl_policy = "adaptive_lr" }

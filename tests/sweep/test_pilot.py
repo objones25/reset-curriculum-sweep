@@ -260,6 +260,9 @@ def test_spec_rejects_bad_input(tmp_path: Path, key: str, value: str | None) -> 
         '[[groups]]\ntask = "maze"\n[[variants]]\nname = "v"\nppo = { lr = -1.0 }',
         '[[groups]]\ntask = "maze"\n[[variants]]\nname = "v"\nppo = { lr = "fast" }',
         '[[groups]]\ntask = "maze"\n[[variants]]\nname = "v"\nppo = { epochs = 2.5 }',
+        '[[groups]]\ntask = "maze"\n[[variants]]\nname = "v"\nppo = { kl_policy = "nope" }',
+        '[[groups]]\ntask = "maze"\n[[variants]]\nname = "v"\nppo = { kl_policy = 1 }',
+        '[[groups]]\ntask = "maze"\n[[variants]]\nname = "v"\nppo = { lr_factor = "x" }',
         '[[groups]]\ntask = "maze"\n[[variants]]\nname = "v"\nextra = 1',
         '[[groups]]\ntask = "maze"\n[[variants]]\nname = "v"\n[[variants]]\nname = "v"',
         '[[groups]]\ntask = "maze"\n[[variants]]\nname = "default"\nppo = { lr = 0.0003 }',
@@ -778,20 +781,41 @@ def test_a_group_with_no_result_has_no_verdict_to_give() -> None:
         pilot_gate_record(spec, [], settings=GATE_SETTINGS)
 
 
+def test_a_variant_may_set_the_kl_policy(tmp_path: Path) -> None:
+    tables = (
+        '[[groups]]\ntask = "maze"\n[[variants]]\nname = "off"\n'
+        'ppo = { kl_policy = "off" }\n[[variants]]\nname = "adaptive"\n'
+        'ppo = { kl_policy = "adaptive_lr", lr = 0.0003 }'
+    )
+    spec = load_pilot_spec(_write(tmp_path, _toml(tables=tables)))
+    by_name = {v.name: v.ppo for v in spec.variants}
+    assert by_name == {
+        "off": {"kl_policy": "off"},
+        "adaptive": {"kl_policy": "adaptive_lr", "lr": 0.0003},
+    }
+    (job, *_) = spec.jobs()
+    policies = {
+        pilot_run_spec(j, spec, DEFAULTS).ppo.kl_policy
+        for j in spec.jobs()
+        if j.seed == job.seed
+    }
+    assert policies == {"off", "adaptive_lr"}
+
+
 # --- task 11: the committed pilot specs (spec 10) ----------------------------------------------
 
 REPO = Path(__file__).resolve().parents[2]
-# name -> jobs: groups x pilot arms x variants x seeds. Ruling F5: `lr` variants only until
-# tasks 23 and 24 add `kl_policy` and `action_cost`, so baseline has its default variant only
-# and ppo_tuning its two learning rates.
+# name -> jobs: groups x pilot arms x variants x seeds. Ruling F5: task 23 adds the
+# `kl_policy` variants (baseline: default and adaptive_lr; ppo_tuning: two learning rates x
+# stop, adaptive_lr, off); task 24 adds baseline's `action_cost` variants.
 COMMITTED_SPECS = {
     "learnability": 14 * 10 * 1 * 3,
     "r0_budget": 11 * 10 * 1 * 2,
     "acrobot_nan": 2 * 2 * 1 * 3,
-    "baseline": 5 * 1 * 1 * 5,
+    "baseline": 5 * 1 * 2 * 5,
     "dead_tasks": 5 * 10 * 1 * 2,
     "dense_controls": 2 * 1 * 1 * 5,
-    "ppo_tuning": 12 * 1 * 2 * 3,
+    "ppo_tuning": 12 * 1 * 6 * 3,
 }
 
 
@@ -829,3 +853,23 @@ def test_the_learnability_pilot_gates_every_group_the_sweep_asks_for() -> None:
 )
 def test_which_committed_specs_write_a_gate_file(name: str, gate: bool) -> None:
     assert load_pilot_spec(REPO / "pilots" / f"{name}.toml").gate is gate
+
+
+def test_ppo_tuning_crosses_the_learning_rates_with_every_kl_policy() -> None:
+    spec = load_pilot_spec(REPO / "pilots" / "ppo_tuning.toml")
+    settings = {
+        (v.ppo.get("lr"), v.ppo.get("kl_policy", "stop")) for v in spec.variants
+    }
+    assert settings == {
+        (lr, policy)
+        for lr in (0.001, 0.0003)
+        for policy in ("stop", "adaptive_lr", "off")
+    }
+
+
+def test_baseline_runs_the_default_and_adaptive_lr() -> None:
+    spec = load_pilot_spec(REPO / "pilots" / "baseline.toml")
+    assert {v.name: dict(v.ppo) for v in spec.variants} == {
+        "default": {},
+        "adaptive_lr": {"kl_policy": "adaptive_lr"},
+    }

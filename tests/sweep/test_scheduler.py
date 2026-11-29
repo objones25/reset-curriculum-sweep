@@ -623,6 +623,24 @@ def test_a_row_written_before_the_pool_success_share_is_refused(
     assert "extra []" in str(e.value)
 
 
+@pytest.mark.parametrize("name", ["optimizer_steps", "optimizer_steps_planned"])
+def test_a_row_written_before_optimizer_steps_were_counted_is_refused(
+    tmp_path: Path, name: str
+) -> None:
+    # Task 23 added the optimizer step counts: a row without them is from run result v6 and
+    # is refused loudly, never read with a default count.
+    s = _new(tmp_path, SMALL_A)
+    s.report(_result(s.next_jobs(1)[0], 0.4))
+    log = tmp_path / "results.jsonl"
+    row = json.loads(log.read_text())
+    assert name in row  # guard: the scheduler writes the field
+    del row[name]
+    log.write_text(json.dumps(row) + "\n")
+
+    with pytest.raises(StaleResultError, match=rf"line 1: .*v7.*missing \['{name}'\]"):
+        Scheduler.load(tmp_path, arm_id_of=_arm_id)
+
+
 @pytest.mark.parametrize("name", ["train_wall_s", "eval_wall_s"])
 def test_a_row_written_before_the_wall_time_split_is_refused(
     tmp_path: Path, name: str

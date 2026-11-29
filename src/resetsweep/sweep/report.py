@@ -45,6 +45,15 @@ Rules:
   promotion, so no decision records the classes of the arms the table shows.
   `duplicates_at_cuts` lists, per promotion of the group, its rung and the classes its
   decision record holds (`Decision.duplicates`), which may name arms cut there.
+- Optimizer steps (spec section 7, defect 18): every arm row has `optimizer_step_share`, the
+  mean over its ok seeds of optimizer steps taken / planned (None without an ok seed), with
+  `optimizer_step_seeds`, the ok seeds it is over. Each group has `optimizer_step_imbalance`:
+  True when the highest share among the group's ranked arms is more than
+  `OPTIMIZER_STEP_IMBALANCE` (1.5) times the lowest, so their methods were compared at
+  unequal optimizer steps; False with fewer than two ranked arms (a partial or halted group,
+  for one). `optimizer_step_ratio` is that max/min (None likewise). The flag is computed
+  before an `error` clears the ranks, and is reported only: nothing is equalised and the
+  ranking does not read it (spec section 7: whether to match steps is investigation I5's call).
 - Unranked: arms below their group's highest rung with results (stopped before it), with the
   rung they reached and their IQM there; arms that never ran are only counted.
 - Arm table (spec 5.6): every arm with its status, stop reason, current rung, IQM and CI.
@@ -91,6 +100,9 @@ DUPLICATES_UNKNOWN: Final = "unknown"
 STOPS_UNAVAILABLE: Final = "not available: disagrees with the decision log"
 ERROR_NOT_RANKED: Final = "not ranked: the report has an error (see top)"
 MIN_SEEDS_CI: Final = 3  # a bootstrap CI on 2 seeds says nothing
+# spec section 7: a group's ranked arms whose mean optimizer step shares differ by more than this
+# factor are flagged.
+OPTIMIZER_STEP_IMBALANCE: Final = 1.5
 PER_TASK_COLUMNS: Final = [
     "group",
     "arm",
@@ -108,6 +120,7 @@ PER_TASK_COLUMNS: Final = [
     "zero_seeds",
     "rung",
     "normalised",
+    "optimizer_step_share",
 ]
 OVERALL_COLUMNS: Final = ["config", "iqm_normalised", "n_tasks"]
 STOP_COLUMNS: Final = ["group", "method", "reason", "n"]
@@ -140,7 +153,7 @@ _OVERALL_HEADING: Final = (
 )
 _GROUP_HEADER: Final = (
     "| rank | arm | status | stop reason | IQM AUC | 95% CI | ok seeds "
-    "| seed failures | zero-success seeds | normalised |"
+    "| seed failures | zero-success seeds | normalised | optimizer step share |"
 )
 # The stop reason each decision's reason class gives the arms it stops (G3); `no_selection`
 # stops none.
@@ -353,9 +366,36 @@ def _summary(
     return iqm(aucs), [lo, hi], len(ok)
 
 
+def _step_share(results: Sequence[RunResult]) -> tuple[float | None, int]:
+    """(mean over the ok results of optimizer steps taken / planned, their count); None
+    without an ok result."""
+    ok = _ok_by_seed(results)
+    if not ok:
+        return None, 0
+    shares = [r.optimizer_steps / r.optimizer_steps_planned for r in ok]
+    return float(np.mean(shares)), len(ok)
+
+
+def _step_imbalance(rows: Sequence[Mapping[str, Any]]) -> tuple[bool, float | None]:
+    """(flag, max/min step share) over the ranked rows (module docstring)."""
+    shares = [
+        r["optimizer_step_share"]
+        for r in rows
+        if r["rank"] is not None and r["optimizer_step_share"] is not None
+    ]
+    if len(shares) < 2:
+        return False, None
+    low, high = min(shares), max(shares)
+    if low == 0.0:  # an arm that never stepped: unbounded, and certainly imbalanced
+        return True, None
+    ratio = high / low
+    return ratio > OPTIMIZER_STEP_IMBALANCE, ratio
+
+
 def _arm_row(source: ReportSource, st: ArmState, gs: GroupState) -> dict[str, Any]:
     results = source.rung_results(st.arm, gs.rung)
     value, ci, n_ok = _summary(results)
+    step_share, step_seeds = _step_share(results)
     return {
         "label": st.arm.label(),
         "arm_id": source.arm_id(st.arm, gs.rung),
@@ -375,6 +415,8 @@ def _arm_row(source: ReportSource, st: ArmState, gs: GroupState) -> dict[str, An
         "zero_seeds": sum(
             1 for r in results if r.status == "ok" and r.final_success == 0.0
         ),
+        "optimizer_step_share": step_share,
+        "optimizer_step_seeds": step_seeds,
     }
 
 
@@ -587,6 +629,7 @@ def build_report(
         if mismatch is not None:
             errors.append(mismatch)
         ranked, reason = _rank_and_normalise(rows, gs)
+        imbalanced, step_ratio = _step_imbalance(rows)
         rows.sort(key=lambda r: (r["rank"] is None, r["rank"] or 0, r["label"]))
         groups.append(
             {
@@ -596,6 +639,8 @@ def build_report(
                 "rung": gs.rung,
                 "seeds_planned": gs.seeds_planned,
                 "normalised_reason": reason,
+                "optimizer_step_imbalance": imbalanced,
+                "optimizer_step_ratio": step_ratio,
                 "arms": rows,
                 "duplicates": _duplicates(source, on, gs.rung),
                 "duplicates_at_cuts": _duplicates_at_cuts(decisions, group),
@@ -684,22 +729,42 @@ def _state_note(g: Mapping[str, Any]) -> str:
     return f"complete, not ranked: {g['normalised_reason']}"
 
 
+def _step_line(g: Mapping[str, Any]) -> str:
+    """The group's optimizer step flag in words (module docstring)."""
+    ratio = g["optimizer_step_ratio"]
+    if g["optimizer_step_imbalance"]:
+        by = "an arm took no step" if ratio is None else f"max/min {ratio:.2f}"
+        return (
+            f"Optimizer steps are imbalanced: the ranked arms' optimizer step shares differ "
+            f"by more than {OPTIMIZER_STEP_IMBALANCE}x ({by}), so their comparison is "
+            "confounded by unequal training."
+        )
+    if ratio is None:
+        return "Optimizer step balance: not checked (fewer than two ranked arms)."
+    return (
+        f"Optimizer steps are balanced: the ranked arms' optimizer step shares are within "
+        f"{OPTIMIZER_STEP_IMBALANCE}x (max/min {ratio:.2f})."
+    )
+
+
 def _group_lines(g: Mapping[str, Any]) -> list[str]:
     lines = [f"### {_group_name(g)} ({_state_note(g)})", ""]
     lines.append(f"Rung {g['rung']}, {g['seeds_planned']} seeds planned per arm.")
     if g["normalised_reason"] and g["ranked"]:
         lines.append(f"Not normalised: {g['normalised_reason']}.")
+    lines.append(_step_line(g))
     lines += [
         "",
         _GROUP_HEADER,
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for a in g["arms"]:
         ci = "-" if a["ci"] is None else f"[{_fmt(a['ci'][0])}, {_fmt(a['ci'][1])}]"
         lines.append(
             f"| {_fmt(a['rank'])} | {a['label']} | {a['status']} | {_fmt(a['stop_reason'])} "
             f"| {_fmt(a['iqm_auc'])} | {ci} | {_seeds_cell(a['seeds_ok'], a['seeds_planned'])} "
-            f"| {a['seed_failures']} | {a['zero_seeds']} | {_fmt(a['normalised'])} |"
+            f"| {a['seed_failures']} | {a['zero_seeds']} | {_fmt(a['normalised'])} "
+            f"| {_fmt(a['optimizer_step_share'])} |"
         )
     lines.append("")
     dups = g["duplicates"]
@@ -819,6 +884,7 @@ def _tables(
             a["zero_seeds"],
             a["rung"],
             a["normalised"],
+            a["optimizer_step_share"],
         ]
         for g in report["groups"]
         for a in g["arms"]

@@ -44,7 +44,7 @@ PPO = PPOConfig(
     lr=1e-3,
     ent_coef=0.0,
     vf_coef=1.0,
-    target_kl=None,
+    target_kl=0.01,  # kl_policy "stop", the default
 )
 
 REQUIRED_KEYS = {
@@ -66,6 +66,8 @@ REQUIRED_KEYS = {
     "ppo/policy_loss",
     "ppo/kl_stopped",
     "ppo/n_minibatches",
+    "ppo/n_minibatches_planned",
+    "ppo/lr",
     "perf/steps_per_s",
     "perf/wall_s",
 }
@@ -121,6 +123,18 @@ class _Recorder:
 
     def last_iteration_row(self) -> dict[str, float]:
         return self.iteration_rows()[-1]
+
+
+DefaultRun = tuple[train.RunResult, "_Recorder"]
+
+
+@pytest.fixture(scope="module")
+def default_run() -> DefaultRun:
+    """`run(_spec(), _Recorder())` from torch seed 0, once for the module: the tests that read
+    the plain default run share it (read-only; a test that mutates takes a `copy.deepcopy`)."""
+    torch.manual_seed(0)
+    rec = _Recorder()
+    return run(_spec(), rec), rec
 
 
 # --- RunSpec --------------------------------------------------------------------------------
@@ -398,11 +412,13 @@ def test_eval_uses_fixed_states_same_across_seeds(
     task: Task = TASKS.construct("pendulum_sparse")  # pyright: ignore[reportAssignmentType] # registry is untyped
     expected = task.eval_states(4, 12345).qpos
 
+    one_iteration = NUM_ENVS * ROLLOUT_LEN
+    short = {"step_budget": one_iteration, "eval_every_steps": one_iteration}
     torch.manual_seed(0)
-    run(_spec(seed=0), _Recorder())
+    run(_spec(seed=0, **short), _Recorder())
     n_first = len(seen)
     torch.manual_seed(0)
-    run(_spec(seed=1), _Recorder())
+    run(_spec(seed=1, **short), _Recorder())
 
     assert n_first >= 2  # an eval at step 0 and at least one more
     assert len(seen) == 2 * n_first
@@ -426,6 +442,7 @@ def test_run_stops_at_step_budget_including_extra_steps() -> None:
         },
         score="random",
         step_budget=budget,
+        eval_every_steps=budget,
     )
 
     sink = _Recorder()
@@ -447,12 +464,10 @@ def test_run_stops_at_step_budget_including_extra_steps() -> None:
     assert total - budget < NUM_ENVS * ROLLOUT_LEN + last_extra
 
 
-def test_run_result_auc_is_zero_when_never_successful() -> None:
+def test_run_result_auc_is_zero_when_never_successful(default_run: DefaultRun) -> None:
     # 3 iterations on pendulum_sparse from hanging starts: the swing-up takes several
     # pumps at 1 N*m, far beyond what an untrained deterministic policy does.
-    torch.manual_seed(0)
-
-    result = run(_spec(), _Recorder())
+    result, _ = default_run
 
     assert result.status == "ok"
     assert result.error is None
@@ -469,23 +484,23 @@ def _logged_keys(spec: RunSpec) -> set[str]:
 
 def test_logs_have_concentration_only_where_the_draw_is_not_uniform() -> None:
     # spec section 6: sampling entropy and the never-succeeded share leave the logs
-    keys = _logged_keys(_spec(method="buffer_scored", score="random"))
+    once = _spec().step_budget  # one eval after training: the keys are logged every row
+    keys = _logged_keys(
+        _spec(method="buffer_scored", score="random", eval_every_steps=once)
+    )
     assert {
         "method/effective_pool_share",
         "method/max_draw_prob",
         "method/trusted_share",
     } <= keys
     assert not {"ic/sampling_entropy", "ic/never_succeeded_share"} & keys
-    ball = _logged_keys(_spec(method="ball", score="random"))
+    ball = _logged_keys(_spec(method="ball", score="random", eval_every_steps=once))
     assert "method/effective_pool_share" not in ball and "method/trusted_share" in ball
     assert not {"ic/sampling_entropy", "ic/never_succeeded_share"} & ball
 
 
-def test_run_logs_every_required_metric() -> None:
-    torch.manual_seed(0)
-    sink = _Recorder()
-
-    run(_spec(), sink)
+def test_run_logs_every_required_metric(default_run: DefaultRun) -> None:
+    _, sink = default_run
 
     assert REQUIRED_KEYS <= sink.logged_keys()
     steps = [s for s, _ in sink.logs]
@@ -493,11 +508,8 @@ def test_run_logs_every_required_metric() -> None:
     assert steps[0] == 0  # the eval before training
 
 
-def test_run_writes_summary_with_the_result() -> None:
-    torch.manual_seed(0)
-    sink = _Recorder()
-
-    result = run(_spec(), sink)
+def test_run_writes_summary_with_the_result(default_run: DefaultRun) -> None:
+    result, sink = default_run
 
     assert len(sink.summaries) == 1
     summary = sink.summaries[0]
@@ -507,10 +519,83 @@ def test_run_writes_summary_with_the_result() -> None:
     assert not sink.closed  # the caller owns the sink
 
 
+# --- optimizer steps and the KL policy (spec section 7) -------------------------------------------
+
+SPEC_EPOCHS = PPO.epochs
+SPEC_MINIBATCHES = NUM_ENVS * ROLLOUT_LEN // PPO.minibatch_size
+
+
+def test_result_counts_optimizer_steps(default_run: DefaultRun) -> None:
+    result, rec = default_run
+    assert result.optimizer_steps == sum(
+        int(r["ppo/n_minibatches"]) for r in rec.iteration_rows()
+    )
+    assert (
+        result.optimizer_steps_planned
+        == len(rec.iteration_rows()) * SPEC_EPOCHS * SPEC_MINIBATCHES
+    )
+    assert 0 < result.optimizer_steps <= result.optimizer_steps_planned
+
+
+def test_steps_taken_fall_short_of_those_planned_when_the_kl_stop_fires() -> None:
+    # A KL target so small that every update stops after its first minibatch.
+    ppo = dataclasses.replace(PPO, kl_policy="stop", target_kl=1e-9, epochs=2, lr=0.5)
+    spec = _spec(ppo=ppo, step_budget=128, eval_every_steps=128)
+    rec = _Recorder()
+    result = run(spec, rec)
+    rows = rec.iteration_rows()
+    assert all(r["ppo/kl_stopped"] == 1.0 for r in rows)  # guard: the stop fired
+    assert result.optimizer_steps == sum(int(r["ppo/n_minibatches"]) for r in rows)
+    assert result.optimizer_steps_planned == len(rows) * 2 * SPEC_MINIBATCHES
+    assert result.optimizer_steps < result.optimizer_steps_planned
+    assert rec.summary_data["optimizer_steps"] == result.optimizer_steps
+    assert rec.summary_data["optimizer_steps_planned"] == result.optimizer_steps_planned
+
+
+def test_kl_policy_is_part_of_the_arm_id() -> None:
+    assert (
+        _spec().arm_id()
+        != _spec(ppo=dataclasses.replace(_spec().ppo, kl_policy="off")).arm_id()
+    )
+    assert (
+        _spec().arm_id()
+        != _spec(ppo=dataclasses.replace(PPO, kl_policy="adaptive_lr")).arm_id()
+    )
+
+
+def test_the_adapted_lr_persists_across_iterations_and_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Each update starts from the rate the last one logged (the run's Adam holds it), and the
+    # rate does move: KL far above 2 x target_kl lowers it.
+    ppo = dataclasses.replace(PPO, kl_policy="adaptive_lr", target_kl=1e-6, epochs=2)
+    entry: list[float] = []
+    real = train.ppo_update
+
+    def spy(model: Any, opt: torch.optim.Optimizer, *args: Any, **kw: Any) -> Any:
+        entry.append(float(opt.param_groups[0]["lr"]))
+        return real(model, opt, *args, **kw)
+
+    monkeypatch.setattr(train, "ppo_update", spy)
+    rec = _Recorder()
+    run(_spec(ppo=ppo, step_budget=192, eval_every_steps=192), rec)
+    logged = [r["ppo/lr"] for r in rec.iteration_rows()]
+
+    assert len(logged) == 3 and entry[0] == ppo.lr
+    assert logged[0] < ppo.lr  # guard: the rate was adapted (KL far above 2 x 1e-6)
+    assert entry[1:] == logged[:-1]
+    assert all(ppo.lr_min <= lr <= ppo.lr_max for lr in logged)
+
+
 def test_run_logs_side_model_cost() -> None:
     torch.manual_seed(0)
     sink = _Recorder()
-    spec = _spec(method="walk", method_kw={"R": 2}, score="success_classifier")
+    spec = _spec(
+        method="walk",
+        method_kw={"R": 2},
+        score="success_classifier",
+        eval_every_steps=_spec().step_budget,
+    )
 
     run(spec, sink)
 
@@ -566,7 +651,7 @@ def test_reached_success_ignores_rewards_from_curriculum_starts(
     torch.manual_seed(0)
     sink = _Recorder()
 
-    result = run(_spec(method="point"), sink)
+    result = run(_spec(method="point", eval_every_steps=_spec().step_budget), sink)
 
     assert max(d.get("train/curriculum_return", 0.0) for _, d in sink.logs) > 0
     assert result.reached_success is False
@@ -641,11 +726,8 @@ def test_eval_still_logs_reached_reward(monkeypatch: pytest.MonkeyPatch) -> None
     assert reached and all(v == 1.0 for v in reached)
 
 
-def test_summary_uses_the_new_keys() -> None:
-    torch.manual_seed(0)
-    sink = _Recorder()
-
-    result = run(_spec(), sink)
+def test_summary_uses_the_new_keys(default_run: DefaultRun) -> None:
+    result, sink = default_run
 
     new = {
         "reached_success",
@@ -739,7 +821,7 @@ def test_run_logs_update_stats_and_diagnostics_that_share_a_key(
     torch.manual_seed(0)
     sink = _Recorder()
 
-    run(_spec(), sink)
+    run(_spec(eval_every_steps=_spec().step_budget), sink)
 
     last = sink.logs[-1][1]
     assert last["method/buffer_size"] == pytest.approx(0.0, abs=0)
@@ -833,7 +915,14 @@ def test_ic_success_capacity_is_read_after_the_rollout(
     torch.manual_seed(0)
     sink = _Recorder()
 
-    run(_spec(task="pendulum_dense", method="phased"), sink)
+    run(
+        _spec(
+            task="pendulum_dense",
+            method="phased",
+            eval_every_steps=_spec().step_budget,
+        ),
+        sink,
+    )
 
     task: Task = TASKS.construct("pendulum_dense")  # pyright: ignore[reportAssignmentType] # registry is untyped
     first_phase = next(d["method/phase"] for _, d in sink.logs if "method/phase" in d)
@@ -1058,7 +1147,7 @@ def test_non_finite_observation_halts_the_run_with_a_diagnosis(
     _poison(monkeypatch, "raw_obs", at_iteration=2, dim=1)  # NaN in obs dim 1
 
     with pytest.raises(NonFiniteError) as e:
-        run(_spec(), _Recorder())
+        run(_spec(eval_every_steps=_spec().step_budget), _Recorder())
 
     d = e.value.diagnosis
     assert (d["what"], d["iteration"], d["obs_dim"]) == ("obs", 2, 1)
@@ -1151,8 +1240,10 @@ def test_a_non_finite_loss_in_the_run_carries_the_run_state(
     assert d["env_steps"] == NUM_ENVS * ROLLOUT_LEN and "max_abs_qvel" in d
 
 
-def test_a_clean_run_logs_the_largest_observation_and_speed() -> None:
-    rows = _iteration_rows(_spec())
+def test_a_clean_run_logs_the_largest_observation_and_speed(
+    default_run: DefaultRun,
+) -> None:
+    rows = default_run[1].iteration_rows()
 
     assert rows  # guard: iterations ran
     assert all(
@@ -1175,7 +1266,7 @@ def test_the_largest_observation_and_speed_are_those_of_the_rollout(
         return roll
 
     monkeypatch.setattr(train, "collect_rollout", spy)
-    rows = _iteration_rows(_spec())
+    rows = _iteration_rows(_spec(eval_every_steps=_spec().step_budget))
 
     assert [(r["env/max_abs_obs"], r["env/max_abs_qvel"]) for r in rows] == seen
 

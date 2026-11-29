@@ -31,6 +31,8 @@ def _config(**overrides: object) -> PPOConfig:
         "target_kl": None,
     }
     base.update(overrides)
+    if base["target_kl"] is None:  # no KL rule: since task 23, kl_policy "off"
+        base.setdefault("kl_policy", "off")
     return PPOConfig(**base)  # pyright: ignore[reportArgumentType] # test-only kwargs bag
 
 
@@ -84,6 +86,8 @@ def test_ppo_update_reduces_loss_on_fixed_batch() -> None:
         "policy_loss",
         "kl_stopped",
         "n_minibatches",
+        "n_minibatches_planned",
+        "lr",
     }
 
 
