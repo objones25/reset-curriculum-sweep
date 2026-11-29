@@ -338,3 +338,33 @@ def test_resets_through_a_real_ledger_are_each_noted_once(make_ctx: MakeCtx) -> 
         sum(w[k] for k in ("resets/task", "resets/pool", "resets/fallback")) == 2.0
         for w in windows
     )
+
+
+def test_trusted_share_is_reported_in_both_phases(make_ctx: MakeCtx) -> None:
+    # The key must not vanish at the switch, or the run summary keeps the old phase's value.
+    before = _make(make_ctx).diagnostics()
+    after = _switched(make_ctx).diagnostics()
+
+    assert "trusted_share" in before and "trusted_share" in after
+    assert math.isnan(before["trusted_share"])  # empty visited_count table
+    assert 0.0 <= after["trusted_share"] <= 1.0  # exploit's success_band(pq) score
+
+
+def test_own_success_without_a_score_reports_trusted_share_as_nan(
+    make_ctx: MakeCtx,
+) -> None:
+    # Every own_success has the key, so a phased run never loses it (review, fix round 1).
+    m = OwnSuccess(make_ctx(num_envs=2, p_task=0.0), max_trajectories=1)
+    assert math.isnan(m.diagnostics()["trusted_share"])  # inert: nothing stored
+    m.offer_visited(
+        torch.tensor([0]),
+        torch.tensor([[0.1]]),
+        torch.zeros(1, 1),
+        torch.zeros(1, 0),
+        torch.tensor([8]),
+    )
+    m.reset(torch.tensor([0]), _outcome(0, first_reward_step=16))
+
+    d = m.diagnostics()
+
+    assert d["buffer_size"] == 1.0 and math.isnan(d["trusted_share"])

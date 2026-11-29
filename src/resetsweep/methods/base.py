@@ -81,8 +81,8 @@ class Method(Protocol):
     `diagnostics()` returns floats and must contain `buffer_size`: the number of states or
     ICs currently held in the method's pool (0 if none). A method whose pool draw is not
     uniform (`buffer_scored`, `visited_count`, `own_success`) adds `draw_concentration` of
-    that draw over its pool, and `trusted_share`, the share of its pool its score trusts,
-    when it has a score; both NaN while the pool is empty. `ball`, `genetic` and `walk`
+    that draw over its pool, and `trusted_share`, the share of its pool its score trusts
+    (NaN without a score); all NaN while the pool is empty. `ball`, `genetic` and `walk`
     draw uniformly over their population, so they add `trusted_share` only (spec section
     6; W4 section 11, instrument 2). Diagnostics only read state: they never draw from
     `ctx.gen` or change what the method does next.

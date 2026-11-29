@@ -271,8 +271,8 @@ class OwnSuccess(MethodBase):
         `effective_pool_share` and `max_draw_prob`: `draw_concentration` of the draw over
         every stored state (before p_task), a state that is not a candidate counting with
         weight 0, so in frontier order the share is at most trajectories / stored states.
-        `trusted_share` (with a score only): stored states the score trusts over
-        `buffer_size`. All NaN while inert. `frontier_steps_to_reward`
+        `trusted_share`: stored states the score trusts over `buffer_size`, NaN without a
+        score. All NaN while inert. `frontier_steps_to_reward`
         (frontier order, its key unchanged): mean steps-to-success of the frontier states
         (NaN while inert)."""
         n_stored = self._stored.numel()
@@ -287,13 +287,14 @@ class OwnSuccess(MethodBase):
                 trusted = float(trusted_ids.float().mean())
             front = self._frontier_slots()
             frontier_steps = float(self._steps[front].float().mean())
+        # Always present, NaN without a score: `phased` switches into this method mid-run,
+        # and a key that stopped being logged would leave a stale value in the summary.
         diag = {
             "buffer_size": float(n_stored),
             **draw,
+            "trusted_share": trusted,
             "trajectories": float(self._n_traj),
         }
-        if self._score is not None:
-            diag["trusted_share"] = trusted
         if self._order == "frontier":
             diag["frontier_steps_to_reward"] = frontier_steps
         return diag
