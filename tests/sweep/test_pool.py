@@ -1,12 +1,17 @@
 """Worker pool: long-lived spawned workers, killed and respawned to stop a job (Review Focus
 1: a crash is a failed result, and any job can be killed).
 
-These tests spawn real processes on CPU. The job functions are module-level so the spawn
-child can unpickle them; only the determinism tests train (a tiny CPU config).
+These tests start real processes on CPU. Tests whose subject is the process lifecycle (worker
+death and how it is seen, kills, signals, timeouts, the hang guard, startup, close) and the
+determinism test run on `spawn`, the sweep's start method; the others use `_pool`, whose
+workers fork from a forkserver that imported the pool module once (much faster to start).
+The job functions are module-level so a worker can unpickle them; only the determinism test
+trains (a tiny CPU config).
 """
 
 import dataclasses
 import functools
+import hashlib
 import logging
 import math
 import multiprocessing
@@ -41,7 +46,7 @@ from resetsweep.train import RunResult, RunSpec, run
 from resetsweep.types import NonFiniteError
 
 ARM = arm_space("rung0")[0]
-POLL_LIMIT_S = 120.0  # a spawn child imports torch and warp: a few seconds each
+POLL_LIMIT_S = 120.0  # bounds every wait; a spawned worker's imports take ~1.5 s
 
 
 def _pool(**kw: Any) -> WorkerPool:
@@ -198,7 +203,7 @@ def test_a_runner_raising_non_finite_error_is_a_non_finite_failure() -> None:
 
 def test_worker_killed_by_signal_returns_failed_result() -> None:
     spec = _spec()
-    with _pool(n_workers=1, device="cpu", runner=sigkill_runner) as pool:
+    with WorkerPool(n_workers=1, device="cpu", runner=sigkill_runner) as pool:
         pool.submit(_job(), spec, timeout_s=POLL_LIMIT_S)
         (result,) = _poll_until(pool, 1)
 
@@ -209,7 +214,7 @@ def test_worker_killed_by_signal_returns_failed_result() -> None:
 
 def test_worker_over_timeout_is_killed_and_failed() -> None:
     spec = _spec()
-    with _pool(n_workers=1, device="cpu", runner=hanging_runner) as pool:
+    with WorkerPool(n_workers=1, device="cpu", runner=hanging_runner) as pool:
         pool.submit(_job(), spec, timeout_s=0.5)
         (result,) = _poll_until(pool, 1)
 
@@ -219,7 +224,7 @@ def test_worker_over_timeout_is_killed_and_failed() -> None:
 
 
 def test_kill_stops_worker_without_a_result() -> None:
-    with _pool(n_workers=1, device="cpu", runner=hanging_runner) as pool:
+    with WorkerPool(n_workers=1, device="cpu", runner=hanging_runner) as pool:
         pool.submit(_job(), _spec(), timeout_s=POLL_LIMIT_S)
         pool.kill(_job())
         later = pool.poll(timeout_s=0.1)
@@ -362,7 +367,7 @@ def test_run_log_path_names_arm_id_and_seed(tmp_path: Path) -> None:
 
 
 def test_worker_death_is_seen_even_if_a_grandchild_holds_the_pipe() -> None:
-    with _pool(n_workers=1, device="cpu", runner=orphaning_runner) as pool:
+    with WorkerPool(n_workers=1, device="cpu", runner=orphaning_runner) as pool:
         pool.submit(_job(), _spec(), timeout_s=POLL_LIMIT_S)
         start = time.monotonic()
         (result,) = _poll_until(pool, 1)
@@ -393,7 +398,7 @@ def test_kill_also_kills_the_workers_grandchildren() -> None:
     seed = os.getpid()  # unique per test process: names the pid file
     pid_file = _grandchild_pid_file(seed)
     pid_file.unlink(missing_ok=True)
-    with _pool(n_workers=1, device="cpu", runner=grandchild_runner) as pool:
+    with WorkerPool(n_workers=1, device="cpu", runner=grandchild_runner) as pool:
         pool.submit(_job(seed), _spec(seed), timeout_s=POLL_LIMIT_S)
         assert _wait_until(
             lambda: pid_file.exists() and pid_file.read_text() != "", POLL_LIMIT_S
@@ -411,7 +416,7 @@ def _open_fds() -> int:
 
 
 def test_failed_start_leaks_no_pipe_and_no_slot() -> None:
-    pool = _pool(n_workers=1, device="cpu", runner=lambda spec: _ok_result(spec))
+    pool = WorkerPool(n_workers=1, device="cpu", runner=lambda spec: _ok_result(spec))
     before = _open_fds()
 
     with pytest.raises(AttributeError, match="Can.t get local object"):
@@ -454,7 +459,9 @@ def test_job_with_progress_is_not_killed_past_hang_s(tmp_path: Path) -> None:
 def test_job_without_progress_for_hang_s_is_killed_and_failed(tmp_path: Path) -> None:
     clock = _Clock()
     beat = tmp_path / "job.heartbeat"
-    with _pool(n_workers=1, device="cpu", runner=hanging_runner, clock=clock) as pool:
+    with WorkerPool(
+        n_workers=1, device="cpu", runner=hanging_runner, clock=clock
+    ) as pool:
         pool.submit(_job(), _spec(), timeout_s=10_000.0, heartbeat=beat, hang_s=100.0)
         clock.t = 60.0
         beat.touch()  # first progress seen at 60
@@ -471,7 +478,9 @@ def test_job_without_progress_for_hang_s_is_killed_and_failed(tmp_path: Path) ->
 def test_progress_does_not_lift_the_absolute_ceiling(tmp_path: Path) -> None:
     clock = _Clock()
     beat = tmp_path / "job.heartbeat"
-    with _pool(n_workers=1, device="cpu", runner=hanging_runner, clock=clock) as pool:
+    with WorkerPool(
+        n_workers=1, device="cpu", runner=hanging_runner, clock=clock
+    ) as pool:
         pool.submit(_job(), _spec(), timeout_s=150.0, heartbeat=beat, hang_s=100.0)
         clock.t = 80.0
         beat.touch()
@@ -578,7 +587,7 @@ def test_failed_runner_keeps_the_worker_for_the_next_job() -> None:
 
 
 def test_worker_crash_fails_the_job_and_respawns_the_slot() -> None:
-    with _pool(n_workers=1, device="cpu", runner=scripted_runner) as pool:
+    with WorkerPool(n_workers=1, device="cpu", runner=scripted_runner) as pool:
         before = _pid(_run_one(pool, 0))
         crashed = _run_one(pool, SEED_SIGKILL)
         after = _pid(_run_one(pool, 1))
@@ -589,7 +598,7 @@ def test_worker_crash_fails_the_job_and_respawns_the_slot() -> None:
 
 
 def test_timeout_kills_the_worker_and_respawns_the_slot() -> None:
-    with _pool(n_workers=1, device="cpu", runner=scripted_runner) as pool:
+    with WorkerPool(n_workers=1, device="cpu", runner=scripted_runner) as pool:
         before = _pid(_run_one(pool, 0))
         timed_out = _run_one(pool, SEED_HANGS, timeout_s=0.5)
         after = _pid(_run_one(pool, 1))
@@ -628,7 +637,9 @@ def test_kill_respawns_the_slot_and_leaves_the_other_slots_job_running() -> None
 def test_hang_guard_kills_the_worker_and_respawns_the_slot(tmp_path: Path) -> None:
     clock = _Clock()
     beat = tmp_path / "job.heartbeat"
-    with _pool(n_workers=1, device="cpu", runner=scripted_runner, clock=clock) as pool:
+    with WorkerPool(
+        n_workers=1, device="cpu", runner=scripted_runner, clock=clock
+    ) as pool:
         before = _pid(_run_one(pool, 0))
         pool.submit(
             _job(SEED_HANGS),
@@ -651,7 +662,9 @@ def dying_warm_up() -> None:
 
 def test_workers_that_die_during_startup_three_times_raise() -> None:
     with pytest.raises(RuntimeError, match="died during startup 3 times in a row"):
-        _pool(n_workers=1, device="cpu", runner=scripted_runner, warm_up=dying_warm_up)
+        WorkerPool(
+            n_workers=1, device="cpu", runner=scripted_runner, warm_up=dying_warm_up
+        )
 
     assert _wait_until(lambda: multiprocessing.active_children() == [], 10.0)
 
@@ -668,7 +681,7 @@ def test_the_pool_starts_warm_workers_so_jobs_pay_no_startup() -> None:
     # server, not this process, so the worker cannot derive the name from its parent pid.
     log = Path(tempfile.gettempdir()) / f"resetsweep-test-warm-{os.getpid()}.log"
     log.unlink(missing_ok=True)
-    with _pool(
+    with WorkerPool(
         n_workers=2,
         device="cpu",
         runner=scripted_runner,
@@ -687,7 +700,7 @@ def test_the_pool_starts_warm_workers_so_jobs_pay_no_startup() -> None:
 
 
 def test_recycle_on_error_runs_the_next_job_on_a_new_worker() -> None:
-    with _pool(
+    with WorkerPool(
         n_workers=1, device="cpu", runner=scripted_runner, recycle_on_error=True
     ) as pool:
         before = _pid(_run_one(pool, 0))
@@ -715,7 +728,7 @@ def test_a_cuda_pool_recycles_a_worker_whose_job_raised_by_default() -> None:
 
 
 def test_close_leaves_no_live_children() -> None:
-    pool = _pool(n_workers=2, device="cpu", runner=scripted_runner)
+    pool = WorkerPool(n_workers=2, device="cpu", runner=scripted_runner)
     _run_one(pool, 0)
     pool.submit(_job(SEED_HANGS), _spec(SEED_HANGS), timeout_s=POLL_LIMIT_S)
     assert multiprocessing.active_children() != []
@@ -737,18 +750,44 @@ class _RaisingSink(NullSink):
         raise RuntimeError(f"sink failed at step {step}")
 
 
+class _DigestSink(NullSink):
+    """Hashes every logged scalar (losses, KL, entropy, returns: they depend on the weights),
+    except the wall-clock `perf/` ones."""
+
+    def __init__(self) -> None:
+        self._hash = hashlib.sha256()
+
+    def log(self, step: int, data: dict[str, float]) -> None:
+        for key in sorted(data):
+            if not key.startswith("perf/"):
+                self._hash.update(f"{step}|{key}|{data[key]!r};".encode())
+
+    def digest(self) -> int:
+        return int(self._hash.hexdigest()[:15], 16)  # fits env_steps_extra's int values
+
+
 def training_runner(spec: RunSpec) -> RunResult:
-    """Trains `spec` for real; seed SEED_POISON fails after one PPO iteration, having moved the
+    """Trains `spec` for real and returns the digest of everything it logged in
+    `env_steps_extra["log_digest"]`; seed SEED_POISON fails at its first log, having moved the
     global RNGs and built a sim, so the next job in the worker starts from dirty state."""
-    sink = _RaisingSink() if spec.seed == SEED_POISON else NullSink()
-    return run(spec, sink)
+    if spec.seed == SEED_POISON:
+        return run(spec, _RaisingSink())
+    sink = _DigestSink()
+    result = run(spec, sink)
+    extra = {**result.env_steps_extra, "log_digest": sink.digest()}
+    return dataclasses.replace(result, env_steps_extra=extra)
 
 
-# claw from its own starts: 16 eval episodes of an untrained policy succeed for some seeds and
-# not others, so the compared fields can tell two runs apart (the guard in the test checks it).
-# acrobot at this size gave all-zero scores for every seed: equality there proved nothing.
+# The compared result carries a digest of every logged scalar, which depends on the weights;
+# success counts alone (0-2 of 16 episodes here) missed an unseeded generator about 1 time in
+# 10. claw/ball/random: the score and proposal path, and a policy that succeeds sometimes.
 DETERMINISM_ARM = Arm(
-    task="claw", task_kw=(), method="uniform", method_kw=(), score=None, score_kw=()
+    task="claw",
+    task_kw=(),
+    method="ball",
+    method_kw=(("p_task", 0.5),),
+    score="random",
+    score_kw=(),
 )
 DETERMINISM_OTHER_SEED = 1
 
@@ -758,6 +797,8 @@ def _determinism_job(seed: int) -> tuple[Job, RunSpec]:
         _spec(seed),
         task=DETERMINISM_ARM.task,
         method=DETERMINISM_ARM.method,
+        method_kw=DETERMINISM_ARM.method_kwargs(),
+        score=DETERMINISM_ARM.score,
         eval_n=16,
         # Only the two evals `run` requires (step 0 and the end): evals are most of the cost.
         eval_every_steps=100,
@@ -778,10 +819,9 @@ def test_same_spec_twice_in_one_worker_gives_identical_results() -> None:
             results += _poll_until(pool, 1)
 
     first, second, poisoned, after_failure, other_seed = results
-    # Guard: another seed changes the compared fields, so the equality below can fail.
-    assert _scores(other_seed) != dataclasses.replace(
-        _scores(first), seed=DETERMINISM_OTHER_SEED
-    )
+    # Guard: another seed changes the digest of what was logged, so the equality below can fail.
+    digests = {r.env_steps_extra["log_digest"] for r in (first, other_seed)}
+    assert len(digests) == 2, digests
     assert poisoned.status == "failed"
     assert poisoned.error is not None and "sink failed" in poisoned.error
     assert _scores(first) == _scores(second) == _scores(after_failure)

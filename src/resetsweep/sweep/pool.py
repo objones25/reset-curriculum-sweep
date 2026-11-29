@@ -102,11 +102,10 @@ from resetsweep.types import FailureKind, NonFiniteError
 _log = logging.getLogger(__name__)
 
 Runner = Callable[[RunSpec], RunResult]
+StartMethod = Literal["spawn", "forkserver"]
 _JOIN_S: Final = 10.0
 # A worker's imports + Warp init take about a minute on the pod.
 _STARTUP_S: Final = 600.0
-
-StartMethod = Literal["spawn", "forkserver"]
 _STARTUP_FAILURES_MAX: Final = 3
 _ERROR_MAX_CHARS: Final = 2000
 
@@ -352,8 +351,9 @@ class _Running:
 
 class WorkerPool:
     """`n_workers` concurrent jobs on `device`, on long-lived workers started by `start_method`
-    (spawn by default; see the module docstring). The constructor returns once every worker is warm. Use as a context manager
-    or call `close()`: it kills whatever still runs and ends the workers."""
+    (spawn by default; see the module docstring). The constructor returns once every worker
+    is warm. Use as a context manager or call `close()`: it kills whatever still runs and
+    ends the workers."""
 
     def __init__(
         self,
@@ -812,6 +812,7 @@ __all__ = [
     "PoolFactory",
     "Runner",
     "RunnerConfig",
+    "StartMethod",
     "WorkerPool",
     "WrongResultError",
     "default_pool_factory",
