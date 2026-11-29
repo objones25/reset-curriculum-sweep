@@ -97,16 +97,49 @@ def reward_max(task: Task) -> float:
     return REWARD_MAX_DEFAULT
 
 
-def prepare_candidates(task: Task, states: StartStates) -> tuple[StartStates, Tensor]:
-    """The one path for reached states kept for later restarts: canonicalize, then mark the
-    rows that are finite and accepted by `task.is_valid`. Returns `(states, valid)`."""
-    states = canonicalize(task, states)
-    finite = (
+@runtime_checkable
+class CheckedCheaply(Protocol):
+    """Optional hook: tasks whose `is_valid` accepts states outside `start_box` give their
+    own simulator-free pre-filter here (ramp: soft end stops, where a cart sits slightly
+    past the joint range). It must never reject a state `is_valid` accepts. Callers use
+    `cheap_valid`, not the hook."""
+
+    def cheap_valid(self, states: StartStates) -> Tensor: ...
+
+
+def _finite(states: StartStates) -> Tensor:
+    return (
         torch.isfinite(states.qpos).all(dim=1)
         & torch.isfinite(states.qvel).all(dim=1)
         & torch.isfinite(states.extra).all(dim=1)
     )
-    return states, finite & task.is_valid(states)
+
+
+def cheap_valid(task: Task, states: StartStates) -> Tensor:
+    """The pre-filter for states offered to a pool (spec 5.7): finite and inside
+    `task.start_box`, or the task's own `CheckedCheaply` hook; never a simulator. It is never
+    stricter than `task.is_valid`, so the full check, run where a state becomes a start, has
+    the last word."""
+    finite = _finite(states)
+    if isinstance(task, CheckedCheaply):
+        return finite & task.cheap_valid(states)
+    x = torch.cat([states.qpos, states.qvel], dim=1)
+    low = task.start_box.low.to(x.device)
+    high = task.start_box.high.to(x.device)
+    return finite & ((x >= low) & (x <= high)).all(dim=1)
+
+
+def prepare_candidates(
+    task: Task, states: StartStates, *, full: bool = True
+) -> tuple[StartStates, Tensor]:
+    """The one path for reached states kept for later restarts: canonicalize, then mark the
+    rows that are finite and accepted by `task.is_valid` (`full`), or by `cheap_valid` alone
+    (`full=False`: pools that run the full check later, where a state becomes a start).
+    Returns `(states, valid)`."""
+    states = canonicalize(task, states)
+    if not full:
+        return states, cheap_valid(task, states)
+    return states, _finite(states) & task.is_valid(states)
 
 
 def wrap_angle(theta: Tensor) -> Tensor:

@@ -4,14 +4,22 @@ from typing import Any
 
 import pytest
 import torch
+from counting_task import (
+    CountingTask,
+    first_half_of_the_ring,
+    reject_all,
+    reject_none,
+    ring_states,
+)
 from torch import Tensor
 
 from resetsweep.methods.base import MethodContext
 from resetsweep.methods.buffer_scored import BufferScored
+from resetsweep.methods.visited import DRAW_TRIES
 from resetsweep.scores.base import Score
 from resetsweep.scores.critic import CriticLoss
 from resetsweep.scores.success_band import SuccessBand
-from resetsweep.types import Outcomes, RolloutStats
+from resetsweep.types import Outcomes, RolloutStats, StartStates
 
 MakeCtx = Callable[..., MethodContext]
 MakeScore = Callable[[int], Any]  # conftest.FixedScore
@@ -850,3 +858,135 @@ def test_resets_through_a_real_ledger_are_each_noted_once(
     assert all(w["resets/pool"] == 16.0 for w in windows[1:])
     assert all(w["resets/fallback"] == 0.0 for w in windows[1:])
     assert m.diagnostics()["slot_lifetime_episodes"] >= 2.0  # replacements ran
+
+
+# --- the full check runs at promotion, not on every offer (spec 5.7) -------------------------
+
+
+def _buffer_scored(
+    make_ctx: MakeCtx, task: CountingTask, fixed_score: MakeScore
+) -> BufferScored:
+    """16 IC slots over a 32-state ring, replacing up to 4 a promotion, on a FixedScore."""
+    ctx = make_ctx(task=task, num_envs=_K, p_task=0.0, score=fixed_score(_K))
+    return BufferScored(ctx, capacity=32, ic_capacity=_K, promote_frac=0.25)
+
+
+def _fill_ring(method: BufferScored, states: StartStates | None = None) -> None:
+    states = ring_states(32) if states is None else states
+    n = states.n
+    method.offer_visited(
+        torch.arange(n),
+        states.qpos,
+        states.qvel,
+        states.extra,
+        torch.ones(n, dtype=torch.long),
+    )
+
+
+def _first_promotion(method: BufferScored) -> None:
+    method.update(0, _stats(_K))
+
+
+def _filled_slots(method: BufferScored) -> Tensor:
+    return torch.arange(int(method.diagnostics()["buffer_size"]))
+
+
+def _full_valid_table(
+    make_ctx: MakeCtx, fixed_score: MakeScore, task: CountingTask
+) -> BufferScored:
+    """A full table of valid ICs whose slots are all eligible for replacement."""
+    m = _buffer_scored(make_ctx, task, fixed_score)
+    _fill_ring(m)
+    _first_promotion(m)
+    assert m.diagnostics()["buffer_size"] == _K
+    _untrust_all(m)
+    _measure(m, slots=range(_K), n=3)
+    return m
+
+
+def test_offers_to_the_ring_never_run_the_full_check(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    task = CountingTask(reject=reject_none)
+    m = _buffer_scored(make_ctx, task, fixed_score)
+
+    for _ in range(10):
+        _fill_ring(m)
+
+    assert task.is_valid_calls == 0 and m.diagnostics()["ring_size"] == 32
+
+
+def test_promotion_checks_candidates_and_keeps_rejected_ones_out(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    task = CountingTask(reject=first_half_of_the_ring)
+    m = _buffer_scored(make_ctx, task, fixed_score)
+    _fill_ring(m)
+
+    before = task.is_valid_calls
+    _first_promotion(m)
+
+    filled = _filled_slots(m)
+    assert task.is_valid_calls - before <= DRAW_TRIES
+    assert bool(task.really_valid(m.ic_states().index(filled)).all())
+    assert filled.numel() > 0
+    rejected = m.diagnostics()["promote_rejected_total"]
+    assert rejected == _K - filled.numel()
+
+
+def test_a_clean_promotion_runs_the_full_check_once(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    task = CountingTask(reject=reject_none)
+    m = _full_valid_table(make_ctx, fixed_score, task)
+    _fill_ring(m, ring_states(32))
+    before = task.is_valid_calls
+
+    changed = _promote_after(m, 2.0)
+
+    assert len(changed) == 4 and task.is_valid_calls - before == 1
+    assert m.diagnostics()["promote_rejected_total"] == 0.0
+
+
+def test_a_target_with_no_valid_candidate_keeps_its_slot(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    task = CountingTask(reject=reject_none)
+    m = _full_valid_table(make_ctx, fixed_score, task)
+    table = m.ic_states()
+    task.reject = reject_all
+
+    changed = _promote_after(m, 2.0)
+
+    assert changed == []
+    assert torch.equal(m.ic_states().qpos, table.qpos)
+    assert m.diagnostics()["promote_rejected_total"] == 4.0
+    assert task.is_valid_calls > 0
+
+
+def test_replacement_uses_only_valid_candidates(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    task = CountingTask(reject=reject_none)
+    m = _full_valid_table(make_ctx, fixed_score, task)
+    task.reject = lambda s: s.qpos[:, 0] < 1.9  # 29 of the 32 ring states
+
+    changed = _promote_after(m, 2.0)
+
+    rejected = int(m.diagnostics()["promote_rejected_total"])
+    assert 0 < len(changed) == 4 - rejected
+    assert bool(task.really_valid(m.ic_states().index(torch.tensor(changed))).all())
+
+
+def test_a_promotion_that_rejects_every_target_does_not_restart_the_interval(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    task = CountingTask(reject=reject_none)
+    m = _full_valid_table(make_ctx, fixed_score, task)
+    task.reject = reject_all
+    dry = _promote_after(m, 2.0)  # due, but no candidate passes
+    task.reject = reject_none
+
+    again = _promote_after(m, 0.0, it=2)  # no time passed: still due
+
+    assert dry == [] and len(again) == 4

@@ -18,7 +18,7 @@ from resetsweep.methods.base import (
     mix_task_start,
     to_device,
 )
-from resetsweep.methods.visited import CAPACITY_DEFAULT, Visited
+from resetsweep.methods.visited import CAPACITY_DEFAULT, DRAW_TRIES, Visited
 from resetsweep.scores.base import Score
 from resetsweep.types import Outcomes, ResetLedger, RolloutStats, StartStates
 
@@ -154,6 +154,15 @@ class SlotBuffer(Visited):
       term no longer chooses (spec 5.2), and unlike PLR, which replaces only if the new level
       scores higher, a candidate here has no score yet, so it replaces unconditionally
       (ours). Replaced slots get `score.forget`, a version bump and fresh per-slot state.
+    - Validity (spec 5.7): the ring holds states that passed only the cheap check
+      (`tasks.base.cheap_valid`). A promotion runs `task.is_valid` on its candidates, one call
+      per round on the targets still without a valid one; a rejected target takes the next
+      unused ring state of the same seeded permutation, for at most `DRAW_TRIES` rounds (so
+      with no rejection the RNG use and the result are those of an unchecked promotion, at
+      one `is_valid` call). Only targets that got a valid candidate change: a fill fills that
+      many slots, a replacement replaces those targets, and the others keep their IC. They
+      are counted in `promote_rejected_total`. A promotion that changed no slot leaves the
+      interval mark.
     - `slot_lifetime_episodes` (diagnostics): mean life of the replaced slots, from fill to
       replacement, in episode lengths (`task.max_steps` vector steps); NaN before any.
 
@@ -204,6 +213,7 @@ class SlotBuffer(Visited):
         self._filled_at = torch.zeros(ic_capacity, dtype=torch.long, device=d)  # vsteps
         self._lifetime_vsteps_total = 0
         self._replaced_total = 0
+        self._promote_rejected_total = 0
 
     def offer_visited(
         self,
@@ -278,7 +288,8 @@ class SlotBuffer(Visited):
         filled ICs with no success since promoted (NaN when empty). `stale_outcome_share`:
         cumulative share of IC-started outcomes dropped because the IC was replaced.
         `slot_lifetime_episodes`: mean fill-to-replacement life of every replaced slot so
-        far, in episode lengths (NaN before the first replacement)."""
+        far, in episode lengths (NaN before the first replacement). `promote_rejected_total`:
+        promotion targets left unchanged because no candidate passed `task.is_valid`."""
         size = self._ic_size
         entropy = 0.0
         if size > 0:
@@ -299,6 +310,7 @@ class SlotBuffer(Visited):
             "never_succeeded_share": never,
             "stale_outcome_share": stale,
             "slot_lifetime_episodes": lifetime,
+            "promote_rejected_total": float(self._promote_rejected_total),
         }
 
     def _draw_ics(self, k: int) -> tuple[StartStates, Tensor]:
@@ -319,24 +331,34 @@ class SlotBuffer(Visited):
         ring = int(self._size)
         if ring < self._min_fill:
             return
-        gen, device = self.ctx.gen, self.ctx.device
-        if self._ic_size < self._ic_capacity:
+        device = self.ctx.device
+        filling = self._ic_size < self._ic_capacity
+        if filling:
             m = min(self._ic_capacity - self._ic_size, ring)
             targets = torch.arange(self._ic_size, self._ic_size + m, device=device)
-            self._ic_size += m
         else:
             targets = self._replacement_targets(min(self._replace_max, ring))
             m = targets.numel()
             if m == 0:
                 return
+        got, candidates = self._valid_candidates(ring, m)
+        candidates = candidates[got]
+        n = candidates.numel()
+        self._promote_rejected_total += m - n
+        # The interval runs from the last promotion that changed the table: one that found
+        # no eligible slot, or no valid candidate, does not push the next back an interval.
+        if n == 0:
+            return
+        if filling:  # filled slots stay the prefix [0, _ic_size)
+            targets = targets[:n]
+            self._ic_size += n
+        else:
+            targets = targets[got]
             lives = now - self._filled_at[targets]
             self._lifetime_vsteps_total += int(lives.sum())
-            self._replaced_total += m
-        # The interval runs from the last promotion that changed the table: one that found
-        # no eligible slot does not push the next back a whole interval.
+            self._replaced_total += n
         self._last_promotion_vsteps = now
         self._filled_at[targets] = now
-        candidates = torch.randperm(ring, generator=gen, device=device)[:m]
         self._ic_qpos[targets] = self._qpos[candidates]
         self._ic_qvel[targets] = self._qvel[candidates]
         self._ic_extra[targets] = self._extra[candidates]
@@ -345,6 +367,31 @@ class SlotBuffer(Visited):
         self._score.forget(targets)
         self._on_promote(targets, candidates)
         self._after_promotion()
+
+    def _valid_candidates(self, ring: int, m: int) -> tuple[Tensor, Tensor]:
+        """`(got, candidates)`, both `(m,)`: distinct ring states for `m` targets, from one
+        seeded permutation of the ring, checked by `task.is_valid` once per round on the
+        targets still rejected; each round gives them the next unused entries, for at most
+        `DRAW_TRIES` rounds. `got[i]` is False when target `i` found no valid candidate."""
+        perm = torch.randperm(ring, generator=self.ctx.gen, device=self.ctx.device)
+        candidates = perm[:m].clone()
+        got = torch.zeros(m, dtype=torch.bool, device=self.ctx.device)
+        pending = torch.arange(m, device=self.ctx.device)
+        used = m
+        for attempt in range(DRAW_TRIES):
+            if attempt > 0:
+                take = min(pending.numel(), ring - used)
+                if take == 0:  # the ring is used up
+                    break
+                pending = pending[:take]
+                candidates[pending] = perm[used : used + take]
+                used += take
+            ok = self.ctx.task.is_valid(self._ring_rows(candidates[pending]))
+            got[pending] = ok
+            pending = pending[~ok]
+            if pending.numel() == 0:
+                break
+        return got, candidates
 
     def _replacement_targets(self, quota: int) -> Tensor:
         """Up to `quota` eligible slots of the full table, in replacement order: a random

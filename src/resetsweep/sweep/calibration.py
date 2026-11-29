@@ -14,7 +14,7 @@ useful numbers exist first if the $10 cap (`CALIBRATION_CAP_USD`) stops it early
    iteration, which compiles kernels, is dropped). A batch with any failed job (e.g. OOM at
    4 x 8192) is unusable. (base N, 1 worker) runs for every family before the rest of the grid.
 3. probes: the known performance risks, measured and recorded (`PROBES`): the arm task's CPU
-   contact `is_valid` on every visited offer and reset (`visited` and `buffer_scored` on
+   contact `is_valid` on visited draws and promotions (`visited` and `buffer_scored` on
    arm_sparse), `buffer_scored._probs` syncing the host each reset, and the population
    methods' per-update IC churn and `walk` waiting for 2 trusted ICs (pendulum_sparse). Each
    records steps/s and the last value of every `method/`, `method_update/` and `ic/` metric.

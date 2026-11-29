@@ -75,7 +75,7 @@ class VisitedCount(SlotBuffer):
     mean standard deviation of the ring's x and y. Embedding mode logs the step-distance
     training time as `side/wall_ms_per_update`.
 
-    `offer_visited` adds no host sync of its own (beyond `task.is_valid`, as in `Visited`).
+    `offer_visited` adds no host sync of its own and runs no simulator (as in `Visited`).
     `slot_probs()` is the distribution the score implies now; `reset` draws from the table
     built at the last recompute (after the first reward the learnability factor can move lp
     between recomputes).
