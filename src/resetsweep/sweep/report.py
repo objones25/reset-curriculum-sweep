@@ -34,7 +34,10 @@ Rules:
   decision, whose reason class gives its stop reason (G3). On a disagreement `stops` is the
   string `STOPS_UNAVAILABLE` and `error` names the arms. A live arm's ok seeds that differ from
   its group state's are also an `error`. The report is still built and written, with the error
-  at the top of report.md, and `write_report` then raises `ReportInconsistencyError`.
+  at the top of report.md, and `write_report` then raises `ReportInconsistencyError`. A
+  report with an `error` ranks nothing: every group is `ranked` False with no rank or
+  normalised score (`ERROR_NOT_RANKED`), `overall` is empty, and the rows stay listed with
+  their seed counts for diagnosis.
 - Duplicates (spec 5.8): per group, `duplicates.duplicate_classes` over the ok runs of the
   arms in its table, by (seed, `train_fingerprint`), as sorted lists of labels; "unknown"
   (never an empty list) when the table has no ok run or any ok run without a fingerprint, as
@@ -86,6 +89,7 @@ REPORT_FORMAT: Final = 2
 SEED_POLICY: Final = "all_ok_seeds"
 DUPLICATES_UNKNOWN: Final = "unknown"
 STOPS_UNAVAILABLE: Final = "not available: disagrees with the decision log"
+ERROR_NOT_RANKED: Final = "not ranked: the report has an error (see top)"
 MIN_SEEDS_CI: Final = 3  # a bootstrap CI on 2 seeds says nothing
 PER_TASK_COLUMNS: Final = [
     "group",
@@ -622,6 +626,8 @@ def build_report(
     except ReportInconsistencyError as e:
         errors.append(str(e))
         stops = STOPS_UNAVAILABLE
+    if errors:
+        _unrank(groups)
     return {
         "report_format": REPORT_FORMAT,
         "error": "; ".join(errors) if errors else None,
@@ -636,6 +642,16 @@ def build_report(
         "not_started": not_started,
         "arms": arms,
     }
+
+
+def _unrank(groups: Sequence[dict[str, Any]]) -> None:
+    """An inconsistent state supports no ranking: clear every rank and normalised score in
+    place, keep the rows (with their seed counts) for diagnosis, and say why."""
+    for g in groups:
+        g["ranked"], g["normalised_reason"] = False, ERROR_NOT_RANKED
+        for r in g["arms"]:
+            r["rank"] = r["normalised"] = None
+        g["arms"].sort(key=lambda r: r["label"])
 
 
 # --- rendering ---------------------------------------------------------------------------------
@@ -659,6 +675,8 @@ def _group_name(g: Mapping[str, Any]) -> str:
 
 
 def _state_note(g: Mapping[str, Any]) -> str:
+    if g["normalised_reason"] == ERROR_NOT_RANKED:
+        return f"{g['state']}, {ERROR_NOT_RANKED}"
     if g["state"] != "complete":
         return _STATE_NOTE[g["state"]]
     if g["ranked"]:
@@ -709,8 +727,10 @@ def _group_lines(g: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _overall_lines(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+def _overall_lines(rows: Sequence[Mapping[str, Any]], *, has_error: bool) -> list[str]:
     lines = [_OVERALL_HEADING, ""]
+    if has_error:
+        return [*lines, "No overall score: the report has an error (see top).", ""]
     if not rows:
         return [*lines, "No ranked group has a normalised score.", ""]
     for n in sorted({r["n_tasks"] for r in rows}, reverse=True):
@@ -741,7 +761,10 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     )
     for key, value in report.get("extra", {}).items():
         lines.append(f"- {key}: {_fmt(value)}")
-    lines += ["", *_overall_lines(report["overall"])]
+    lines += [
+        "",
+        *_overall_lines(report["overall"], has_error=report["error"] is not None),
+    ]
     lines += ["## Groups", ""]
     for g in report["groups"]:
         lines += _group_lines(g)

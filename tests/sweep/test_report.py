@@ -577,6 +577,50 @@ def test_a_stopped_arm_logged_twice_is_an_error() -> None:
     assert "twice" in r["error"] and r["stops"] == STOPS_UNAVAILABLE
 
 
+ERROR_NOT_RANKED = "not ranked: the report has an error (see top)"
+
+
+def _assert_nothing_ranked(r: Mapping[str, Any]) -> None:
+    assert r["error"]  # guard: the scenario is inconsistent
+    for g in r["groups"]:
+        assert (g["ranked"], g["normalised_reason"]) == (False, ERROR_NOT_RANKED)
+        assert {(a["rank"], a["normalised"]) for a in g["arms"]} == {(None, None)}
+    assert r["overall"] == []
+
+
+def test_a_g3_error_report_ranks_nothing_but_lists_the_rows() -> None:
+    # The reviewer's probe: walk, the best arm, is pruned in the state with no decision.
+    source = _source(complete=[PS, RD])
+    walk = _arm(PS, "walk")
+    (st,) = [st for st in source.arm_states if st.arm == walk]
+    st.status, st.stop_reason = "pruned", "dominated"
+    gs = source.groups[(PS, ())]
+    seeds_ok = {k: v for k, v in gs.seeds_ok.items() if k != walk.label()}
+    source.groups[(PS, ())] = replace(gs, seeds_ok=seeds_ok)
+    r = build_report(source)
+    assert "decision log" in r["error"] and r["stops"] == STOPS_UNAVAILABLE
+    _assert_nothing_ranked(r)
+    assert [a["seeds_ok"] for a in _groups(r)[PS]["arms"]] == [5] * len(METHODS)
+    text = render_markdown(r)
+    assert f"### {PS} (complete, {ERROR_NOT_RANKED})" in text
+    assert "No overall score: the report has an error (see top)." in text
+    tables = _tables(r)
+    assert tables["overall"][1] == []
+    assert {(row[6], row[15]) for row in tables["per_task"][1]} == {(None, None)}
+
+
+def test_a_seed_mismatch_error_report_ranks_nothing() -> None:
+    source = _source(complete=[PS], partial=[RD])
+    gs = source.groups[(PS, ())]
+    source.groups[(PS, ())] = replace(
+        gs, seeds_ok={**gs.seeds_ok, _arm(PS, "ball").label(): 4}
+    )
+    r = build_report(source)
+    assert "seeds_ok" in r["error"]
+    _assert_nothing_ranked(r)
+    assert len(_groups(r)[PS]["arms"]) == len(METHODS)
+
+
 def test_write_report_writes_an_inconsistent_report_then_raises(tmp_path: Path) -> None:
     md, js = tmp_path / "report.md", tmp_path / "report.json"
     write_report(
