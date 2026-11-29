@@ -254,6 +254,12 @@ def _rung0_set() -> frozenset[Arm]:
     return frozenset(arm_space("rung0"))
 
 
+def clear_arm_caches() -> None:
+    """Drop the cached rung-0 arms, for tests that must rebuild them."""
+    _rung0_arms_cached.cache_clear()
+    _rung0_set.cache_clear()
+
+
 def arm_space(stage: Stage, *, survivors: Sequence[Arm] = ()) -> list[Arm]:
     """Arms for `stage` (see the module docstring). `rung0`: every compatible method x score
     on the sparse tasks. `rung1_expand`: what rung-0 survivors add at rung 1. `final_expand`:
