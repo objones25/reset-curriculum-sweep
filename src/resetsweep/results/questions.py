@@ -39,6 +39,13 @@ from typing import Any, Final
 
 import numpy as np
 
+from resetsweep.fingerprint import (
+    FINGERPRINT_KEYS,
+    FingerprintKeyError,
+    FingerprintValueError,
+    fingerprint_rows,
+    is_fingerprint,
+)
 from resetsweep.results.analysis import (
     EVIDENCE,
     FINAL_ROUND,
@@ -75,13 +82,6 @@ from resetsweep.results.common import (
 )
 from resetsweep.results.contrasts import CONTRAST_FAMILIES, contrasts
 from resetsweep.results.cost import USD_BASIS, cost
-from resetsweep.fingerprint import (
-    FINGERPRINT_KEYS,
-    FingerprintKeyError,
-    FingerprintValueError,
-    fingerprint_rows,
-    is_fingerprint,
-)
 from resetsweep.results.inference import (
     BootstrapUndefined,
     GroupSample,

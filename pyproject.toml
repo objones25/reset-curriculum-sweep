@@ -47,7 +47,7 @@ dev = [
 
 [tool.ruff]
 # One-off audit analysis scripts are kept as a record, not as project code.
-extend-exclude = ["docs/audit", "results"]
+extend-exclude = ["docs/audit", "./results"]
 
 [tool.pyright]
 exclude = ["docs/audit", "results", "**/node_modules", "**/__pycache__", "**/.*"]
