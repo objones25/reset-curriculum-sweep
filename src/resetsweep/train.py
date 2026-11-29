@@ -19,7 +19,9 @@ fewer env steps. The last iteration may overshoot the budget by at most one iter
 the counter's hard cap (`_hard_budget`) only catches a runaway method.
 
 Host syncs: none per step beyond `VecEnv`'s accepted `done.nonzero()`; per-step metrics are
-accumulated in device tensors and read with `.item()`/`float()` once per iteration.
+accumulated in device tensors and read with `.item()`/`float()` once per iteration. The NaN
+guard (spec section 7) adds two reads per iteration: one after the rollout, one after the
+update; its loss check shares `ppo_update`'s per-minibatch KL read.
 """
 
 import dataclasses
@@ -55,6 +57,7 @@ from resetsweep.sim.rollouts import Rollouts
 from resetsweep.tasks.base import TASKS, Task, reward_max
 from resetsweep.types import (
     FailureKind,
+    NonFiniteError,
     Outcomes,
     ResetLedger,
     RolloutStats,
@@ -782,6 +785,172 @@ def _iteration_metrics(
     return data
 
 
+# --- the NaN guard (spec section 7) ------------------------------------------------------------
+
+_Diagnosis = dict[str, float | int | str]
+
+
+@dataclass(frozen=True)
+class _RolloutHealth:
+    """Finiteness and extremes of a rollout's raw obs `(rows, obs_dim)`, rewards and values,
+    read from the device in one host sync.
+
+    `max_abs_obs` is the largest |raw obs| with NaN counted as inf, so a non-finite entry is
+    the largest and `obs_dim` is its dimension (the first such). `max_abs_qvel` is the
+    training simulator's at the rollout's end, NaN likewise counted as inf. `max_log_std` is
+    the policy's before its update."""
+
+    obs_ok: bool
+    reward_ok: bool
+    value_ok: bool
+    max_abs_obs: float
+    obs_dim: int
+    max_abs_qvel: float
+    max_log_std: float
+
+
+def _abs_nan_as_inf(x: Tensor) -> Tensor:
+    return x.abs().nan_to_num(nan=math.inf, posinf=math.inf)
+
+
+def _health(
+    obs: Tensor, rewards: Tensor, values: Tensor, qvel: Tensor, log_std: Tensor
+) -> _RolloutHealth:
+    per_dim = _abs_nan_as_inf(obs).amax(dim=0)
+    obs_ok, reward_ok, value_ok, max_obs, obs_dim, max_qvel, max_log_std = torch.stack(
+        [
+            torch.isfinite(obs).all().double(),
+            torch.isfinite(rewards).all().double(),
+            torch.isfinite(values).all().double(),
+            per_dim.max().double(),
+            per_dim.argmax().double(),
+            _abs_nan_as_inf(qvel).max().double(),
+            log_std.detach().max().double(),
+        ]
+    ).tolist()
+    return _RolloutHealth(
+        obs_ok=bool(obs_ok),
+        reward_ok=bool(reward_ok),
+        value_ok=bool(value_ok),
+        max_abs_obs=max_obs,
+        obs_dim=int(obs_dim),
+        max_abs_qvel=max_qvel,
+        max_log_std=max_log_std,
+    )
+
+
+def _rollout_health(roll: Rollout, qvel: Tensor, log_std: Tensor) -> _RolloutHealth:
+    # next_obs too: a NaN in the last observation reaches no policy call in this rollout.
+    return _health(
+        torch.cat([roll.raw_obs, roll.next_obs]),
+        roll.rewards,
+        torch.cat([roll.values, roll.bootstrap]),
+        qvel,
+        log_std,
+    )
+
+
+def _health_mid_rollout(env: VecEnv, log_std: Tensor) -> _RolloutHealth:
+    """The env's current obs and qvel, for a rollout that failed before it finished: no
+    rewards or values are left to check."""
+    obs = env.task.observe(env.sim, env.extra)
+    none = obs.new_zeros(0)
+    return _health(obs, none, none, env.sim.qvel, log_std)
+
+
+def _run_state(
+    it: int, env_steps: int, health: _RolloutHealth, last_ppo: Mapping[str, float]
+) -> _Diagnosis:
+    """The diagnosis fields every guard shares. `last_*` are the last completed update's
+    (NaN before the first)."""
+    return {
+        "iteration": it,
+        "env_steps": env_steps,
+        "max_abs_obs": health.max_abs_obs,
+        "obs_dim": health.obs_dim,
+        "max_abs_qvel": health.max_abs_qvel,
+        "max_log_std": health.max_log_std,
+        "last_value_loss": last_ppo.get("value_loss", math.nan),
+        "last_approx_kl": last_ppo.get("approx_kl", math.nan),
+        "last_entropy": last_ppo.get("entropy", math.nan),
+    }
+
+
+def _rollout_error(health: _RolloutHealth, state: _Diagnosis) -> NonFiniteError | None:
+    """The error for the rollout's first non-finite kind, in the order obs, reward, value (a
+    non-finite obs makes the values non-finite too, so it is named first); None if all are
+    finite."""
+    for what, ok in (
+        ("obs", health.obs_ok),
+        ("reward", health.reward_ok),
+        ("value", health.value_ok),
+    ):
+        if not ok:
+            return NonFiniteError({**state, "what": what})
+    return None
+
+
+def _collect_guarded(
+    env: VecEnv,
+    model: ActorCritic,
+    norm: RunningNorm,
+    obs: Tensor,
+    *,
+    steps: int,
+    versioned: _Versioned | None,
+    counter: StepCounter,
+    first_reward_step: Tensor,
+    it: int,
+    last_ppo: Mapping[str, float],
+) -> Rollout:
+    """`collect_rollout`, with a non-finite obs mid-rollout named. A NaN state reaches the
+    policy within the rollout, and torch's `Normal` rejects the NaN mean with a ValueError
+    before the post-rollout check runs (the audit's acrobot crash). On a ValueError, a
+    non-finite current obs turns it into `NonFiniteError` (torch's error as the cause); any
+    other ValueError propagates as it was."""
+    try:
+        return collect_rollout(
+            env,
+            model,
+            norm,
+            obs,
+            steps=steps,
+            versioned=versioned,
+            counter=counter,
+            first_reward_step=first_reward_step,
+        )
+    except ValueError as e:
+        health = _health_mid_rollout(env, model.log_std)
+        err = _rollout_error(health, _run_state(it, counter.total, health, last_ppo))
+        if err is None:
+            raise
+        raise err from e
+
+
+def _check_parameters(
+    model: ActorCritic, state: _Diagnosis, ppo_stats: Mapping[str, float]
+) -> None:
+    """One host read for all parameters after an update; raise naming the first bad one."""
+    params = list(model.parameters())
+    if bool(torch.stack([torch.isfinite(p).all() for p in params]).all()):
+        return
+    name = next(
+        n for n, p in model.named_parameters() if not bool(torch.isfinite(p).all())
+    )
+    raise NonFiniteError(
+        {
+            **state,
+            "what": "parameters",
+            "parameter": name,
+            "max_log_std": float(model.log_std.detach().max()),
+            # this update's own losses: every one it stepped on passed the loss guard
+            "last_value_loss": ppo_stats["value_loss"],
+            "last_approx_kl": ppo_stats["approx_kl"],
+            "last_entropy": ppo_stats["entropy"],
+        }
+    )
+
+
 # --- the run ---------------------------------------------------------------------------------
 
 
@@ -804,7 +973,14 @@ def run(
     `clock` times the run. `train_wall_s` sums the iterations (rollout to PPO update) and
     `eval_wall_s` the evals; `wall_s` runs from the top, so the build and the logging make it
     a little more than their sum. On CUDA each timed section is bracketed by a device sync
-    (two per eval, two per iteration, none per step)."""
+    (two per eval, two per iteration, none per step).
+
+    NaN guard (spec section 7): after each rollout one host read checks the raw obs, rewards
+    and values (and reads `env/max_abs_obs`, `env/max_abs_qvel`, logged every iteration), and a
+    rollout that fails in the policy on a non-finite obs is named as such;
+    `ppo_update` checks each minibatch's losses before stepping; one read after the update
+    checks the parameters. The first non-finite value raises `NonFiniteError` with a
+    diagnosis of the run's state, which this function does not catch."""
     start_s = clock()
     train_s = 0.0
     eval_s = 0.0
@@ -856,6 +1032,7 @@ def run(
     # Every iteration adds batch_steps train steps, so the budget ends the loop in time.
     max_iters = math.ceil(spec.step_budget / batch_steps) + 1
     fingerprint = Fingerprint()  # spec 5.8: the training series, as logged
+    last_ppo: dict[str, float] = {}
     it = 0
     while counter.total < spec.step_budget:
         if it >= max_iters:
@@ -866,7 +1043,7 @@ def run(
         _sync_cuda(spec.device)
         iter_start_s = clock()
         iter_start_steps = counter.total
-        roll = collect_rollout(
+        roll = _collect_guarded(
             env,
             model,
             norm,
@@ -875,8 +1052,14 @@ def run(
             versioned=versioned,
             counter=counter,
             first_reward_step=first_reward,
+            it=it,
+            last_ppo=last_ppo,
         )
         obs, first_reward = roll.next_obs, roll.first_reward_step
+        health = _rollout_health(roll, env.sim.qvel, model.log_std)
+        state = _run_state(it, counter.total, health, last_ppo)
+        if (err := _rollout_error(health, state)) is not None:
+            raise err
         # After the rollout: phased switches tables inside it, at its switch.
         table = method.ic_states()
         capacity = table.n if table is not None else 0
@@ -900,8 +1083,12 @@ def run(
             advantages=adv,
             returns=returns,
         )
-        ppo_stats = ppo_update(model, parts.opt, batch, spec.ppo)
+        ppo_stats = ppo_update(model, parts.opt, batch, spec.ppo, context=state)
+        _check_parameters(model, state, ppo_stats)
+        last_ppo = ppo_stats
         data = _iteration_metrics(parts, roll, ppo_stats, update_stats, capacity)
+        data["env/max_abs_obs"] = health.max_abs_obs
+        data["env/max_abs_qvel"] = health.max_abs_qvel
         fingerprint.add(data)
         _sync_cuda(spec.device)
         iter_s = clock() - iter_start_s

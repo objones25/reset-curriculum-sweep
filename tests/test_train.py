@@ -19,6 +19,7 @@ from resetsweep.ppo.normalizer import RunningNorm
 from resetsweep.ppo.update import PPOConfig
 from resetsweep.scores.side_models import SuccessClassifier
 from resetsweep.sim.env import VecEnv
+from resetsweep.sweep.pool import failed_result
 from resetsweep.tasks.base import TASKS, Task
 from resetsweep.train import (
     Evaluator,
@@ -29,7 +30,7 @@ from resetsweep.train import (
     run,
     score_capacity,
 )
-from resetsweep.types import Outcomes, StartStates, StepCounter
+from resetsweep.types import NonFiniteError, Outcomes, StartStates, StepCounter
 
 TASKS.load("resetsweep.tasks")
 
@@ -1017,3 +1018,214 @@ def test_sync_cuda_calls_torch_only_for_a_cuda_device(
     assert calls == []
     train._sync_cuda("cuda:0")  # pyright: ignore[reportPrivateUsage]
     assert calls == ["cuda:0"]
+
+
+# --- the NaN guard (spec section 7) -------------------------------------------------------------
+
+
+def _poison(
+    monkeypatch: pytest.MonkeyPatch, field: str, *, at_iteration: int, dim: int = 0
+) -> None:
+    """Wrap `collect_rollout` so the rollout of `at_iteration` (0-based) has a NaN in `field`:
+    in column `dim` of its first row for `raw_obs`, in its first cell otherwise."""
+    real = train.collect_rollout
+    calls = [0]
+
+    def poisoned(*args: Any, **kwargs: Any) -> train.Rollout:
+        roll = real(*args, **kwargs)
+        calls[0] += 1
+        if calls[0] - 1 != at_iteration:
+            return roll
+        bad = getattr(roll, field).clone()
+        if field == "raw_obs":
+            bad[0, dim] = float("nan")
+        else:
+            bad.view(-1)[0] = float("nan")
+        return dataclasses.replace(roll, **{field: bad})
+
+    monkeypatch.setattr(train, "collect_rollout", poisoned)
+
+
+def _iteration_rows(spec: RunSpec) -> list[dict[str, float]]:
+    rec = _Recorder()
+    run(spec, rec)
+    return rec.iteration_rows()
+
+
+def test_non_finite_observation_halts_the_run_with_a_diagnosis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _poison(monkeypatch, "raw_obs", at_iteration=2, dim=1)  # NaN in obs dim 1
+
+    with pytest.raises(NonFiniteError) as e:
+        run(_spec(), _Recorder())
+
+    d = e.value.diagnosis
+    assert (d["what"], d["iteration"], d["obs_dim"]) == ("obs", 2, 1)
+    assert int(d["env_steps"]) > 0
+    assert {
+        "max_abs_obs",
+        "max_abs_qvel",
+        "last_value_loss",
+        "last_approx_kl",
+        "last_entropy",
+        "max_log_std",
+    } <= d.keys()
+    assert str(e.value).startswith("non-finite obs at iteration 2 (env step ")
+
+
+def test_non_finite_reward_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    _poison(monkeypatch, "rewards", at_iteration=1)
+
+    with pytest.raises(NonFiniteError) as e:
+        run(_spec(), _Recorder())
+
+    assert (e.value.diagnosis["what"], e.value.diagnosis["iteration"]) == ("reward", 1)
+
+
+def test_non_finite_value_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    _poison(monkeypatch, "values", at_iteration=0)
+
+    with pytest.raises(NonFiniteError) as e:
+        run(_spec(), _Recorder())
+
+    assert (e.value.diagnosis["what"], e.value.diagnosis["iteration"]) == ("value", 0)
+
+
+def test_the_diagnosis_is_plain_values_and_fits_the_failed_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _poison(monkeypatch, "raw_obs", at_iteration=1, dim=0)
+
+    with pytest.raises(NonFiniteError) as e:
+        run(_spec(), _Recorder())
+
+    d = e.value.diagnosis
+    assert all(type(v) in (int, float, str) for v in d.values())
+    assert math.isinf(float(d["max_abs_obs"]))  # the NaN is the largest |obs|
+    # iteration 0's update ran, so the last losses are finite
+    assert math.isfinite(float(d["last_value_loss"]))
+    failed = failed_result(_spec(), str(e.value), kind="non_finite", wall_s=0.0)
+    assert failed.error == str(e.value)  # not truncated
+
+
+def test_non_finite_parameters_after_an_update_halt_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = train.ppo_update
+    calls = [0]
+
+    def corrupting(model: ActorCritic, *args: Any, **kwargs: Any) -> Any:
+        stats = real(model, *args, **kwargs)
+        calls[0] += 1
+        if calls[0] == 2:
+            with torch.no_grad():
+                model.log_std.fill_(float("nan"))
+        return stats
+
+    monkeypatch.setattr(train, "ppo_update", corrupting)
+
+    with pytest.raises(NonFiniteError) as e:
+        run(_spec(), _Recorder())
+
+    d = e.value.diagnosis
+    assert (d["what"], d["iteration"], d["parameter"]) == ("parameters", 1, "log_std")
+
+
+def test_a_non_finite_loss_in_the_run_carries_the_run_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = train.compute_gae
+
+    def inf_returns(*args: Any, **kwargs: Any) -> tuple[Tensor, Tensor]:
+        adv, returns = real(*args, **kwargs)
+        return adv, torch.full_like(returns, float("inf"))
+
+    monkeypatch.setattr(train, "compute_gae", inf_returns)
+
+    with pytest.raises(NonFiniteError) as e:
+        run(_spec(), _Recorder())
+
+    d = e.value.diagnosis
+    assert (d["what"], d["iteration"], d["minibatch"]) == ("value_loss", 0, 0)
+    assert d["env_steps"] == NUM_ENVS * ROLLOUT_LEN and "max_abs_qvel" in d
+
+
+def test_a_clean_run_logs_the_largest_observation_and_speed() -> None:
+    rows = _iteration_rows(_spec())
+
+    assert rows  # guard: iterations ran
+    assert all(
+        math.isfinite(r["env/max_abs_obs"]) and math.isfinite(r["env/max_abs_qvel"])
+        for r in rows
+    )
+
+
+def test_the_largest_observation_and_speed_are_those_of_the_rollout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = train.collect_rollout
+    seen: list[tuple[float, float]] = []
+
+    def spy(env: VecEnv, *args: Any, **kwargs: Any) -> train.Rollout:
+        roll = real(env, *args, **kwargs)
+        # every observation of the rollout, its final one (`next_obs`) included
+        every_obs = torch.cat([roll.raw_obs, roll.next_obs])
+        seen.append((float(every_obs.abs().max()), float(env.sim.qvel.abs().max())))
+        return roll
+
+    monkeypatch.setattr(train, "collect_rollout", spy)
+    rows = _iteration_rows(_spec())
+
+    assert [(r["env/max_abs_obs"], r["env/max_abs_qvel"]) for r in rows] == seen
+
+
+def test_a_simulator_that_goes_non_finite_mid_rollout_is_named_not_torchs_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The audit's acrobot case: the state goes NaN inside a rollout, and the next policy call
+    # fails in torch (`Expected parameter loc`) before the rollout ends. Poison the training
+    # simulator before the 4th step of iteration 1's rollout (not the evaluator's).
+    real = train.collect_rollout
+    rollouts = [0]
+
+    def poisoned(env: VecEnv, *args: Any, **kwargs: Any) -> train.Rollout:
+        rollouts[0] += 1
+        if rollouts[0] != 2:
+            return real(env, *args, **kwargs)
+        real_step = env.step
+        steps = [0]
+
+        def poisoning(action: Tensor) -> Any:
+            steps[0] += 1
+            if steps[0] == 4:
+                env.sim.qvel[0] = float("nan")
+            return real_step(action)
+
+        monkeypatch.setattr(env, "step", poisoning)
+        return real(env, *args, **kwargs)
+
+    monkeypatch.setattr(train, "collect_rollout", poisoned)
+
+    with pytest.raises(NonFiniteError) as e:
+        run(_spec(), _Recorder())
+
+    d = e.value.diagnosis
+    assert (d["what"], d["iteration"]) == ("obs", 1)
+    assert math.isinf(float(d["max_abs_obs"])) and math.isinf(float(d["max_abs_qvel"]))
+    assert isinstance(
+        e.value.__cause__, ValueError
+    )  # torch's error is kept as the cause
+
+
+def test_a_non_finite_final_observation_is_named_obs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # NaN only in the rollout's last observation (`next_obs`): no policy call sees it in this
+    # rollout, and the bootstrap value from it is NaN too; the obs is named, not the value.
+    _poison(monkeypatch, "next_obs", at_iteration=1)
+
+    with pytest.raises(NonFiniteError) as e:
+        run(_spec(), _Recorder())
+
+    assert (e.value.diagnosis["what"], e.value.diagnosis["iteration"]) == ("obs", 1)

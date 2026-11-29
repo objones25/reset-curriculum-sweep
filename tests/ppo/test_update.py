@@ -1,4 +1,5 @@
 import time
+from dataclasses import replace
 
 import pytest
 import torch
@@ -10,7 +11,7 @@ from resetsweep.ppo.normalizer import RunningNorm
 from resetsweep.ppo.update import START_CONFIG, Batch, PPOConfig, ppo_update
 from resetsweep.sim.env import VecEnv
 from resetsweep.tasks.base import TASKS, Task
-from resetsweep.types import Outcomes, StartStates, StepCounter
+from resetsweep.types import NonFiniteError, Outcomes, StartStates, StepCounter
 
 TASKS.load("resetsweep.tasks")
 
@@ -214,6 +215,99 @@ def test_act_log_prob_is_of_the_unclipped_sample() -> None:
         (action.abs() > 1.0).any()
     )  # std starts at 1, so some samples exceed [-1, 1]
     torch.testing.assert_close(logp, logp_eval)
+
+
+# --- the NaN guard (spec section 7) ----------------------------------------------------------
+
+CFG = _config(epochs=2)  # 64 samples / 32 = 2 minibatches per epoch, 4 steps in all
+
+
+def _tiny() -> tuple[ActorCritic, torch.optim.Optimizer, Batch]:
+    """A small model, its Adam after one clean update (so it holds moments), and a batch."""
+    torch.manual_seed(0)
+    model = ActorCritic(OBS_DIM, ACT_DIM, hidden=(8,))
+    opt = torch.optim.Adam(model.parameters(), lr=CFG.lr, eps=CFG.adam_eps)
+    ppo_update(model, opt, _fixed_batch(model, t=4, n=16, seed=3), CFG)
+    return model, opt, _fixed_batch(model, t=4, n=16, seed=4)
+
+
+def test_update_refuses_to_step_on_a_non_finite_loss() -> None:
+    model, opt, batch = _tiny()
+    batch = replace(batch, returns=torch.full_like(batch.returns, float("inf")))
+    before = [p.clone() for p in model.parameters()]
+
+    with pytest.raises(NonFiniteError) as e:
+        ppo_update(model, opt, batch, CFG)
+
+    assert e.value.diagnosis["what"] == "value_loss"
+    # no step was taken
+    assert all(
+        torch.equal(a, b) for a, b in zip(before, model.parameters(), strict=True)
+    )
+
+
+def _adam_state(opt: torch.optim.Optimizer) -> list[Tensor]:
+    return [v.clone() for s in opt.state.values() for v in s.values()]
+
+
+def test_a_non_finite_loss_leaves_the_adam_moments_and_step_count_unchanged() -> None:
+    model, opt, batch = _tiny()
+    batch = replace(batch, returns=torch.full_like(batch.returns, float("nan")))
+    before = _adam_state(opt)
+    assert len(before) == 3 * len(
+        list(model.parameters())
+    )  # guard: step, exp_avg, exp_avg_sq
+
+    with pytest.raises(NonFiniteError):
+        ppo_update(model, opt, batch, CFG)
+
+    after = _adam_state(opt)
+    assert all(torch.equal(a, b) for a, b in zip(before, after, strict=True))
+
+
+def test_a_non_finite_policy_loss_is_named() -> None:
+    model, opt, batch = _tiny()
+    batch = replace(batch, advantages=torch.full_like(batch.advantages, float("nan")))
+
+    with pytest.raises(NonFiniteError) as e:
+        ppo_update(model, opt, batch, CFG)
+
+    assert e.value.diagnosis["what"] == "policy_loss"
+
+
+def test_minibatches_before_the_bad_one_stepped_and_the_bad_one_did_not() -> None:
+    # One bad sample, placed first in minibatch 1 of epoch 0: minibatch 0 steps, then the
+    # guard fires before minibatch 1 is stepped on. ppo_update draws its first permutation
+    # from the global generator, so seeding it gives the same permutation here.
+    torch.manual_seed(0)
+    model = ActorCritic(OBS_DIM, ACT_DIM, hidden=(8,))
+    opt = torch.optim.Adam(model.parameters(), lr=CFG.lr, eps=CFG.adam_eps)
+    batch = _fixed_batch(model, t=4, n=16, seed=4)
+    torch.manual_seed(11)
+    bad = int(torch.randperm(64)[CFG.minibatch_size])
+    returns = batch.returns.clone().reshape(-1)
+    returns[bad] = float("inf")
+    batch = replace(batch, returns=returns.reshape(batch.returns.shape))
+    before = [p.clone() for p in model.parameters()]
+
+    torch.manual_seed(11)
+    with pytest.raises(NonFiniteError) as e:
+        ppo_update(model, opt, batch, CFG)
+
+    d = e.value.diagnosis
+    assert (d["what"], d["epoch"], d["minibatch"], d["optimizer_steps"]) == (
+        "value_loss",
+        0,
+        1,
+        1,
+    )
+    assert [int(s["step"]) for s in opt.state.values()] == [1] * len(
+        before
+    )  # one step only
+    assert any(
+        not torch.equal(a, b) for a, b in zip(before, model.parameters(), strict=True)
+    )
+    assert "max_log_std" in d and all(type(v) in (int, float, str) for v in d.values())
 
 
 # --- learning test --------------------------------------------------------------------------
