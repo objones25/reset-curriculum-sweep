@@ -51,8 +51,9 @@ Rules:
   True when the highest share among the group's ranked arms is more than
   `OPTIMIZER_STEP_IMBALANCE` (1.5) times the lowest, so their methods were compared at
   unequal optimizer steps; False with fewer than two ranked arms (a partial or halted group,
-  for one). `optimizer_step_ratio` is that max/min (None likewise). The flag is computed
-  before an `error` clears the ranks, and is reported only: nothing is equalised and the
+  for one). `optimizer_step_ratio` is that max/min (None likewise). A report with an `error`
+  ranks nothing, so it states no imbalance: the flag is False, the ratio None, and the
+  markdown reads "not checked". The flag is reported only: nothing is equalised and the
   ranking does not read it (spec section 7: whether to match steps is investigation I5's call).
 - Unranked: arms below their group's highest rung with results (stopped before it), with the
   rung they reached and their IQM there; arms that never ran are only counted.
@@ -691,9 +692,11 @@ def build_report(
 
 def _unrank(groups: Sequence[dict[str, Any]]) -> None:
     """An inconsistent state supports no ranking: clear every rank and normalised score in
-    place, keep the rows (with their seed counts) for diagnosis, and say why."""
+    place, and the optimizer step flag over the ranked arms with them, keep the rows (with
+    their seed counts and step shares) for diagnosis, and say why."""
     for g in groups:
         g["ranked"], g["normalised_reason"] = False, ERROR_NOT_RANKED
+        g["optimizer_step_imbalance"], g["optimizer_step_ratio"] = False, None
         for r in g["arms"]:
             r["rank"] = r["normalised"] = None
         g["arms"].sort(key=lambda r: r["label"])

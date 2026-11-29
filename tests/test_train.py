@@ -44,7 +44,8 @@ PPO = PPOConfig(
     lr=1e-3,
     ent_coef=0.0,
     vf_coef=1.0,
-    target_kl=0.01,  # kl_policy "stop", the default
+    target_kl=None,
+    kl_policy="off",  # no KL rule, as before task 23
 )
 
 REQUIRED_KEYS = {
@@ -553,13 +554,14 @@ def test_steps_taken_fall_short_of_those_planned_when_the_kl_stop_fires() -> Non
 
 
 def test_kl_policy_is_part_of_the_arm_id() -> None:
+    stop = dataclasses.replace(PPO, kl_policy="stop", target_kl=0.01)
     assert (
-        _spec().arm_id()
-        != _spec(ppo=dataclasses.replace(_spec().ppo, kl_policy="off")).arm_id()
+        _spec(ppo=stop).arm_id()
+        != _spec(ppo=dataclasses.replace(stop, kl_policy="off")).arm_id()
     )
     assert (
-        _spec().arm_id()
-        != _spec(ppo=dataclasses.replace(PPO, kl_policy="adaptive_lr")).arm_id()
+        _spec(ppo=stop).arm_id()
+        != _spec(ppo=dataclasses.replace(stop, kl_policy="adaptive_lr")).arm_id()
     )
 
 

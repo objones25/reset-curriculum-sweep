@@ -12,7 +12,12 @@ import pytest
 import torch
 
 from resetsweep.ppo.networks import ActorCritic
-from resetsweep.ppo.update import Batch, PPOConfig, ppo_update
+from resetsweep.ppo.update import (
+    Batch,
+    PPOConfig,
+    _adapted_lr,  # pyright: ignore[reportPrivateUsage] # the rule itself, without a model
+    ppo_update,
+)
 from resetsweep.types import NonFiniteError
 
 OBS_DIM = 3
@@ -203,3 +208,28 @@ def test_config_rejects(bad: dict[str, object]) -> None:
 def test_the_config_names_what_stop_and_adaptive_lr_need() -> None:
     with pytest.raises(ValueError, match="target_kl.*kl_policy 'off'"):
         replace(CFG, target_kl=None)
+
+
+# target_kl 0.01: lower above 0.02, raise for 0 < KL < 0.005, hold otherwise (the edges hold).
+_RULE = replace(CFG, kl_policy="adaptive_lr", target_kl=0.01)
+
+
+@pytest.mark.parametrize(
+    ("kl", "lr", "want"),
+    [
+        (0.0201, 1e-3, 1e-3 / 1.5),  # above 2 x target_kl: lowered
+        (0.02, 1e-3, 1e-3),  # exactly 2 x target_kl: held
+        (0.01, 1e-3, 1e-3),  # at the target: held
+        (0.005, 1e-3, 1e-3),  # exactly 0.5 x target_kl: held
+        (0.0049, 1e-3, 1e-3 * 1.5),  # below 0.5 x target_kl: raised
+        (0.0, 1e-3, 1e-3),  # exactly 0: held (rsl_rl's kl_mean > 0.0)
+        (0.0049, 8e-3, 1e-2),  # raised past lr_max: clamped to it
+        (0.0201, 1.2e-5, 1e-5),  # lowered past lr_min: clamped to it
+        (0.0049, 1e-2, 1e-2),  # at lr_max, asked to rise: stays
+        (0.0201, 1e-5, 1e-5),  # at lr_min, asked to fall: stays
+    ],
+)
+def test_the_adaptive_rule_and_its_thresholds(
+    kl: float, lr: float, want: float
+) -> None:
+    assert _adapted_lr(lr, kl, _RULE) == pytest.approx(want, rel=1e-12)

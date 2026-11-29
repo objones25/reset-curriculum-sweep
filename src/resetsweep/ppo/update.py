@@ -45,7 +45,14 @@ class PPOConfig:
         it multiplies by 1.5, within [1e-5, 1e-2] (rsl_rl ppo.py:240-266)". So: KL above
         2 x target_kl divides the lr by lr_factor, KL below 0.5 x target_kl multiplies it,
         clamped to [lr_min, lr_max]; lr_factor 1.5, lr_min 1e-5 and lr_max 1e-2 are those
-        numbers. The update never stops early.
+        numbers. The primary source, rsl_rl 5.5.2 `rsl_rl/algorithms/ppo.py` `update()`,
+        lines 253-256, raises the rate only when the KL is also above 0
+        (`elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:`), so a KL of exactly 0
+        (every update's first minibatch, still on the rollout policy) holds it; lines 241-266
+        set the rate before that minibatch's step (line 311). rsl_rl thresholds the analytic
+        KL between the old and new Gaussians; this code thresholds the k3 sample estimate it
+        already reads per minibatch, so the schedule approximates rsl_rl's rather than
+        reproducing it. The update never stops early.
       - `off`: no KL rule; every planned minibatch steps and target_kl is ignored.
       `stop` and `adaptive_lr` need target_kl; `off` takes it as given (None or a number).
     - kl_stop_factor 1.5: Stable-Baselines3 PPO's early stop,

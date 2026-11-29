@@ -1145,3 +1145,22 @@ def test_the_ranking_does_not_read_the_step_share() -> None:
         ]
 
     assert ranks(base) == ranks(skewed)
+
+
+def test_an_error_report_makes_no_imbalance_statement() -> None:
+    # Shares 1.0 and 0.5 would be flagged (2.0 > 1.5), but a seed mismatch is an error: the
+    # report ranks nothing, so it states no imbalance either way.
+    source = _source(complete=[PS], step_share={"walk": 0.5})
+    gs = source.groups[(PS, ())]
+    source.groups[(PS, ())] = replace(
+        gs, seeds_ok={**gs.seeds_ok, _arm(PS, "ball").label(): 4}
+    )
+    r = build_report(source)
+    assert "seeds_ok" in r["error"]  # guard: the error report
+    g = r["groups"][0]
+    assert g["optimizer_step_imbalance"] is False
+    assert g["optimizer_step_ratio"] is None
+    md = render_markdown(r)
+    assert "Optimizer steps are imbalanced" not in md
+    assert "Optimizer steps are balanced" not in md
+    assert "Optimizer step balance: not checked" in md
