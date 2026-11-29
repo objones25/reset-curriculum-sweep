@@ -43,6 +43,13 @@ def interval_vsteps(episodes: float, max_steps: int, *, name: str) -> int:
     return max(1, math.ceil(Fraction(str(episodes)) * max_steps))
 
 
+def countable_once_per_interval(last: int | None, now: int, interval: int) -> bool:
+    """A retried event (a skipped plan, a rejected promotion target) that retries at every
+    `update` counts at most once per interval of waiting: when none has been counted yet
+    (`last` is None), or `interval` vector steps have passed since the last counted one."""
+    return last is None or now - last >= interval
+
+
 class ICVersions:
     """Version of each IC slot and of each env's episode-start IC, on device.
 
@@ -161,8 +168,10 @@ class SlotBuffer(Visited):
       with no rejection the RNG use and the result are those of an unchecked promotion, at
       one `is_valid` call). Only targets that got a valid candidate change: a fill fills that
       many slots, a replacement replaces those targets, and the others keep their IC. They
-      are counted in `promote_rejected_total`. A promotion that changed no slot leaves the
-      interval mark.
+      are counted in `promote_rejected_total`, at most once per interval of waiting (a fill
+      that comes up short, or a replacement with no valid candidate, retries at every
+      `update`; `countable_once_per_interval`, as `_population` counts skipped plans). A
+      promotion that changed no slot leaves the interval mark.
     - `slot_lifetime_episodes` (diagnostics): mean life of the replaced slots, from fill to
       replacement, in episode lengths (`task.max_steps` vector steps); NaN before any.
 
@@ -214,6 +223,9 @@ class SlotBuffer(Visited):
         self._lifetime_vsteps_total = 0
         self._replaced_total = 0
         self._promote_rejected_total = 0
+        self._last_reject_count_vsteps: int | None = (
+            None  # when a rejection last counted
+        )
 
     def offer_visited(
         self,
@@ -289,7 +301,10 @@ class SlotBuffer(Visited):
         cumulative share of IC-started outcomes dropped because the IC was replaced.
         `slot_lifetime_episodes`: mean fill-to-replacement life of every replaced slot so
         far, in episode lengths (NaN before the first replacement). `promote_rejected_total`:
-        promotion targets left unchanged because no candidate passed `task.is_valid`."""
+        promotion targets left unchanged because no candidate passed `task.is_valid`, counted
+        at most once per interval of retries. `ring_size` (like the ring's use in subclasses)
+        includes ring states the full check would reject: offers run only the cheap check,
+        which differs from `is_valid` only on contact tasks (`arm`, `claw`)."""
         size = self._ic_size
         entropy = 0.0
         if size > 0:
@@ -344,7 +359,11 @@ class SlotBuffer(Visited):
         got, candidates = self._valid_candidates(ring, m)
         candidates = candidates[got]
         n = candidates.numel()
-        self._promote_rejected_total += m - n
+        if n < m and countable_once_per_interval(
+            self._last_reject_count_vsteps, now, self._interval_vsteps
+        ):
+            self._promote_rejected_total += m - n
+            self._last_reject_count_vsteps = now
         # The interval runs from the last promotion that changed the table: one that found
         # no eligible slot, or no valid candidate, does not push the next back an interval.
         if n == 0:

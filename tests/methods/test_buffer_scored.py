@@ -864,11 +864,12 @@ def test_resets_through_a_real_ledger_are_each_noted_once(
 
 
 def _buffer_scored(
-    make_ctx: MakeCtx, task: CountingTask, fixed_score: MakeScore
+    make_ctx: MakeCtx, task: CountingTask, fixed_score: MakeScore, *, capacity: int = 32
 ) -> BufferScored:
-    """16 IC slots over a 32-state ring, replacing up to 4 a promotion, on a FixedScore."""
+    """16 IC slots over a `capacity`-state ring, replacing up to 4 a promotion, on a
+    FixedScore."""
     ctx = make_ctx(task=task, num_envs=_K, p_task=0.0, score=fixed_score(_K))
-    return BufferScored(ctx, capacity=32, ic_capacity=_K, promote_frac=0.25)
+    return BufferScored(ctx, capacity=capacity, ic_capacity=_K, promote_frac=0.25)
 
 
 def _fill_ring(method: BufferScored, states: StartStates | None = None) -> None:
@@ -892,11 +893,11 @@ def _filled_slots(method: BufferScored) -> Tensor:
 
 
 def _full_valid_table(
-    make_ctx: MakeCtx, fixed_score: MakeScore, task: CountingTask
+    make_ctx: MakeCtx, fixed_score: MakeScore, task: CountingTask, *, capacity: int = 32
 ) -> BufferScored:
     """A full table of valid ICs whose slots are all eligible for replacement."""
-    m = _buffer_scored(make_ctx, task, fixed_score)
-    _fill_ring(m)
+    m = _buffer_scored(make_ctx, task, fixed_score, capacity=capacity)
+    _fill_ring(m, ring_states(capacity))
     _first_promotion(m)
     assert m.diagnostics()["buffer_size"] == _K
     _untrust_all(m)
@@ -990,3 +991,55 @@ def test_a_promotion_that_rejects_every_target_does_not_restart_the_interval(
     again = _promote_after(m, 0.0, it=2)  # no time passed: still due
 
     assert dry == [] and len(again) == 4
+
+
+def test_a_short_fill_fills_a_valid_prefix(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    task = CountingTask(reject=lambda s: s.qpos[:, 0] < 1.9)  # 29 of the 32 ring states
+    m = _buffer_scored(make_ctx, task, fixed_score)
+    _fill_ring(m)
+    n_valid = int(task.really_valid(ring_states(32)).sum())
+
+    _first_promotion(m)
+
+    table = m.ic_states()
+    assert n_valid == 3 and m.diagnostics()["buffer_size"] == n_valid
+    assert bool(task.really_valid(table.index(torch.arange(n_valid))).all())
+    assert bool((table.qpos[:n_valid, 0] >= 1.9).all())  # no never-promoted zero row
+    assert bool((table.qpos[n_valid:] == 0).all())
+    assert m.diagnostics()["promote_rejected_total"] == _K - n_valid
+
+
+def test_rejected_targets_count_once_per_interval_of_retries(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    task = CountingTask(reject=reject_none)
+    m = _full_valid_table(make_ctx, fixed_score, task)
+    task.reject = reject_all
+    _promote_after(m, 2.0)  # due; all 4 targets rejected
+    first = m.diagnostics()["promote_rejected_total"]
+    calls = task.is_valid_calls
+
+    for it in range(2, 6):  # still due: each update retries, within the same interval
+        _promote_after(m, 0.0, it=it)
+    retried = task.is_valid_calls > calls
+    within = m.diagnostics()["promote_rejected_total"]
+    _promote_after(m, 2.0, it=6)  # a new interval of waiting
+
+    assert (first, within, retried) == (4.0, 4.0, True)
+    assert m.diagnostics()["promote_rejected_total"] == 8.0
+
+
+def test_a_rejected_promotion_stops_after_draw_tries_rounds(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    # 4 targets over a 64-state ring: 16 rounds of fresh candidates exist, so only the
+    # DRAW_TRIES bound stops the search.
+    task = CountingTask(reject=reject_none)
+    m = _full_valid_table(make_ctx, fixed_score, task, capacity=64)
+    task.reject = reject_all
+    before = task.is_valid_calls
+
+    assert _promote_after(m, 2.0) == []
+    assert task.is_valid_calls - before == DRAW_TRIES

@@ -53,7 +53,12 @@ from typing import ClassVar, Final, Literal, get_args
 import torch
 from torch import Tensor
 
-from resetsweep.methods._slots import ICVersions, interval_vsteps, vector_steps
+from resetsweep.methods._slots import (
+    ICVersions,
+    countable_once_per_interval,
+    interval_vsteps,
+    vector_steps,
+)
 from resetsweep.methods.base import (
     MethodBase,
     MethodContext,
@@ -226,8 +231,9 @@ class PopulationMixin(MethodBase):
         """A skipped plan retries at every `update`, but counts at most once per interval of
         waiting (ruling, fix round 1): once none has been counted, or an interval has passed
         since the last counted skip."""
-        last = self._last_skip_count_vsteps
-        return last is None or now - last >= self._interval_vsteps
+        return countable_once_per_interval(
+            self._last_skip_count_vsteps, now, self._interval_vsteps
+        )
 
     def episode_versions(self) -> Tensor:
         """`(num_envs,)` version of each env's current episode-start IC (-1: task start)."""

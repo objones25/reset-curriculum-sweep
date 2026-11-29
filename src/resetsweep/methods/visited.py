@@ -173,7 +173,9 @@ class Visited(MethodBase):
         """`buffer_size`: stored states. `sampling_entropy`: entropy in nats over one atom
         (the task start, probability p_task) plus `buffer_size` equally likely states (each
         (1 - p_task) / buffer_size); 0.0 while below `min_fill`. `never_succeeded_share` is NaN:
-        buffer slots are not tracked ICs. `draw_fallback_total`: drawn rows served from the
+        buffer slots are not tracked ICs. Entropy and size cover every stored state, including
+        ones the full check would reject at the draw (offers run only the cheap check, which
+        differs from `is_valid` only on contact tasks: `arm`, `claw`). `draw_fallback_total`: drawn rows served from the
         task start because `task.is_valid` rejected all `DRAW_TRIES` of their draws."""
         size = int(self._size)
         if size < self._min_fill:

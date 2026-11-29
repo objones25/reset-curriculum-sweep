@@ -6,7 +6,9 @@ with probability proportional to the `visit_count` score's lp, 1 / sqrt(count + 
 - `neighbour`: visit-ring states within `radius` of the IC, on state features standardised
   by running mean and std (2609.08642 L257-260 counts this way for goals). The IC's own copy
   in the ring, when still there, counts too, so a state seen once has count 1. Counting
-  against the ring keeps the count a density of what the policy visits.
+  against the ring keeps the count a density of what the policy visits. The ring holds
+  states that passed only the cheap check (`tasks.base.cheap_valid`), so on contact tasks
+  (`arm`, `claw`) the density includes states `is_valid` would reject as starts.
 - `lineage_depth`: the number of restarts along the chain from the task start to the episode
   the state was visited in (a state visited in an episode that began at the task start has
   depth 0; one visited after restarting from a depth-d IC has depth d + 1). A ring entry
