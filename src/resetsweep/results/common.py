@@ -53,11 +53,27 @@ def is_claim(
     )
 
 
+# The words for each `analysis_meta.cross_check` status (`questions.analyse`). Only "match"
+# and "not checked" pass `questions.require_current`; the others are worded for completeness.
+_CROSS_CHECK_WORDS: Final[Mapping[str, str]] = {
+    "match": "yes",
+    "mismatch": "no",
+    "not checked": "not checked",
+    "not comparable": "not comparable (report written before 2026-11-28)",
+    "nothing compared": "no (no arm compared)",
+}
+
+
 def provenance(meta: Mapping[str, Any]) -> dict[str, str]:
     """What a reader must know about where a number comes from, from the `analysis_meta`
     row (`questions.analyse`): label -> words, the same in the report captions and in the
     dashboard's Sources."""
-    matches = {"match": "yes", "mismatch": "no", "not checked": "not checked"}
+    status = meta["cross_check"]
+    matches = _CROSS_CHECK_WORDS.get(status)
+    if matches is None:
+        raise ValueError(
+            f"unknown cross_check status {status!r}; known: {sorted(_CROSS_CHECK_WORDS)}"
+        )
     return {
         "Snapshot": str(meta["taken_at"]),
         "Commit": str(meta["code_commit"]),
@@ -67,7 +83,7 @@ def provenance(meta: Mapping[str, Any]) -> dict[str, str]:
             if meta["statuses_authoritative"]
             else STATUSES_INFERRED
         ),
-        "Matches the sweep's own report": matches[meta["cross_check"]],
+        "Matches the sweep's own report": matches,
     }
 
 

@@ -458,8 +458,10 @@ def test_a_ranked_group_with_a_full_live_arm_left_unranked_is_a_problem():
     uniform = report["groups"][0]["arms"][2]
     uniform["rank"] = uniform["normalised"] = None
     assert cross_check(_board(), report) == [
-        "group maze arm maze/uniform/- (id-uniform): live with every planned seed but "
-        "has no rank in a ranked group"
+        (
+            "group maze arm maze/uniform/- (id-uniform): live with every planned seed "
+            "but has no rank in a ranked group"
+        )
     ]
 
 
