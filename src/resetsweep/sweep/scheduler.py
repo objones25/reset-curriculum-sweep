@@ -258,6 +258,7 @@ _FLOAT_RESULT_FIELDS: Final = (
     "final_success",
     "success_at_start",
     "best_success",
+    "pool_success_share",
     "wall_s",
 )
 _RESULT_FIELDS: Final = frozenset(f.name for f in dataclasses.fields(RunResult))
@@ -1699,7 +1700,8 @@ def _result_to_json(result: RunResult) -> dict[str, Any]:
 def _result_from_json(row: object) -> tuple[RunResult, int]:
     """A results.jsonl row as (RunResult, attempt). A row with other fields, older (one
     written before run result v3: `reached_reward`, `ever_succeeded_share`, no
-    `failure_kind`; before task 5, no `attempt`; before v4, no `train_fingerprint`) or newer
+    `failure_kind`; before task 5, no `attempt`; before v4, no `train_fingerprint`; before v5,
+    no `pool_success_share`) or newer
     (fields a later version adds), is
     refused with `StaleResultError`, naming the missing and extra fields, never read as
     something else."""
@@ -1707,8 +1709,8 @@ def _result_from_json(row: object) -> tuple[RunResult, int]:
         raise TypeError(f"result row is a {type(row).__name__}, not an object")
     if row.keys() != _ROW_FIELDS:
         raise StaleResultError(
-            "result row is from another run result version than this code (v4, which "
-            "adds train_fingerprint to v3): missing "
+            "result row is from another run result version than this code (v5, which "
+            "adds pool_success_share to v4, which added train_fingerprint to v3): missing "
             f"{sorted(_ROW_FIELDS - row.keys())}, extra {sorted(row.keys() - _ROW_FIELDS)}; "
             "a sweep is resumed only by the code version that wrote it"
         )

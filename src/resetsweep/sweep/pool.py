@@ -179,8 +179,8 @@ class HeartbeatSink:
 def failed_result(
     spec: RunSpec, error: str, *, kind: FailureKind, wall_s: float
 ) -> RunResult:
-    """A failed RunResult of `kind` for `spec`: NaN scores, no success reached, no steps, no
-    training fingerprint."""
+    """A failed RunResult of `kind` for `spec`: NaN scores and pool success share, no success
+    reached, no steps, no training fingerprint."""
     if not error:
         raise ValueError("error text must not be empty")
     return RunResult(
@@ -195,6 +195,7 @@ def failed_result(
         steps_to_first_success=None,
         success_at_start=math.nan,
         best_success=math.nan,
+        pool_success_share=math.nan,
         env_steps_train=0,
         env_steps_extra={},
         wall_s=wall_s,

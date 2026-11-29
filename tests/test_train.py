@@ -114,6 +114,13 @@ class _Recorder:
         (only,) = self.summaries
         return only
 
+    def iteration_rows(self) -> list[dict[str, float]]:
+        """The rows logged once per training iteration (the step-0 eval row has no PPO)."""
+        return [d for _, d in self.logs if "ppo/policy_loss" in d]
+
+    def last_iteration_row(self) -> dict[str, float]:
+        return self.iteration_rows()[-1]
+
 
 # --- RunSpec --------------------------------------------------------------------------------
 
@@ -769,3 +776,81 @@ def test_ic_success_capacity_is_read_after_the_rollout(
     first_phase = next(d["method/phase"] for _, d in sink.logs if "method/phase" in d)
     assert first_phase == 1.0
     assert seen[0] == table_capacity(task, max_trajectories=16)
+
+
+# --- the reset ledger (spec section 6) ----------------------------------------------------------
+
+# 200 vector steps: two pendulum episode lengths (max_steps 100), so every env plays at least
+# one full episode after its staggered first one. One eval after step 0.
+_LEDGER_BUDGET = 200 * NUM_ENVS
+_LEDGER_KEYS = {
+    "resets/task",
+    "resets/pool",
+    "resets/fallback",
+    "resets/task_share",
+    "episodes/task_n",
+    "episodes/pool_n",
+    "episodes/pool_success",
+    "episodes/task_success",
+    "resets/wasted_share",
+}
+
+
+def _ledger_spec(**overrides: Any) -> RunSpec:
+    return _spec(
+        step_budget=_LEDGER_BUDGET, eval_every_steps=_LEDGER_BUDGET, **overrides
+    )
+
+
+def test_run_logs_resets_and_episodes_by_source() -> None:
+    rec = _Recorder()
+    result = run(_ledger_spec(method="visited", method_kw={"p_task": 0.5}), rec)
+    last = rec.last_iteration_row()
+    rows = rec.iteration_rows()
+
+    assert _LEDGER_KEYS <= last.keys()
+    # `visited` has pool measures now
+    assert sum(r["episodes/pool_n"] for r in rows) > 0
+    assert 0.0 <= result.pool_success_share <= 1.0
+    assert rec.summary_data["pool_success_share"] == result.pool_success_share
+    # Every reset of the run is counted once: the initial num_envs, then one per episode end.
+    resets = sum(
+        r["resets/task"] + r["resets/pool"] + r["resets/fallback"] for r in rows
+    )
+    episodes_settled = sum(r["episodes/task_n"] + r["episodes/pool_n"] for r in rows)
+    assert resets >= NUM_ENVS + episodes_settled
+
+
+def test_plain_ppo_has_task_episodes_and_no_pool_share() -> None:
+    rec = _Recorder()
+    result = run(_ledger_spec(method="uniform"), rec)
+    rows = rec.iteration_rows()
+
+    assert math.isnan(result.pool_success_share)
+    assert math.isnan(float(rec.summary_data["pool_success_share"]))
+    assert sum(r["episodes/task_n"] for r in rows) > 0
+    assert sum(r["resets/pool"] + r["resets/fallback"] for r in rows) == 0
+    assert all(r["resets/task_share"] == 1.0 for r in rows if r["resets/task"] > 0)
+
+
+def test_the_ledger_metrics_do_not_change_the_fingerprint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Task 8: the fingerprint hashes only FINGERPRINT_KEYS, so logging the ledger's keys must
+    # leave it as it was without them.
+    with_ledger, sink = _fingerprinted(3)
+    assert _LEDGER_KEYS <= sink.last_iteration_row().keys()  # guard: they were logged
+    monkeypatch.setattr(train.ResetLedger, "take", lambda self: {})
+    without, bare = _fingerprinted(3)
+    assert not _LEDGER_KEYS & bare.last_iteration_row().keys()
+
+    assert with_ledger.train_fingerprint == without.train_fingerprint
+
+
+def test_a_pool_success_share_outside_the_unit_interval_is_refused(
+    make_result: Callable[..., Any],
+) -> None:
+    for bad in (-0.1, 1.5, math.inf):
+        with pytest.raises(ValueError, match="pool_success_share"):
+            make_result(pool_success_share=bad)
+    assert math.isnan(make_result(pool_success_share=math.nan).pool_success_share)

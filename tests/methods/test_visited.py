@@ -5,7 +5,10 @@ import pytest
 import torch
 
 from resetsweep.methods.base import MethodContext
+from resetsweep.methods.own_success import OwnSuccess
 from resetsweep.methods.visited import Visited
+from resetsweep.methods.visited_count import VisitedCount
+from resetsweep.scores.visit_count import VisitCount
 from resetsweep.tasks.base import TASKS
 
 MakeCtx = Callable[..., MethodContext]
@@ -162,3 +165,33 @@ def test_visited_keeps_wrapped_swingup_states(make_ctx: MakeCtx) -> None:
 
     stored = sorted(method.buffer().qpos[:, 0].tolist())
     assert stored == pytest.approx([-math.pi + 0.2, math.pi - 0.3], abs=1e-5)
+
+
+# --- the reset ledger: an empty pool is a fallback (spec section 6) ---------------------------
+
+
+def _empty_pool(make_ctx: MakeCtx, name: str, n: int) -> tuple[object, MethodContext]:
+    if name == "visited":  # below min_fill
+        ctx = make_ctx(num_envs=n, p_task=0.5)
+        return Visited(ctx, capacity=4 * n), ctx
+    if name == "visited_count":  # an empty slot table
+        score = VisitCount(capacity=4, device="cpu", post_reward="count")
+        ctx = make_ctx(num_envs=n, p_task=0.5, score=score)
+        return VisitedCount(ctx, capacity=4 * n, ic_capacity=4), ctx
+    ctx = make_ctx(num_envs=n, p_task=0.5)  # an inert own_success
+    return OwnSuccess(ctx, max_trajectories=2), ctx
+
+
+@pytest.mark.parametrize("name", ["visited", "visited_count", "own_success"])
+def test_an_empty_pool_is_a_fallback_not_a_p_task_draw(
+    make_ctx: MakeCtx, name: str
+) -> None:
+    n = 16
+    method, ctx = _empty_pool(make_ctx, name, n)
+
+    _, ids = method.reset(torch.arange(n), None)  # pyright: ignore[reportAttributeAccessIssue] # each built method has reset
+    out = ctx.resets.take()
+
+    assert ids.tolist() == [-1] * n
+    assert out["resets/fallback"] == n and out["resets/task"] == 0
+    assert out["resets/pool"] == 0 and math.isnan(out["resets/task_share"])

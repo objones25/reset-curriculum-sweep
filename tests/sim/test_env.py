@@ -12,6 +12,8 @@ from resetsweep.types import (
     BudgetExceeded,
     InvalidStartState,
     Outcomes,
+    ResetLedger,
+    ResetLedgerError,
     StartStates,
     StepCounter,
 )
@@ -501,3 +503,108 @@ def test_ic_ids_property_reports_current_episode_ids(
     env.reset_all()
 
     assert env.ic_ids.tolist() == [100 + i for i in range(NUM_ENVS)]
+
+
+# --- the reset ledger (spec section 6) ---------------------------------------------------------
+
+
+@dataclass
+class NotingMethod(StubMethod):
+    """A stub that notes `first_source` for the first reset call and `later_source` after."""
+
+    ledger: ResetLedger | None = None
+    first_source: int = ResetLedger.POOL
+    later_source: int = ResetLedger.TASK
+
+    def reset(
+        self, env_ids: Tensor, outcomes: Outcomes | None
+    ) -> tuple[StartStates, Tensor]:
+        if self.ledger is not None:
+            first = not self.reset_calls
+            self.ledger.note(env_ids, self.first_source if first else self.later_source)
+        return super().reset(env_ids, outcomes)
+
+
+def _ledger_env(task: Task, method: StubMethod) -> tuple[VecEnv, ResetLedger]:
+    ledger = ResetLedger(NUM_ENVS, "cpu")
+    if isinstance(method, NotingMethod):
+        method.ledger = ledger
+    env = VecEnv(
+        task,
+        num_envs=NUM_ENVS,
+        device="cpu",
+        counter=StepCounter(budget=10_000),
+        gen=torch.Generator().manual_seed(0),
+        ledger=ledger,
+    )
+    env.bind(method)
+    return env, ledger
+
+
+def test_env_settles_each_episode_by_the_source_it_started_from(
+    make_task: Callable[..., Task],
+) -> None:
+    # Every env starts from the pool, plays one full episode, and restarts from the task:
+    # the finished episodes are pool episodes, settled before the restart is noted.
+    max_steps = 6
+    env, ledger = _ledger_env(
+        make_task(max_steps=max_steps), NotingMethod(_states([pi]))
+    )
+    env.reset_all(stagger=False)
+    _collect(env, max_steps)
+
+    out = ledger.take()
+
+    assert (out["resets/pool"], out["resets/task"], out["resets/fallback"]) == (
+        NUM_ENVS,
+        NUM_ENVS,
+        0,
+    )
+    assert (out["episodes/pool_n"], out["episodes/task_n"]) == (NUM_ENVS, 0)
+
+
+def test_env_does_not_settle_staggered_first_episodes(
+    make_task: Callable[..., Task],
+) -> None:
+    max_steps = 6
+    env, ledger = _ledger_env(
+        make_task(max_steps=max_steps), NotingMethod(_states([pi]))
+    )
+    env.reset_all()
+    _collect(env, max_steps)  # each env ends its (partial) first episode exactly once
+
+    out = ledger.take()
+
+    assert (out["episodes/pool_n"], out["episodes/task_n"]) == (0, 0)
+    assert out["resets/pool"] + out["resets/task"] == 2 * NUM_ENVS
+
+
+def test_env_with_a_method_that_notes_no_source_fails_the_window(
+    make_task: Callable[..., Task],
+) -> None:
+    env, ledger = _ledger_env(make_task(max_steps=4), StubMethod(_states([pi])))
+    env.reset_all()
+
+    with pytest.raises(ResetLedgerError, match="exactly once"):
+        ledger.take()
+
+
+def test_env_without_a_ledger_needs_no_notes(make_task: Callable[..., Task]) -> None:
+    env, _, _ = _env(make_task(max_steps=4))
+    env.reset_all()
+
+    assert len(_collect(env, 4)) > 0  # the evaluator's env runs with no ledger
+
+
+def test_env_rejects_a_ledger_for_another_env_count(
+    make_task: Callable[..., Task],
+) -> None:
+    with pytest.raises(ValueError, match="ledger"):
+        VecEnv(
+            make_task(),
+            num_envs=NUM_ENVS,
+            device="cpu",
+            counter=StepCounter(budget=100),
+            gen=torch.Generator().manual_seed(0),
+            ledger=ResetLedger(NUM_ENVS + 1, "cpu"),
+        )

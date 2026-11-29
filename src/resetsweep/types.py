@@ -1,9 +1,10 @@
-"""Shared value types: start states, state boxes, the step-budget counter, and the failure
-kinds of a run (spec section 4.5)."""
+"""Shared value types: start states, state boxes, the step-budget counter, the failure
+kinds of a run (spec section 4.5), and the reset ledger (spec section 6)."""
 
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
-from typing import Literal
+from typing import ClassVar, Literal
 
 import torch
 from torch import Tensor
@@ -187,6 +188,177 @@ class Outcomes:
                 for f in fields(Outcomes)
             )
         )
+
+
+class ResetLedgerError(RuntimeError):
+    """A broken ledger invariant, found when the window is taken: a reset noted other than
+    exactly once, a source code outside TASK/POOL/FALLBACK, or a full episode settled for an
+    env that was never given a start source. A programmer error, never an operating one."""
+
+
+# Slots of `ResetLedger._window`, one int64 vector so `take` reads it in one host sync.
+_W_TASK, _W_POOL, _W_FALLBACK = 0, 1, 2
+_W_TASK_N, _W_POOL_N = 3, 4  # full episodes by start source (task-like, pool)
+_W_TASK_WINS, _W_POOL_WINS = 5, 6
+_W_BAD_CODE, _W_MISNOTED, _W_UNSOURCED = 7, 8, 9
+_W_SIZE = 10
+
+
+def _rate(wins: int, n: int) -> float:
+    return wins / n if n > 0 else math.nan
+
+
+class ResetLedger:
+    """Resets counted by source, and full episodes settled by the source they started from
+    (spec section 6, "Resets by source" and "A churn-proof wasted-reset measure").
+
+    - **Sources.** `TASK`: the `p_task` draw sent the reset to the task's own start
+      distribution. `POOL`: the method's pool served it. `FALLBACK`: the pool could not serve
+      it (empty, below its fill, inert), so it went to the task start without a `p_task` draw.
+    - **Noting.** Every reset is noted exactly once with one source (`note`); `VecEnv` checks
+      it after each reset (`close_reset`). `pool_fell_back(n)` moves `n` of this window's pool
+      resets to fallback, for a draw that could not serve them after it was noted; it moves
+      the counts only, so those envs' episodes still settle as pool episodes.
+    - **Episodes.** `settle(outcomes)`, called by `VecEnv` before the method resets the
+      finished envs, counts the full episodes among them (`Outcomes.full`), each by the
+      source its env was last noted with, which is the one it started from. An episode ends
+      when it terminates or is truncated at `max_steps`; both settle alike, by `full` alone.
+      A first episode with a staggered clock is not full and is not counted. TASK and
+      FALLBACK episodes are task episodes; POOL episodes are pool episodes.
+    - **Windows.** `take()` returns this window's counts and empties them; the pool success
+      share and `resets/wasted_share = 1 - pool_success_share` are cumulative over the run.
+      Shares with a zero denominator are NaN.
+
+    Everything stays on `device`; `note`, `settle` and `close_reset` never sync the host.
+    Broken invariants are counted on the device and raised as `ResetLedgerError` by `take`,
+    which syncs once. `pool_success_share` syncs once per call, `pool_fell_back` once per call
+    with `n > 0` (only when a fallback happened). A bad *int* source raises at once.
+    """
+
+    TASK: ClassVar[int] = 0
+    POOL: ClassVar[int] = 1
+    FALLBACK: ClassVar[int] = 2
+    _NO_SOURCE: ClassVar[int] = -1
+
+    def __init__(self, num_envs: int, device: str) -> None:
+        if num_envs <= 0:
+            raise ValueError(f"num_envs must be positive, got {num_envs}")
+        self.num_envs = num_envs
+        self.device = device
+        long = torch.long
+        self._start = torch.full(
+            (num_envs,), self._NO_SOURCE, dtype=long, device=device
+        )
+        self._noted = torch.zeros(num_envs, dtype=long, device=device)
+        self._window = torch.zeros(_W_SIZE, dtype=long, device=device)
+        self._pool_total = torch.zeros(
+            2, dtype=long, device=device
+        )  # (n, wins), cumulative
+
+    def note(self, env_ids: Tensor, source: Tensor | int) -> None:
+        """Note the start source of `env_ids`' new episodes: one code per row, or one for all."""
+        if env_ids.dim() != 1:
+            raise ValueError(f"env_ids must be 1-D, got shape {tuple(env_ids.shape)}")
+        if isinstance(source, Tensor):
+            if source.dtype == torch.bool or source.is_floating_point():
+                raise TypeError(
+                    f"source codes must be an integer tensor, got {source.dtype}"
+                )
+            if source.shape != env_ids.shape:
+                raise ValueError(
+                    f"one source code per env expected: {tuple(source.shape)} codes for "
+                    f"{tuple(env_ids.shape)} envs"
+                )
+            codes = source.to(device=self.device, dtype=torch.long)
+            bad = (codes < self.TASK) | (codes > self.FALLBACK)
+            self._window[_W_BAD_CODE] += bad.sum()
+        else:
+            if isinstance(source, bool) or source not in (
+                self.TASK,
+                self.POOL,
+                self.FALLBACK,
+            ):
+                raise ValueError(
+                    f"source {source!r} is not TASK (0), POOL (1) or FALLBACK (2)"
+                )
+            codes = torch.full(
+                env_ids.shape, source, dtype=torch.long, device=self.device
+            )
+        ids = env_ids.to(self.device)
+        self._start[ids] = codes
+        self._noted.index_add_(0, ids, torch.ones_like(codes))
+        self._window.index_add_(
+            0, codes.clamp(self.TASK, self.FALLBACK), torch.ones_like(codes)
+        )
+
+    def close_reset(self, env_ids: Tensor) -> None:
+        """End one reset of `env_ids`: each must have been noted exactly once since the last
+        `close_reset`, and no other env at all (checked at `take`)."""
+        expected = torch.zeros_like(self._noted)
+        expected[env_ids.to(self.device)] = 1
+        self._window[_W_MISNOTED] += (self._noted != expected).sum()
+        self._noted.zero_()
+
+    def pool_fell_back(self, n: int) -> None:
+        """`n` of this window's pool resets were served from the task start instead."""
+        if n < 0:
+            raise ValueError(f"a fallback count must be >= 0, got {n}")
+        if n == 0:
+            return
+        pool = int(self._window[_W_POOL])
+        if n > pool:
+            raise ValueError(
+                f"{n} of {pool} pool resets fell back: a window cannot fall back more pool "
+                "resets than it noted"
+            )
+        self._window[_W_POOL] -= n
+        self._window[_W_FALLBACK] += n
+
+    def settle(self, outcomes: Outcomes) -> None:
+        """Count `outcomes`' full episodes by the source their env was started from."""
+        src = self._start[outcomes.env_ids.to(self.device)]
+        full = outcomes.full.to(self.device)
+        win = full & outcomes.success.to(self.device)
+        pool = (src == self.POOL).long()
+        self._window[_W_UNSOURCED] += (full & (src == self._NO_SOURCE)).sum()
+        self._window.index_add_(0, _W_TASK_N + pool, full.long())
+        self._window.index_add_(0, _W_TASK_WINS + pool, win.long())
+        self._pool_total += torch.stack(
+            [(full.long() * pool).sum(), (win.long() * pool).sum()]
+        )
+
+    def take(self) -> dict[str, float]:
+        """This window's metrics, then the window is emptied (one host sync)."""
+        w, (pool_n_total, pool_wins_total) = self._sync()
+        self._window.zero_()
+        if w[_W_BAD_CODE] or w[_W_MISNOTED] or w[_W_UNSOURCED]:
+            raise ResetLedgerError(
+                f"reset ledger: {w[_W_BAD_CODE]} notes with a source code outside "
+                f"{{0, 1, 2}}, {w[_W_MISNOTED]} envs not noted exactly once in a reset, "
+                f"{w[_W_UNSOURCED]} full episodes with no start source"
+            )
+        task, pool = w[_W_TASK], w[_W_POOL]
+        share = _rate(pool_wins_total, pool_n_total)
+        return {
+            "resets/task": float(task),
+            "resets/pool": float(pool),
+            "resets/fallback": float(w[_W_FALLBACK]),
+            "resets/task_share": _rate(task, task + pool),
+            "episodes/task_n": float(w[_W_TASK_N]),
+            "episodes/pool_n": float(w[_W_POOL_N]),
+            "episodes/task_success": _rate(w[_W_TASK_WINS], w[_W_TASK_N]),
+            "episodes/pool_success": _rate(w[_W_POOL_WINS], w[_W_POOL_N]),
+            "resets/wasted_share": 1.0 - share,
+        }
+
+    def pool_success_share(self) -> float:
+        """Success share of every full pool episode so far; NaN before the first one."""
+        n, wins = self._pool_total.tolist()
+        return _rate(wins, n)
+
+    def _sync(self) -> tuple[list[int], list[int]]:
+        both: list[int] = torch.cat([self._window, self._pool_total]).tolist()
+        return both[:_W_SIZE], both[_W_SIZE:]
 
 
 @dataclass(frozen=True)

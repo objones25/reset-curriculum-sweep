@@ -8,11 +8,14 @@ from resetsweep.methods.base import P_TASK_DEFAULT, MethodContext
 from resetsweep.scores.base import BaseScore, Score, median_fill
 from resetsweep.sim.rollouts import Rollouts
 from resetsweep.tasks.base import TASKS, Task
-from resetsweep.types import Outcomes, RolloutStats, StepCounter
+from resetsweep.types import Outcomes, ResetLedger, RolloutStats, StepCounter
 
 TASKS.load("resetsweep.tasks")
 
 NUM_ENVS = 8
+# Method tests reset more rows than `num_envs` at once (`arange(10_000)` against 8 envs) to
+# sample a draw; the ledger needs a row for every env id it is given.
+LEDGER_ROWS_MIN = 20_000
 
 
 @pytest.fixture
@@ -42,6 +45,7 @@ def make_ctx(pendulum: Task) -> Callable[..., MethodContext]:
             rollouts=rollouts,
             counter=counter,
             p_task=p_task,
+            resets=ResetLedger(max(num_envs, LEDGER_ROWS_MIN), "cpu"),
         )
 
     return factory

@@ -2,7 +2,8 @@
 
 Every `visit_every` env steps `VecEnv` offers all envs' current states; the valid ones go
 into a fixed-capacity ring buffer (all time offsets, so no bias towards episode starts), and
-resets draw uniformly from it. Until the buffer holds `min_fill` states, resets use the task start.
+resets draw uniformly from it. Until the buffer holds `min_fill` states, resets use the task start
+(noted as `FALLBACK` on the reset ledger, not as a `p_task` draw).
 """
 
 import math
@@ -19,7 +20,7 @@ from resetsweep.methods.base import (
     to_device,
 )
 from resetsweep.tasks.base import prepare_candidates
-from resetsweep.types import Outcomes, StartStates
+from resetsweep.types import Outcomes, ResetLedger, StartStates
 
 CAPACITY_DEFAULT = 65536
 
@@ -107,6 +108,7 @@ class Visited(MethodBase):
         size = int(self._size)
         if size < self._min_fill:
             n = env_ids.numel()
+            self.ctx.resets.note(env_ids, ResetLedger.FALLBACK)
             states = to_device(
                 self.ctx.task.sample_start(n, self.ctx.gen), self.ctx.device
             )

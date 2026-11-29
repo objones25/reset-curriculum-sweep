@@ -10,7 +10,7 @@ from resetsweep.methods.base import (
     MethodContext,
     to_device,
 )
-from resetsweep.types import Outcomes, StartStates
+from resetsweep.types import Outcomes, ResetLedger, StartStates
 
 
 @METHODS.register("uniform")
@@ -25,6 +25,7 @@ class Uniform(MethodBase):
     ) -> tuple[StartStates, Tensor]:
         del outcomes
         n = env_ids.numel()
+        self.ctx.resets.note(env_ids, ResetLedger.TASK)
         states = to_device(self.ctx.task.sample_start(n, self.ctx.gen), self.ctx.device)
         return states, torch.full(
             (n,), TASK_START_IC_ID, dtype=torch.long, device=self.ctx.device

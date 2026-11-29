@@ -6,6 +6,12 @@ the training loop calls `update` once per PPO iteration and logs `diagnostics`.
 
 `ic_id` convention: `-1` marks a task-start row (from `task.sample_start`); scores ignore
 those rows. Ids `>= 0` name an initial condition a score may track.
+
+Reset sources (spec section 6): every `reset` notes each row's source on `ctx.resets` exactly
+once: `TASK` for a `p_task` draw to the task start (and every `uniform` reset), `POOL` for a
+row the method's pool serves, `FALLBACK` when the pool cannot serve the reset at all (empty,
+below its fill, inert) and it goes to the task start without a `p_task` draw. `visited`'s
+pool rows keep ic id -1, so the ic id does not tell the source; the ledger does.
 """
 
 from collections.abc import Callable
@@ -19,7 +25,13 @@ from resetsweep.registry import make_registry
 from resetsweep.scores.base import Score
 from resetsweep.sim.rollouts import Rollouts
 from resetsweep.tasks.base import Task
-from resetsweep.types import Outcomes, RolloutStats, StartStates, StepCounter
+from resetsweep.types import (
+    Outcomes,
+    ResetLedger,
+    RolloutStats,
+    StartStates,
+    StepCounter,
+)
 
 METHODS = make_registry("method")
 
@@ -33,7 +45,9 @@ DrawFn = Callable[[int], tuple[StartStates, Tensor]]
 @dataclass(frozen=True)
 class MethodContext:
     """Everything a method is built from. `p_task` is the share of resets sent to the
-    task's own start distribution; it must be in [0, 1]."""
+    task's own start distribution; it must be in [0, 1]. `resets` is the run's reset ledger;
+    the method notes the source of every reset on it. `VecEnv` checks that the ledger has
+    one row per env (method tests reset more rows than envs, on a larger ledger)."""
 
     task: Task
     num_envs: int
@@ -43,6 +57,7 @@ class MethodContext:
     rollouts: Rollouts
     counter: StepCounter
     p_task: float
+    resets: ResetLedger
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.p_task <= 1.0:
@@ -142,12 +157,15 @@ def mix_task_start(
 ) -> tuple[StartStates, Tensor]:
     """Start states for `env_ids`: each row independently comes from `task.sample_start`
     (with `ic_id = -1`) with probability `ctx.p_task`, otherwise from `draw_fn(k)`, which
-    returns `k` states and their `k` ic_ids. Row order follows `env_ids`.
+    returns `k` states and their `k` ic_ids. Row order follows `env_ids`. Notes each row on
+    `ctx.resets` as `TASK` or `POOL` before `draw_fn` runs, so a draw that cannot serve its
+    rows can move them to fallback (`ResetLedger.pool_fell_back`).
 
     Host-syncs once to size the two groups, which `VecEnv` already does on reset steps.
     """
     n = env_ids.numel()
     to_task = torch.rand(n, generator=ctx.gen, device=ctx.device) < ctx.p_task
+    ctx.resets.note(env_ids, torch.where(to_task, ResetLedger.TASK, ResetLedger.POOL))
     task_rows = to_task.nonzero(as_tuple=True)[0]
     other_rows = (~to_task).nonzero(as_tuple=True)[0]
     parts: list[StartStates] = []

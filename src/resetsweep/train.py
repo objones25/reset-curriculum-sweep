@@ -56,6 +56,7 @@ from resetsweep.tasks.base import TASKS, Task, reward_max
 from resetsweep.types import (
     FailureKind,
     Outcomes,
+    ResetLedger,
     RolloutStats,
     StartStates,
     StepCounter,
@@ -151,7 +152,7 @@ _FAILURE_KINDS: Final = get_args(FailureKind)
 
 @dataclass(frozen=True)
 class RunResult:
-    """Outcome of one run (run result v4; spec sections 4.5, 5.8 and 6).
+    """Outcome of one run (run result v5; spec sections 4.5, 5.8 and 6).
 
     - `failure_kind` is None exactly when `status == "ok"`; a failed result names its kind.
     - `train_fingerprint` (v4, task 8): the hash of the run's per-iteration training series
@@ -162,6 +163,9 @@ class RunResult:
       any training, so a method whose starts already succeed cannot count it.
     - `success_at_start` is the step-0 eval's success; `best_success` the highest later one.
       These are reported (the learnability gate reads them), never ranked on.
+    - `pool_success_share` (v5, task 13): the success share of the run's full episodes that
+      started from the method's pool (`ResetLedger`), in [0, 1]; NaN for a run with no full
+      pool episode (plain PPO, a pool that never filled) and for a failed run.
     """
 
     arm_id: str
@@ -175,6 +179,7 @@ class RunResult:
     steps_to_first_success: int | None
     success_at_start: float
     best_success: float
+    pool_success_share: float
     env_steps_train: int
     env_steps_extra: dict[str, int]
     wall_s: float
@@ -198,6 +203,11 @@ class RunResult:
         if self.status != "ok" and self.train_fingerprint != "":
             raise ValueError(
                 f"a failed result has no train_fingerprint, got {self.train_fingerprint!r}"
+            )
+        share = self.pool_success_share
+        if not math.isnan(share) and not 0.0 <= share <= 1.0:
+            raise ValueError(
+                f"pool_success_share must be in [0, 1] or NaN, got {share}"
             )
         if self.reached_success != (self.steps_to_first_success is not None):
             raise ValueError(
@@ -547,6 +557,7 @@ class _Parts:
     norm: RunningNorm
     opt: torch.optim.Optimizer
     evaluator: Evaluator
+    resets: ResetLedger
 
 
 # Score seeds are derived apart from spec.seed, which already seeds the env/method generator
@@ -637,6 +648,8 @@ def _build(spec: RunSpec) -> _Parts:
     score = build_score(spec, task)
     gen = torch.Generator(device=d).manual_seed(spec.seed)
     counter = StepCounter(budget=_hard_budget(spec))
+    # The training env's ledger only; the evaluator plays fixed starts and has none.
+    ledger = ResetLedger(spec.num_envs, d)
     ctx = MethodContext(
         task=task,
         num_envs=spec.num_envs,
@@ -646,9 +659,17 @@ def _build(spec: RunSpec) -> _Parts:
         rollouts=Rollouts(task, device=d, counter=counter, gen=gen),
         counter=counter,
         p_task=p_task,
+        resets=ledger,
     )
     method: Method = METHODS.construct(spec.method, ctx, **method_kw)  # pyright: ignore[reportAssignmentType] # registry returns object
-    env = VecEnv(task, num_envs=spec.num_envs, device=d, counter=counter, gen=gen)
+    env = VecEnv(
+        task,
+        num_envs=spec.num_envs,
+        device=d,
+        counter=counter,
+        gen=gen,
+        ledger=ledger,
+    )
     env.bind(method)
     model = ActorCritic(task.obs_dim, task.act_dim).to(d)
     norm = RunningNorm((task.obs_dim,)).to(d)
@@ -659,7 +680,9 @@ def _build(spec: RunSpec) -> _Parts:
         device=d,
         seed=spec.eval_seed,
     )
-    return _Parts(task, counter, env, method, score, model, norm, opt, evaluator)
+    return _Parts(
+        task, counter, env, method, score, model, norm, opt, evaluator, ledger
+    )
 
 
 def _active_score(parts: _Parts) -> object | None:
@@ -733,6 +756,9 @@ def _iteration_metrics(
     first = int(roll.first_reward_step)
     data["first_reward_step"] = float(first) if first >= 0 else float("nan")
     data.update({f"ppo/{k}": v for k, v in ppo_stats.items()})
+    # spec section 6: resets by source and full episodes by start source, this iteration's
+    # window (the ledger's one host sync per iteration). Not in the fingerprint (task 8).
+    data.update(parts.resets.take())
     diag = parts.method.diagnostics()
     data["ic/never_succeeded_share"] = diag.pop("never_succeeded_share")
     data["ic/sampling_entropy"] = diag.pop("sampling_entropy")
@@ -874,6 +900,7 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
         steps_to_first_success=first,
         success_at_start=curve_success[0],
         best_success=max(curve_success[1:]),
+        pool_success_share=parts.resets.pool_success_share(),
         env_steps_train=counter.train,
         env_steps_extra=counter.extra,
         wall_s=time.perf_counter() - start_s,
@@ -890,6 +917,7 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
             "steps_to_first_success": float(first) if first is not None else math.nan,
             "success_at_start": result.success_at_start,
             "best_success": result.best_success,
+            "pool_success_share": result.pool_success_share,
             "env_steps_train": float(result.env_steps_train),
             **{f"env_steps_{k}": float(v) for k, v in result.env_steps_extra.items()},
             "wall_s": result.wall_s,

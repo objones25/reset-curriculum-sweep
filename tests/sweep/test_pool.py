@@ -41,7 +41,10 @@ from resetsweep.sweep.pool import (
     failed_result,
     run_log_path,
 )
-from resetsweep.sweep.scheduler import Job
+from resetsweep.sweep.scheduler import (
+    Job,
+    _result_to_json,  # pyright: ignore[reportPrivateUsage] # the scheduler's own result codec
+)
 from resetsweep.train import RunResult, RunSpec, run
 from resetsweep.types import NonFiniteError
 
@@ -806,9 +809,11 @@ def _determinism_job(seed: int) -> tuple[Job, RunSpec]:
     return Job(arm=DETERMINISM_ARM, seed=seed, rung=0, step_budget=100), spec
 
 
-def _scores(result: RunResult) -> RunResult:
+def _scores(result: RunResult) -> dict[str, Any]:
+    """Every field but `wall_s`, as the scheduler writes it: NaN as null, so a NaN field (an
+    ok run's `pool_success_share` with no pool episode) compares equal to itself."""
     assert result.status == "ok", result
-    return dataclasses.replace(result, wall_s=0.0)
+    return _result_to_json(dataclasses.replace(result, wall_s=0.0))
 
 
 def test_same_spec_twice_in_one_worker_gives_identical_results() -> None:

@@ -36,6 +36,7 @@ def make_result(
         "steps_to_first_success": None,
         "success_at_start": score,
         "best_success": score,
+        "pool_success_share": score,
         "env_steps_train": 0,
         "env_steps_extra": {},
         "wall_s": 0.0,

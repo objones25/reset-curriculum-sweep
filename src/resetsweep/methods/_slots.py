@@ -18,7 +18,7 @@ from resetsweep.methods.base import (
 )
 from resetsweep.methods.visited import CAPACITY_DEFAULT, Visited
 from resetsweep.scores.base import Score
-from resetsweep.types import Outcomes, RolloutStats, StartStates
+from resetsweep.types import Outcomes, ResetLedger, RolloutStats, StartStates
 
 IC_CAPACITY_DEFAULT = 1024
 PROMOTE_FRAC_DEFAULT = 0.1
@@ -189,6 +189,7 @@ class SlotBuffer(Visited):
             self._on_outcomes(fresh)
         if self._ic_size == 0:
             n = env_ids.numel()
+            self.ctx.resets.note(env_ids, ResetLedger.FALLBACK)
             states = to_device(
                 self.ctx.task.sample_start(n, self.ctx.gen), self.ctx.device
             )

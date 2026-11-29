@@ -603,6 +603,50 @@ def test_a_row_written_before_the_training_fingerprint_is_refused(
     assert "extra []" in str(e.value)
 
 
+def test_a_row_written_before_the_pool_success_share_is_refused(
+    tmp_path: Path,
+) -> None:
+    # Task 13 added `pool_success_share`: a row without it is from run result v4 and is
+    # refused loudly, never read with a default share.
+    s = _new(tmp_path, SMALL_A)
+    s.report(_result(s.next_jobs(1)[0], 0.4))
+    log = tmp_path / "results.jsonl"
+    row = json.loads(log.read_text())
+    assert "pool_success_share" in row  # guard: the scheduler writes the field
+    del row["pool_success_share"]
+    log.write_text(json.dumps(row) + "\n")
+
+    with pytest.raises(
+        StaleResultError, match=r"line 1: .*missing \['pool_success_share'\]"
+    ) as e:
+        Scheduler.load(tmp_path, arm_id_of=_arm_id)
+    assert "extra []" in str(e.value)
+
+
+def test_an_ok_result_with_no_pool_share_keeps_its_nan_across_load(
+    tmp_path: Path,
+) -> None:
+    # Plain PPO (uniform) has no pool episodes: an ok result whose share is NaN, as null.
+    s = _new(tmp_path, SMALL_A)
+    job = s.next_jobs(1)[0]
+    s.report(
+        make_result(
+            arm_id=_arm_id(job.arm, job.step_budget),
+            seed=job.seed,
+            auc=0.4,
+            pool_success_share=math.nan,
+        )
+    )
+    assert (
+        json.loads((tmp_path / "results.jsonl").read_text())["pool_success_share"]
+        is None
+    )
+
+    (back,) = Scheduler.load(tmp_path, arm_id_of=_arm_id).state(job.arm).results
+
+    assert back.status == "ok" and math.isnan(back.pool_success_share)
+
+
 def test_a_real_failed_result_keeps_its_kind_and_nan_scores_across_load(
     tmp_path: Path,
 ) -> None:
@@ -625,7 +669,13 @@ def test_a_real_failed_result_keeps_its_kind_and_nan_scores_across_load(
         "timeout",
         "timed out after 5 s",
     )
-    nan_fields = ("auc", "final_success", "success_at_start", "best_success")
+    nan_fields = (
+        "auc",
+        "final_success",
+        "success_at_start",
+        "best_success",
+        "pool_success_share",
+    )
     assert all(math.isnan(getattr(back, name)) for name in nan_fields)
     assert (back.reached_success, back.steps_to_first_success, back.wall_s) == (
         False,

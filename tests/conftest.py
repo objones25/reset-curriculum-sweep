@@ -3,6 +3,8 @@ from collections.abc import Callable
 
 import numpy as np
 import pytest
+from outcomes_factory import MakeOutcomes
+from outcomes_factory import make_outcomes as _make_outcomes
 from result_factory import make_result as _make_result
 
 from resetsweep.train import RunResult
@@ -19,6 +21,13 @@ def make_result() -> Callable[..., RunResult]:
     """`make_result(arm_id="a", seed=0, auc=0.0 (NaN when failed), status="ok", **overrides)`: see
     `tests/result_factory.py`."""
     return _make_result
+
+
+@pytest.fixture
+def make_outcomes() -> MakeOutcomes:
+    """`make_outcomes(rows, *, full=None)` or `make_outcomes(*, env_ids, ic_ids, success,
+    full, ret)`: see `tests/outcomes_factory.py`."""
+    return _make_outcomes
 
 
 def pytest_collection_modifyitems(

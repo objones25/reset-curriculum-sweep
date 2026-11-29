@@ -59,7 +59,7 @@ from resetsweep.scores.base import ICTable, Score, median_fill
 from resetsweep.scores.steps_to_reward import StepsToReward
 from resetsweep.sim.env import VISIT_EVERY_DEFAULT
 from resetsweep.tasks.base import Task, prepare_candidates
-from resetsweep.types import Outcomes, RolloutStats, StartStates
+from resetsweep.types import Outcomes, ResetLedger, RolloutStats, StartStates
 
 Order = Literal["uniform", "frontier"]
 _ORDERS: tuple[Order, ...] = ("uniform", "frontier")
@@ -189,6 +189,7 @@ class OwnSuccess(MethodBase):
         self.capture(env_ids, outcomes)
         if self._n_traj == 0:
             n = env_ids.numel()
+            self.ctx.resets.note(env_ids, ResetLedger.FALLBACK)
             states = to_device(
                 self.ctx.task.sample_start(n, self.ctx.gen), self.ctx.device
             )

@@ -12,7 +12,7 @@ from resetsweep.sim.env import VecEnv
 from resetsweep.sim.rollouts import Rollouts
 from resetsweep.tasks.base import TASKS, Task
 from resetsweep.tasks.pendulum import TORQUE_LIMIT_NM
-from resetsweep.types import StepCounter
+from resetsweep.types import ResetLedger, StepCounter
 
 TASKS.load("resetsweep.tasks")
 METHODS.load("resetsweep.methods")
@@ -43,10 +43,18 @@ def test_swingup_capture_and_restart_from_stored_states(name: str) -> None:
         rollouts=rollouts,
         counter=counter,
         p_task=0.5,
+        resets=ResetLedger(NUM_ENVS, "cpu"),
     )
     method = METHODS.construct(name, ctx)
     assert isinstance(method, OwnSuccess | Phased)
-    env = VecEnv(task, num_envs=NUM_ENVS, device="cpu", counter=counter, gen=gen)
+    env = VecEnv(
+        task,
+        num_envs=NUM_ENVS,
+        device="cpu",
+        counter=counter,
+        gen=gen,
+        ledger=ctx.resets,
+    )
     env.bind(method)
     controller = PendulumSwingup(task.mjcf, TORQUE_LIMIT_NM)
     obs = env.reset_all()
@@ -58,3 +66,7 @@ def test_swingup_capture_and_restart_from_stored_states(name: str) -> None:
 
     assert method.diagnostics()["trajectories"] >= 1.0
     assert restarted
+    # Inert until the first capture (fallback), then the p_task draw (task or pool); `take`
+    # raises if any reset went unnoted.
+    out = ctx.resets.take()
+    assert out["resets/fallback"] > 0 and out["resets/pool"] > 0
