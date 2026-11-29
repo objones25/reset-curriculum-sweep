@@ -16,7 +16,9 @@ Decisions (all binding rulings unless marked "ours"):
 
 - Config. Every setting is in one frozen `SchedulerConfig`, checked on construction and saved
   in the state: rung budgets, `seeds_per_rung` (default (2, 3, 5): at least 2 seeds on every
-  rung that is cut, at most 100, at most 10 rungs), eta, beta, the pruning prior, `tie_tol`,
+  rung that is cut, at most `SEED_STRIDE` (100) per rung, and at most
+  `RETRY_SEED_OFFSET / SEED_STRIDE` (10) rungs, so no rung's seeds or retry seeds reach another
+  rung's), eta, beta, the pruning prior, `tie_tol`,
   `tie_share`, the storm thresholds and the required `tie_seed`.
 
 - Groups. Ranking, promotion, pruning and normalisation happen per group
@@ -29,7 +31,8 @@ Decisions (all binding rulings unless marked "ours"):
   hashed). The ids are stored in `scheduler.json`; `load` recomputes them and refuses to
   resume if any differ (a changed RunSpec default would orphan every result).
 - Seed slots and retries (spec 4.5, ruling R-B), the same for every arm. Rung r has
-  ``seeds_per_rung[r]`` slots; slot k's own (base) seed is k (task 6 moves it to 100 r + k).
+  ``seeds_per_rung[r]`` slots; slot k's own (base) seed is ``SEED_STRIDE * r + k`` (spec 4.4:
+  every rung runs fresh seeds, and every arm of a rung shares them, so comparisons stay paired).
   A `training` failure gets `RETRIES` (1) retry, on ``base + RETRY_SEED_OFFSET * attempt``; a
   `non_finite` failure gets none. An infrastructure failure (`INFRA_KINDS`) is reissued up to
   `INFRA_RETRIES` (2) times on the same seed, as `Job.attempt` 1, 2, and is never evidence: it
@@ -62,9 +65,19 @@ Decisions (all binding rulings unless marked "ours"):
 - Halt. Every live arm of the group becomes `halted` in one `halt` decision; an arm already
   failed keeps its own record, so every stopped arm has one reason (G3). A halted group stays
   halted, is closed at every rung for promotion, and its jobs stop being live.
-- Order (interim, pre-flight ruling F1, until task 6). Resubmitted jobs first; then pending
-  slots by (rung, protected arms first, group label, arm_key, slot). No AUC is read, and no
-  arm index or list position: arm_key is the arm's identity.
+- Allocation (spec 4.6, R10). Resubmitted in-flight jobs first (those running when the sweep
+  stopped), in their saved order. Then the pending seed slots, picked one at a time by
+      (rung, protected arms first, slot k, jobs issued so far at that rung in the arm's group,
+       priority(tie_seed, "allocation", group_label, rung, arm_key), arm_key)
+  with the issued count updated after each pick, so groups take turns within a seed level.
+  Protected before the slot means every anchor slot of a rung goes before any other slot of
+  that rung (G5 invariant a); a retry or reissue keeps its slot's k. The issued count is every
+  result recorded at the rung for the group's arms plus its running jobs, so it is derived from
+  the state. No AUC is read, and no arm index, list position, name order or arrival order
+  (G1); the last key, arm_key, only breaks an exact tie of two draws.
+- Group states (spec 4.7). `group_states()` gives each group `halted` once halted; `complete`
+  on the last rung with no live arm there having a slot pending or running; else `partial`;
+  with the ok seeds of every arm on its highest rung.
 - Promotion out of rung r for a group happens once the rung is finished for that group (no job
   running at that rung, no live arm with a pending seed, every checkpoint of the rung run).
   Out of rung >= 1 it also waits until every group with rung-0 arms has promoted out of rung
@@ -112,7 +125,7 @@ Decisions (all binding rulings unless marked "ours"):
   result from the superseded attempt (a worker that outlived a restart) is taken as the
   reissue's result. Known limit, not guarded here: telling the two apart needs the pool to
   return each result with its `Job` (a wider change than task 5).
-- State (version 3): `results.jsonl` is append-only, one RunResult per line (NaN written as
+- State (version 4): `results.jsonl` is append-only, one RunResult per line (NaN written as
   null) with the `attempt` the scheduler gave the job, so a failed and an ok result on one
   (arm_id, seed) are two records; it is the only copy of the results. `scheduler.json` holds
   everything else (the config with its tie seed, arms, rungs, statuses and stop reasons, arm
@@ -128,16 +141,18 @@ Decisions (all binding rulings unless marked "ours"):
   `StaleResultError`, wherever it is, and is never truncated. After each `os.replace`
   the directory is fsynced so the rename itself survives a power loss. Every write goes
   through `_write`, which returns at once for `state_dir=None`: an in-memory scheduler, for
-  simulations and property tests, writes nothing. `load` refuses a state of any version but 3,
+  simulations and property tests, writes nothing. `load` refuses a state of any version but 4,
   naming the version it found: an older state belongs to a finished sweep and is never read as
-  a new one. A resumed scheduler keeps the saved tie seed and decision log, so it never draws a
-  decision again; `sweep-run` refuses a changed `SWEEP_TIE_SEED` (G2).
+  a new one. Version 3 differs in its seed scheme only (rung r on seeds 0 .. n-1), so resuming
+  one would mix two schemes in one rung. A resumed scheduler keeps the saved tie seed and
+  decision log, so it never draws a decision again; `sweep-run` refuses a changed `SWEEP_TIE_SEED` (G2).
 - Bounds. `promotions` runs at most `_MAX_PROMOTION_PASSES` (1000) passes and raises
   `RuntimeError` beyond that; each pass closes at least one (group, rung) and a sweep has a
   few dozen groups times 2 promotable rungs. Checkpoints run at most `_MAX_CHECKPOINT_PASSES`
   passes; each pass but the last halts a group. A batch picks at most `k` jobs. A seed slot
-  takes at most (RETRIES + 1) (INFRA_RETRIES + 1) attempts. Every other loop runs over a
-  finite collection.
+  takes at most (RETRIES + 1) (INFRA_RETRIES + 1) attempts. The allocation's heap loop pops at
+  most one entry per pending slot and stops at `k` jobs. Every other loop runs over a finite
+  collection.
 - `bounds(arm)` is the pruning interval of the arm's ok AUCs at its current rung, for display;
   nothing reads it.
 """
@@ -145,13 +160,14 @@ Decisions (all binding rulings unless marked "ours"):
 from __future__ import annotations
 
 import dataclasses
+import heapq
 import itertools
 import json
 import logging
 import math
 import os
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -179,6 +195,7 @@ from resetsweep.sweep.selection import (
     dominated,
     interval,
     mean_score,
+    priority,
     select,
     storm_halts,
 )
@@ -189,10 +206,14 @@ _log = logging.getLogger(__name__)
 Status = Literal["active", "promoted", "pruned", "final", "failed", "halted"]
 ArmIdOf = Callable[[Arm, int], str]
 GroupKey = tuple[str, Kw]  # (task, task_kw)
+# One pending slot in the allocation: (priority, arm_key, arm index, seed, attempt).
+_Entry = tuple[float, str, int, int, int]
 
 LIVE_STATUSES: Final = frozenset({"active", "promoted", "final"})
 PROTECTED_METHODS: Final = frozenset({"uniform", "point"})
 ANCHOR_METHOD: Final = "uniform"  # `normalise` maps it to 0
+SEED_STRIDE: Final = 100  # rung r runs seeds 100 r .. 100 r + seeds_per_rung[r] - 1
+# A training-failure retry adds 1000 x attempt to the seed.
 RETRY_SEED_OFFSET: Final = 1000
 RETRIES: Final = 1  # training-failure retries per seed slot, the same for every arm
 INFRA_RETRIES: Final = 2  # reissues of one seed after an infrastructure failure
@@ -200,9 +221,11 @@ INFRA_KINDS: Final = frozenset({"timeout", "hang", "worker_died"})
 EVIDENCE_KINDS: Final = frozenset({"training", "non_finite"})
 STATE_FILE: Final = "scheduler.json"
 RESULTS_FILE: Final = "results.jsonl"
-_STATE_VERSION: Final = 3
-_MAX_RUNGS: Final = 10
-_MAX_SEEDS_PER_RUNG: Final = 100
+# 4 since task 6: a version-3 state ran rung r on seeds 0 .. n-1, not 100 r + k.
+_STATE_VERSION: Final = 4
+# Rung r's seeds, retries included, map back to (r, slot) by divmod(seed % 1000, 100) only
+# while every rung's range fits below the retry offset.
+_MAX_RUNGS: Final = RETRY_SEED_OFFSET // SEED_STRIDE
 # The stop reason of an arm cut at a promotion, by the selection's reason (G3).
 _CUT_REASON: Final[dict[Reason, StopReason]] = {
     "evidence": "cut_evidence",
@@ -270,6 +293,17 @@ class ArmState:
     results: list[RunResult]
     status: Status
     stop_reason: StopReason | None = None  # set exactly when the arm is stopped
+
+
+@dataclass(frozen=True)
+class GroupState:
+    """One group's state for the report (spec 4.7)."""
+
+    group: GroupKey
+    state: Literal["complete", "partial", "halted"]
+    rung: int  # the highest rung any arm of the group is on
+    seeds_ok: Mapping[str, int]  # arm label -> ok seeds at that rung, for arms on it
+    seeds_planned: int
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -360,8 +394,12 @@ def _check_config(c: SchedulerConfig) -> None:
         )
     if len(budgets) < 2:
         raise ValueError(f"need at least 2 rungs, got rung_budgets={budgets}")
-    if len(budgets) > _MAX_RUNGS:
-        raise ValueError(f"at most {_MAX_RUNGS} rungs, got {len(budgets)}")
+    if len(budgets) * SEED_STRIDE > RETRY_SEED_OFFSET:
+        raise ValueError(
+            f"at most {_MAX_RUNGS} rungs, got {len(budgets)}: the seed ranges of "
+            f"{len(budgets)} rungs of {SEED_STRIDE} seeds reach the retry offset "
+            f"{RETRY_SEED_OFFSET}"
+        )
     if len(seeds) != len(budgets):
         raise ValueError(
             f"need one seed count per rung: seeds_per_rung={seeds}, rung_budgets={budgets}"
@@ -373,12 +411,12 @@ def _check_config(c: SchedulerConfig) -> None:
     # A rung that is cut needs 2 seeds on each side (spec 4.4); the last rung is never cut.
     floors = [2] * (len(seeds) - 1) + [1]
     if not all(
-        _is_int(n) and lo <= n <= _MAX_SEEDS_PER_RUNG
+        _is_int(n) and lo <= n <= SEED_STRIDE
         for n, lo in zip(seeds, floors, strict=True)
     ):
         raise ValueError(
-            f"seeds per rung must be 2..{_MAX_SEEDS_PER_RUNG} on every rung but the last "
-            f"and 1..{_MAX_SEEDS_PER_RUNG} on the last, got {seeds}"
+            f"seeds per rung must be 2..{SEED_STRIDE} on every rung but the last "
+            f"and 1..{SEED_STRIDE} on the last, got {seeds}"
         )
     if not (_is_int(c.eta) and c.eta >= 2):
         raise ValueError(f"eta must be an int >= 2, got {c.eta!r}")
@@ -454,6 +492,8 @@ class Scheduler:
         self._states: list[ArmState] = []
         self._index: dict[Arm, int] = {}
         self._keys: dict[int, str] = {}  # arm index -> arm_key, built once
+        # (arm index, rung) -> allocation priority, built once; derived from the state
+        self._alloc_priority: dict[tuple[int, int], float] = {}
         self._ids: dict[str, tuple[int, int]] = {}  # arm_id -> (arm index, rung)
         self._id_at: dict[tuple[int, int], str] = {}
         self._running: dict[tuple[str, int], Job] = {}  # (arm_id, seed) -> job
@@ -470,9 +510,9 @@ class Scheduler:
 
     def next_jobs(self, k: int, *, max_rung: int | None = None) -> list[Job]:
         """Up to `k` new jobs: resubmitted in-flight jobs first, then the pending seed slots in
-        the interim order (module docstring). Never a job already running or done, past a
-        rung's seed count, or for an arm that is not live. With `max_rung`, never a job above
-        that rung (smoke mode runs rung 0 only). Runs `promotions()` first."""
+        the allocation order (module docstring, spec 4.6). Never a job already running or done,
+        past a rung's seed count, or for an arm that is not live. With `max_rung`, never a job
+        above that rung (smoke mode runs rung 0 only). Runs `promotions()` first."""
         if k < 0:
             raise ValueError(f"k must be >= 0, got {k}")
         if max_rung is not None and max_rung < 0:
@@ -491,7 +531,7 @@ class Scheduler:
             else:
                 self._resubmit.append(job)  # keeps its priority for the next call
         if len(jobs) < k:
-            jobs += self._interim_batch(k - len(jobs), top=top)
+            jobs += self._allocate(k - len(jobs), top=top)
         if jobs:
             self.save()
         assert len(jobs) <= k, (len(jobs), k)
@@ -595,6 +635,42 @@ class Scheduler:
         """The groups a failure storm or a failed anchor halted, in label order."""
         return sorted(self._halted, key=group_label)
 
+    def group_states(self) -> dict[GroupKey, GroupState]:
+        """Every group's state (spec 4.7), in label order: `halted` once halted; `complete` on
+        the last rung with no live arm there having a slot pending or running; else `partial`.
+        A stopped arm's job still in flight does not keep its group partial: it is no longer
+        live, and the sweep loop kills it."""
+        running = {(j.arm, j.rung) for j in self._running.values()}
+        members: dict[GroupKey, list[int]] = {}
+        for i, st in enumerate(self._states):
+            members.setdefault(group_of(st.arm), []).append(i)
+        out: dict[GroupKey, GroupState] = {}
+        for group in sorted(members, key=group_label):
+            rung = max(self._states[i].rung for i in members[group])
+            on = [i for i in members[group] if self._states[i].rung == rung]
+            busy = any(
+                self._pending(i) or (self._states[i].arm, rung) in running
+                for i in on
+                if self._is_live(i)
+            )
+            if group in self._halted:
+                state: Literal["complete", "partial", "halted"] = "halted"
+            elif rung == self._last_rung and not busy:
+                state = "complete"
+            else:
+                state = "partial"
+            out[group] = GroupState(
+                group=group,
+                state=state,
+                rung=rung,
+                seeds_ok={
+                    self._states[i].arm.label(): len(self._ok_aucs_by_slot(i, rung))
+                    for i in on
+                },
+                seeds_planned=self._seeds[rung],
+            )
+        return out
+
     def rung_results(self, arm: Arm, rung: int) -> list[RunResult]:
         """Results `arm` got at `rung` (ok and failed); empty if it never reached it."""
         if not 0 <= rung <= self._last_rung:
@@ -662,13 +738,13 @@ class Scheduler:
         `INFRA_RETRIES + 1` other failures on its current seed. After a training failure the
         next attempt is on `base + RETRY_SEED_OFFSET * (training failures so far)`; after any
         other failure, the same seed again."""
-        by_slot: dict[int, list[RunResult]] = {}
+        by_base: dict[int, list[RunResult]] = {}
         for r in self._rung_results(i, rung):
-            by_slot.setdefault(r.seed % RETRY_SEED_OFFSET, []).append(r)
+            by_base.setdefault(r.seed % RETRY_SEED_OFFSET, []).append(r)
         out: list[_Slot] = []
         for slot in range(self._seeds[rung]):
-            results = by_slot.get(slot, [])
             base = _base_seed(rung, slot)
+            results = by_base.pop(base, [])
             ok = [r for r in results if r.status == "ok"]
             if len(ok) > 1:
                 raise RuntimeError(
@@ -700,6 +776,11 @@ class Scheduler:
                     next_try=None if ok or out_of_tries else (seed, reissues),
                 )
             )
+        if by_base:  # a result on a seed no slot of the rung issues
+            raise RuntimeError(
+                f"{self._states[i].arm.label()} has results at rung {rung} on base seeds "
+                f"{sorted(by_base)}, outside the rung's range"
+            )
         return out
 
     def _pending(self, i: int) -> list[tuple[int, int]]:
@@ -729,24 +810,72 @@ class Scheduler:
         self._running[key] = job
         return job
 
-    def _interim_batch(self, k: int, *, top: int) -> list[Job]:
-        """Up to `k` pending slots, by (rung, protected arms first, group label, arm_key, slot):
-        no AUC is read (pre-flight ruling F1; task 6 replaces this order)."""
-        pending: list[tuple[tuple[int, bool, str, str, int], int, int, int]] = []
+    def _allocate(self, k: int, *, top: int) -> list[Job]:
+        """Up to `k` pending slots, picked one at a time by (rung, protected arms first, slot,
+        jobs issued so far at the rung in the arm's group, allocation priority, arm_key);
+        spec 4.6. No AUC is read, and no arm index, list position or arrival order: the
+        issued count is derived from the recorded results and the running jobs."""
+        if k == 0:
+            return []
+        issued: Counter[tuple[GroupKey, int]] = Counter()
+        for st in self._states:
+            for r in st.results:
+                issued[(group_of(st.arm), self._ids[r.arm_id][1])] += 1
+        for job in self._running.values():
+            issued[(group_of(job.arm), job.rung)] += 1
+        # level (rung, protected first, slot) -> group -> [(priority, arm_key, i, seed, attempt)]
+        levels: dict[tuple[int, int, int], dict[GroupKey, list[_Entry]]] = {}
         for i in self._live():
             st = self._states[i]
             if st.rung > top:
                 continue
-            order = (
-                st.rung,
-                st.arm.method not in PROTECTED_METHODS,
+            tier = 0 if st.arm.method in PROTECTED_METHODS else 1
+            group = group_of(st.arm)
+            for seed, attempt in self._pending(i):
+                slot = seed % RETRY_SEED_OFFSET - SEED_STRIDE * st.rung
+                assert 0 <= slot < self._seeds[st.rung], (st.arm.label(), seed)
+                entry = (self._allocation_priority(i), self._key(i), i, seed, attempt)
+                levels.setdefault((st.rung, tier, slot), {}).setdefault(
+                    group, []
+                ).append(entry)
+        jobs: list[Job] = []
+        for level in sorted(levels):
+            rung = level[0]
+            # Each queue is sorted descending, so its head (lowest priority) is at the end.
+            queues = {g: sorted(q, reverse=True) for g, q in levels[level].items()}
+            heap = [
+                (issued[(g, rung)], q[-1][0], q[-1][1], group_label(g), g)
+                for g, q in queues.items()
+            ]
+            heapq.heapify(heap)
+            while heap and len(jobs) < k:
+                _, _, _, label, group = heapq.heappop(heap)
+                _, _, i, seed, attempt = queues[group].pop()
+                jobs.append(self._issue(i, seed, attempt))
+                issued[(group, rung)] += 1
+                if queues[group]:
+                    head = queues[group][-1]
+                    heapq.heappush(
+                        heap, (issued[(group, rung)], head[0], head[1], label, group)
+                    )
+            if len(jobs) == k:
+                break
+        return jobs
+
+    def _allocation_priority(self, i: int) -> float:
+        """`priority(tie_seed, "allocation", group_label, rung, arm_key)` of arm `i` at its
+        current rung: one draw per arm and rung, independent of the other arms."""
+        st = self._states[i]
+        cached = self._alloc_priority.get((i, st.rung))
+        if cached is None:
+            cached = self._alloc_priority[(i, st.rung)] = priority(
+                self._config.tie_seed,
+                "allocation",
                 group_label(group_of(st.arm)),
+                st.rung,
                 self._key(i),
             )
-            for seed, attempt in self._pending(i):
-                pending.append(((*order, seed % RETRY_SEED_OFFSET), i, seed, attempt))
-        pending.sort(key=lambda p: p[0])
-        return [self._issue(i, seed, attempt) for _, i, seed, attempt in pending[:k]]
+        return cached
 
     # --- results, checkpoints, promotion -------------------------------------------------------
 
@@ -1265,8 +1394,8 @@ class Scheduler:
             raise ValueError(
                 f"{path} is a scheduler state of version {version!r}; this code reads "
                 f"version {_STATE_VERSION} only. An older state belongs to a finished sweep "
-                "and is not migrated: resume it with the code that wrote it, or start a new "
-                "state dir"
+                "(version 3 ran rung r on seeds 0 .. n-1, not 100 r + k) and is not migrated: "
+                "resume it with the code that wrote it, or start a new state dir"
             )
         self = cls.__new__(cls)
         self._configure(_config_from_json(state["config"], path), state_dir, arm_id_of)
@@ -1460,6 +1589,6 @@ def _result_from_json(row: object) -> tuple[RunResult, int]:
 
 
 def _base_seed(rung: int, slot: int) -> int:
-    """The seed of `slot` at `rung` before any retry (task 6 moves rung r to 100 r + slot)."""
-    del rung
-    return slot
+    """The seed of `slot` at `rung` before any retry: ``SEED_STRIDE * rung + slot`` (spec 4.4),
+    so every rung runs fresh seeds and every arm of a rung shares them."""
+    return SEED_STRIDE * rung + slot

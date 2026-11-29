@@ -349,10 +349,12 @@ def test_report_ranks_on_common_seed_count_after_budget_stop_mid_final_rung(
     s, final = _to_final_rung(tmp_path)
     v00 = _arm(TASK_A, "visited[p_task=0.0]/-")
     seeds = {_arm(TASK_A, "uniform/-"): 3, _arm(TASK_A, "point/-"): 4, v00: 5}
-    v00_auc = {0: 0.9, 1: 0.9, 2: 0.9, 3: 0.1, 4: 0.1}  # seeds 3 and 4 must not count
+    # slots 3 and 4 (seeds 203 and 204: the final rung runs 200 .. 204) must not count
+    v00_auc = {0: 0.9, 1: 0.9, 2: 0.9, 3: 0.1, 4: 0.1}
     for job in final:
-        if job.arm in seeds and job.seed < seeds[job.arm]:
-            auc = v00_auc[job.seed] if job.arm == v00 else AUC[job.arm.label()]
+        slot = job.seed - 200
+        if job.arm in seeds and slot < seeds[job.arm]:
+            auc = v00_auc[slot] if job.arm == v00 else AUC[job.arm.label()]
             s.report(_result(job, auc))
 
     report = _write(tmp_path, s)
@@ -363,7 +365,7 @@ def test_report_ranks_on_common_seed_count_after_budget_stop_mid_final_rung(
         for a in group_a["arms"]
     }
     assert (group_a["common_seeds"], group_a["insufficient_seeds"]) == (3, False)
-    # With all 5 seeds the IQM would be mean(0.1, 0.9, 0.9) = 0.633; on seeds 0-2 it is 0.9.
+    # With all 5 seeds the IQM would be mean(0.1, 0.9, 0.9) = 0.633; on seeds 200-202 it is 0.9.
     assert rows == {
         v00.label(): (5, 3, pytest.approx(0.9)),
         f"{TASK_A}/point/-": (4, 3, pytest.approx(0.3)),
