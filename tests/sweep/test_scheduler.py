@@ -1,10 +1,11 @@
-"""UCB successive-rung scheduler (spec section 7, controller rulings for Task 22).
+"""Successive-rung scheduler (spec section 7, controller rulings for Task 22; audit fixes spec 4).
 
 Hand-computed values are worked in the comments next to each assertion. Results are fed in
 through the public `next_jobs` / `report` loop; arm ids come from a deterministic fake
 (`_arm_id`), except in the cross-process test, which uses the real `spec_for(...).arm_id()`.
 """
 
+import copy
 import hashlib
 import json
 import math
@@ -15,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import weakref
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
@@ -42,7 +44,6 @@ from resetsweep.sweep.scheduler import (
     arm_key,
     group_of,
     spec_for,
-    ucb_bounds,
 )
 from resetsweep.train import RunResult
 
@@ -207,97 +208,13 @@ def test_expansion_arms_get_rung1_seeds(tmp_path: Path) -> None:
     assert {j.rung for j in jobs} == {1}
 
 
-# --- UCB ---------------------------------------------------------------------------------------
-
-
-def test_ucb_bounds_hand_computed_for_two_seeds() -> None:
-    # iqm([0.50, 0.52]) = 0.51; sample sd = 0.0141421; half-width = 2 * 0.0141421 / sqrt(2) = 0.02
-    lcb, ucb = ucb_bounds([0.50, 0.52], spread_sd=99.0, beta=2.0)
-
-    assert (lcb, ucb) == pytest.approx((0.49, 0.53))
-
-
-def test_ucb_bounds_use_spread_for_one_seed() -> None:
-    lcb, ucb = ucb_bounds([0.48], spread_sd=0.25, beta=2.0)
-
-    assert (lcb, ucb) == pytest.approx((-0.02, 0.98))
-
-
-def test_ucb_bounds_unbounded_without_results() -> None:
-    assert ucb_bounds([], spread_sd=0.25, beta=2.0) == (-math.inf, math.inf)
-
-
-def test_ucb_prefers_uncertain_arm_with_close_mean(tmp_path: Path) -> None:
-    s = _finish_rung0_small(tmp_path)
-    n_rung1 = sum(1 for st in s.states() if st.rung == 1)
-    rung1 = {UNIFORM_A.label(): 0.50, POINT_A.label(): 0.48, V00_A.label(): 0.10}
-    _step(s, n_rung1, _by_label(rung1))  # one seed each (dense arms score 0.0)
-    # Task A means [0.50, 0.48, 0.10]: uniform has the highest UCB (same spread for all).
-    (pick,) = _step(s, 1, lambda job: 0.52)
-    assert (pick.arm, pick.seed) == (UNIFORM_A, 1)
-
-    # uniform: [0.50, 0.52], sd 0.0141 floored to 0.05 -> UCB 0.51 + 2 * 0.05 / sqrt(2) = 0.581.
-    # point: n=1, sd = sample std of task means [0.51, 0.48, 0.10] = 0.22855,
-    #        UCB = 0.48 + 2 * 0.22855 = 0.937. V00_A: 0.10 + 0.457 = 0.557. Dense arms: 0.0.
-    (job,) = s.next_jobs(1)
-
-    assert job == Job(arm=POINT_A, seed=1, rung=1, step_budget=30)
-
-
-def test_lone_result_uses_unit_spread(tmp_path: Path) -> None:
-    s = _finish_rung0_two_groups(tmp_path)
-    # `dense` (named for its role before ruling C2a moved dense arms to the final rung): the
-    # only arm of its group with a result.
-    (dense,) = [
-        a
-        for a in arm_space("rung1_expand", survivors=[WALK_MAZE])
-        if a.label() == "maze[lanes=5]/walk[p_task=0.5]/rnd"
-    ]
-    jobs = {(j.arm, j.seed): j for j in s.next_jobs(1000)}
-    # Failures leave one pending retry each for point and `dense`.
-    s.report(_result(jobs[(POINT_A, 0)], 0.0, status="failed"))
-    s.report(_result(jobs[(POINT_A, 1)], 0.3))
-    s.report(_result(jobs[(UNIFORM_A, 0)], 0.3))
-    s.report(_result(jobs[(dense, 0)], 0.0, status="failed"))
-    s.report(_result(jobs[(dense, 1)], 0.2))
-    # point: task A means [0.3, 0.3] -> spread 0 -> UCB 0.3.
-    # dense: the only arm with a result on maze[lanes=5] -> sd 1.0 -> UCB 0.2 + 2.0 = 2.2.
-
-    assert s.next_jobs(1) == [Job(arm=dense, seed=1000, rung=1, step_budget=30)]
-
-
 # --- pruning -----------------------------------------------------------------------------------
-
-
-def test_prune_when_ucb_below_leader_lcb(tmp_path: Path) -> None:
-    s = _finish_rung0_small(tmp_path)
-    jobs = {(j.arm, j.seed): j for j in s.next_jobs(1000)}
-    # uniform [0.80, 0.82, 0.81]: sd 0.01 floored to 0.05, LCB = 0.81 - 2 * 0.05 / sqrt(3) = 0.7523.
-    for seed, auc in enumerate((0.80, 0.82, 0.81)):
-        s.report(_result(jobs[(UNIFORM_A, seed)], auc))
-    # V00_A [0.10, 0.11]: UCB = 0.105 + 2 * 0.05 / sqrt(2) = 0.176 < 0.7523.
-    for seed, auc in enumerate((0.10, 0.11)):
-        s.report(_result(jobs[(V00_A, seed)], auc))
-
-    assert (s.state(V00_A).rung, s.state(V00_A).status) == (1, "pruned")
-
-
-def test_no_prune_while_ucb_reaches_leader_lcb(tmp_path: Path) -> None:
-    s = _finish_rung0_small(tmp_path)
-    jobs = {(j.arm, j.seed): j for j in s.next_jobs(1000)}
-    for seed, auc in enumerate((0.80, 0.82, 0.81)):
-        s.report(_result(jobs[(UNIFORM_A, seed)], auc))
-    # V00_A [0.78, 0.80]: UCB = 0.79 + 2 * 0.05 / sqrt(2) = 0.861 >= 0.7523.
-    for seed, auc in enumerate((0.78, 0.80)):
-        s.report(_result(jobs[(V00_A, seed)], auc))
-
-    assert s.state(V00_A).status == "promoted"
 
 
 def test_uniform_and_point_never_pruned(tmp_path: Path) -> None:
     s = _finish_rung0_small(tmp_path)
     jobs = {(j.arm, j.seed): j for j in s.next_jobs(1000)}
-    # V00_A [0.9] x3 has LCB 0.9; uniform and point at 0.0 x3 have UCB 0.0.
+    # V00_A [0.9] x3 leads (lcb 0.737); uniform and point at 0.0 x3 (ucb 0.163) are protected.
     for arm, auc in ((V00_A, 0.9), (UNIFORM_A, 0.0), (POINT_A, 0.0)):
         for seed in range(3):
             s.report(_result(jobs[(arm, seed)], auc))
@@ -456,17 +373,23 @@ def _finish_rung0_maze(tmp_path: Path) -> tuple[Scheduler, list[Arm]]:
 
 
 def test_task_variant_is_pruned_only_within_its_group(tmp_path: Path) -> None:
+    # Rung 1 of maze holds uniform and visited[p_task=0.0] at 0.9 (lcb 0.669 on 2 seeds) and
+    # point at 0.0; maze[lanes=5] scores 0.1 throughout (ucb 0.331). Compared with maze's
+    # leader its visited arm would be pruned; within its own group every arm is equal.
     s, arms = _finish_rung0_maze(tmp_path)
     uniform, v00 = arms[0], arms[2]
-    jobs = {(j.arm, j.seed): j for j in s.next_jobs(1000)}
-    for seed, auc in enumerate((0.80, 0.82, 0.81)):  # maze leader LCB 0.7523
-        s.report(_result(jobs[(uniform, seed)], auc))
-    # maze[lanes=5] visited: UCB 0.176 < 0.7523, but it is in its own group, where it
-    # is the only arm with results.
-    for seed, auc in enumerate((0.10, 0.11)):
-        s.report(_result(jobs[(_variant(v00), seed)], auc))
-
-    assert s.state(_variant(v00)).status == "active"
+    for job in s.next_jobs(1000):
+        if job.arm.task_kw:
+            s.report(_result(job, 0.1))
+        else:
+            s.report(_result(job, 0.0 if job.arm == arms[1] else 0.9))
+    assert [d.group for d in s.decisions() if d.kind == "prune"] == []
+    assert {s.state(_variant(a)).status for a in (uniform, v00)} == {"active"}
+    assert {k for g, r, k in s.checkpoints() if g == ("maze", LANES5) and r == 1} == {
+        1,
+        2,
+        3,
+    }
 
 
 def test_task_variant_gets_its_own_anchors_to_the_final_rung(tmp_path: Path) -> None:
@@ -486,91 +409,24 @@ def test_variant_anchors_enter_at_rung1(tmp_path: Path) -> None:
     assert entry == {(1, "active")}
 
 
-def test_no_anchorless_groups_when_anchors_succeed(tmp_path: Path) -> None:
-    s = _new(tmp_path, SMALL_A)
-    for _ in range(10):
-        _step(s, 1000, lambda job: 0.5)
-
-    assert s.done()
-    assert s.anchorless_groups() == []
+# --- hardening: liveness, torn log, directory fsync -------------------------------------------
 
 
-def test_batch_counts_in_flight_jobs_as_observations(tmp_path: Path) -> None:
-    s = _finish_rung0_small(tmp_path)
-    n_rung1 = sum(1 for st in s.states() if st.rung == 1)
-    rung1 = {UNIFORM_A.label(): 0.50, POINT_A.label(): 0.48, V00_A.label(): 0.10}
-    _step(s, n_rung1, _by_label(rung1))  # one seed each (dense arms score 0.0)
-    # Task A spread = sample std of [0.50, 0.48, 0.10] = 0.22554; bonus 2 * 0.22554 / sqrt(n).
-    # Pick 1: uniform 0.951 > point 0.931 > V00_A 0.551 (dense arms 0.0).
-    # Pick 2: uniform now has 1 in flight, n = 2: 0.5 + 0.319 = 0.819 < point 0.931.
-    # Pick 3: point n = 2: 0.48 + 0.319 = 0.799 < uniform 0.819 > V00_A 0.551.
-
-    jobs = s.next_jobs(3)
-
-    assert [(j.arm, j.seed) for j in jobs] == [
-        (UNIFORM_A, 1),
-        (POINT_A, 1),
-        (UNIFORM_A, 2),
-    ]
-
-
-# --- hardening: sd floor, liveness, torn log, directory fsync -------------------------------
-
-
-def test_identical_seeds_do_not_prune_close_competitor(tmp_path: Path) -> None:
-    s = _finish_rung0_small(tmp_path)
-    jobs = {(j.arm, j.seed): j for j in s.next_jobs(1000)}
-    # uniform [0.5] x3: sd 0 floored to 0.05 -> LCB 0.5 - 2 * 0.05 / sqrt(3) = 0.4423.
-    for seed in range(3):
-        s.report(_result(jobs[(UNIFORM_A, seed)], 0.5))
-    # V00_A [0.46, 0.47]: UCB 0.465 + 2 * 0.05 / sqrt(2) = 0.536 >= 0.4423 (unfloored 0.475 < 0.5).
-    for seed, auc in enumerate((0.46, 0.47)):
-        s.report(_result(jobs[(V00_A, seed)], auc))
-
-    assert s.state(V00_A).status == "promoted"
-
-
-def test_identical_seeds_arm_not_pruned_by_close_competitor(tmp_path: Path) -> None:
-    s = _finish_rung0_small(tmp_path)
-    jobs = {(j.arm, j.seed): j for j in s.next_jobs(1000)}
-    # uniform [0.52, 0.53, 0.54]: sd 0.01 floored -> LCB 0.53 - 0.0577 = 0.4723.
-    for seed, auc in enumerate((0.52, 0.53, 0.54)):
-        s.report(_result(jobs[(UNIFORM_A, seed)], auc))
-    # V00_A [0.5, 0.5]: UCB 0.5 + 0.0707 = 0.571 >= 0.4723 (unfloored: 0.5 < 0.5185).
-    for seed in range(2):
-        s.report(_result(jobs[(V00_A, seed)], 0.5))
-
-    assert s.state(V00_A).status == "promoted"
-
-
-def test_ucb_bounds_apply_sd_floor() -> None:
-    lcb, ucb = ucb_bounds([0.5, 0.5], spread_sd=0.0, beta=2.0, sd_floor=0.05)
-
-    assert (lcb, ucb) == pytest.approx(
-        (0.5 - 0.1 / math.sqrt(2), 0.5 + 0.1 / math.sqrt(2))
-    )
-
-
-def test_is_live_false_once_arm_pruned_while_running(tmp_path: Path) -> None:
-    s = _finish_rung0_small(tmp_path)
-    jobs = {(j.arm, j.seed): j for j in s.next_jobs(1000)}
-    for seed, auc in enumerate((0.80, 0.82, 0.81)):
-        s.report(_result(jobs[(UNIFORM_A, seed)], auc))
-    for seed, auc in enumerate((0.10, 0.11)):
-        s.report(_result(jobs[(V00_A, seed)], auc))
-
-    assert s.is_live(jobs[(V00_A, 2)]) is False
-    assert s.is_live(jobs[(POINT_A, 0)]) is True
-
-
-def test_is_live_false_once_arm_failed_while_running(tmp_path: Path) -> None:
-    s = _finish_rung0_small(tmp_path)
-    jobs = {(j.arm, j.seed): j for j in s.next_jobs(1000)}
-    s.report(_result(jobs[(V00_A, 0)], 0.0, status="failed"))
-    (retry,) = [j for j in s.next_jobs(1000) if j.arm == V00_A]
-    s.report(_result(retry, 0.0, status="failed"))
-
-    assert s.is_live(jobs[(V00_A, 1)]) is False
+def test_is_live_false_once_arm_pruned_while_running() -> None:
+    # OTHER is pruned at maze's rung-1 checkpoint 2 while its slot-2 job is still running.
+    s = _rung1_many()
+    jobs = [j for j in s.next_jobs(10_000) if _maze_group(j) and j.rung == 1]
+    running = next(j for j in jobs if j.arm == OTHER and _slot(j) == 2)
+    for job in jobs:
+        if job.arm.method in PROTECTED_METHODS or _slot(job) in (0, 1):
+            s.report(
+                _result(
+                    job, 0.9 if job.arm == LEAD else 0.0 if job.arm == OTHER else 0.6
+                )
+            )
+    assert s.state(OTHER).status == "pruned"  # guard: the checkpoint pruned it
+    assert s.is_live(running) is False
+    assert s.is_live(next(j for j in jobs if j.arm == LEAD and _slot(j) == 2)) is True
 
 
 def test_is_live_false_for_job_from_an_earlier_rung(tmp_path: Path) -> None:
@@ -1097,16 +953,27 @@ def test_simulated_sweep_terminates_without_duplicates_and_with_full_final_seeds
 ) -> None:
     s, issued = _simulate(tmp_path, seed, reload_p=0.15, fail_p=0.1)
 
+    # Every final slot finished: ok, or out of attempts (an arm with ok seeds stays ranked on
+    # them, spec 4.5), and every final arm has an ok seed.
     final_seed_counts = {
-        len(_rung_aucs(s, st.arm, 2)) for st in s.states() if st.status == "final"
+        (
+            len(_rung_aucs(s, st.arm, 2)) + s.seed_failures(st.arm),
+            s.seed_failures(st.arm) < 5,
+        )
+        for st in s.states()
+        if st.status == "final"
     }
     stuck = [st.arm.label() for st in s.states() if st.status in ("active", "promoted")]
 
     assert max(issued.values()) == 1
-    assert final_seed_counts == {5}
+    assert final_seed_counts == {(5, True)}
     assert stuck == []
+    # A group of 8 arms at fail_p 0.1 can storm (spec 4.5): every group ends final or halted.
     groups = {group_of(st.arm) for st in s.states() if st.status == "final"}
-    assert len(groups) == 7
+    halted = set(s.halted_groups())
+    assert not groups & halted
+    assert groups | halted == {group_of(st.arm) for st in s.states()}
+    assert len(groups | halted) == 7
     assert ("maze", (("lanes", 5),)) in groups
 
 
@@ -1117,19 +984,22 @@ def test_rung_results_rejects_unknown_rung(tmp_path: Path) -> None:
         s.rung_results(UNIFORM_A, 3)
 
 
-def test_bounds_match_ucb_of_current_rung_results(tmp_path: Path) -> None:
+def test_bounds_are_the_pruning_interval_of_current_rung_results(
+    tmp_path: Path,
+) -> None:
     s = _finish_rung0_small(tmp_path)
     jobs = [j for j in s.next_jobs(1000) if j.arm == V00_A]
     for job, auc in zip(jobs, (0.6, 0.8, 0.7), strict=True):
         s.report(_result(job, auc))
 
-    lcb, ucb = s.bounds(V00_A)
+    bounds = s.bounds(V00_A)
+    assert bounds is not None
+    lcb, ucb = bounds
 
-    # IQM of [0.6, 0.7, 0.8] = 0.7 (3 runs keep all); sd = 0.1; half = 2 * 0.1 / sqrt(3)
-    assert (lcb, ucb) == (
-        pytest.approx(0.7 - 0.2 / math.sqrt(3)),
-        pytest.approx(0.7 + 0.2 / math.sqrt(3)),
-    )
+    # mean 0.7, s^2 = 0.01; sd^2 = (2 * 0.2^2 + 2 * 0.01) / (2 + 2) = 0.025; half =
+    # 2 * sqrt(0.025) / sqrt(3) = 0.18257 (spec 4.4: prior sd 0.20, prior dof 2, beta 2).
+    half = 2 * math.sqrt(0.025) / math.sqrt(3)
+    assert (lcb, ucb) == (pytest.approx(0.7 - half), pytest.approx(0.7 + half))
 
 
 def test_bounds_are_none_at_rung0(tmp_path: Path) -> None:
@@ -1177,7 +1047,7 @@ def test_promotion_into_final_rung_adds_inverted_and_dense_copies(
     assert {j.step_budget for j in jobs} == {90}
     assert Counter(j.arm for j in jobs) == {a: 5 for a in final}
     _ = [s.report(_result(j, 0.5)) for j in jobs]
-    assert s.anchorless_groups() == []
+    assert s.halted_groups() == []
     assert s.done()
 
 
@@ -1763,3 +1633,862 @@ def test_an_arm_cut_in_a_tie_draw_is_stopped_with_cut_tie_draw() -> None:
         "cut_tie_draw",
     )
     assert {by_label[x].stop_reason for x in d.stopped} == {"cut_tie_draw"}
+
+
+# --- pruning at checkpoints, failures by kind, the storm (spec 4.4, 4.5, 4.11; task 5) -------
+
+
+def _slot(job: Job) -> int:
+    """The job's seed slot: the same before and after task 6 moves rung r to 100 r + k."""
+    return job.seed % RETRY_SEED_OFFSET % 100
+
+
+def _maze_group(job: Job) -> bool:
+    return job.arm.task == "maze" and job.arm.task_kw == ()
+
+
+def _build_rung1_many() -> Scheduler:
+    """Every rung-0 arm of maze through an all-zero rung 0: maze is at rung 1 with 21
+    promoted arms (no_evidence, tie_seed 7) and their p_task variants, beside maze[lanes=5]."""
+    s = _new(None, _maze())
+    _step(s, 1000, _by_label({}))
+    s.promotions()
+    assert all(st.rung == 1 or st.status == "pruned" for st in s.states())
+    return s
+
+
+_RUNG1_MANY = _build_rung1_many()
+
+
+def _rung1_many() -> Scheduler:
+    return copy.deepcopy(_RUNG1_MANY)
+
+
+_MAZE_RUNG1 = sorted(
+    (
+        st.arm
+        for st in _RUNG1_MANY.states()
+        if st.rung == 1
+        and st.arm.task == "maze"
+        and st.arm.task_kw == ()
+        and st.arm.method not in PROTECTED_METHODS
+    ),
+    key=Arm.label,
+)
+LEAD, OTHER = _MAZE_RUNG1[0], _MAZE_RUNG1[1]
+WALK_P = _arm("pendulum_sparse", "walk[p_task=0.5]/rnd")
+UNIFORM_B = _arm(TASK_B, "uniform/-")
+POINT_B = _arm(TASK_B, "point/-")
+WALK_B = _arm(TASK_B, "walk[p_task=0.5]/rnd")
+# The acrobot arms of the storm tests that fail every attempt (pre-flight ruling F4: fixed, no
+# random draw): 3 of the 6 ordinary arms of _arms(TASK_A), so 3 of 8 halts.
+_STORM_FAILING = frozenset(
+    sorted(
+        (a for a in _arms(TASK_A) if a.method not in PROTECTED_METHODS), key=Arm.label
+    )[:3]
+)
+
+# Jobs issued to a scheduler by the helpers below, by (arm, seed); a job is outstanding while
+# its (arm, seed) has as many recorded results as the job's attempt number.
+_ISSUED: "weakref.WeakKeyDictionary[Scheduler, dict[tuple[Arm, int], Job]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _outstanding(
+    s: Scheduler, *, max_rung: int | None = None
+) -> dict[tuple[Arm, int], Job]:
+    """Issue every pending job (up to `max_rung`); the issued jobs not yet reported."""
+    pool = _ISSUED.setdefault(s, {})
+    for job in s.next_jobs(10_000, max_rung=max_rung):
+        pool[(job.arm, job.seed)] = job
+    return {
+        key: job
+        for key, job in pool.items()
+        if sum(r.seed == job.seed for r in s.rung_results(job.arm, job.rung))
+        == job.attempt
+    }
+
+
+def _job_of(s: Scheduler, arm: Arm, *, seed: int) -> Job | None:
+    return _outstanding(s).get((arm, seed))
+
+
+def _pending_seeds(s: Scheduler, arm: Arm) -> list[int]:
+    return sorted(seed for a, seed in _outstanding(s) if a == arm)
+
+
+def _seeds_issued(s: Scheduler, arm: Arm) -> set[int]:
+    _outstanding(s)
+    return {seed for a, seed in _ISSUED[s] if a == arm}
+
+
+def _arms_of(task: str, n_ordinary: int) -> list[Arm]:
+    """uniform, point and the first `n_ordinary` non-protected rung-0 arms of `task`."""
+    arms = [a for a in arm_space("rung0") if a.task == task]
+    ordinary = [a for a in arms if a.method not in PROTECTED_METHODS][:n_ordinary]
+    assert len(ordinary) == n_ordinary
+    return [a for a in arms if a.method in PROTECTED_METHODS] + ordinary
+
+
+def _report_until(
+    s: Scheduler,
+    outcome: Callable[[Job], RunResult | None],
+    *,
+    max_rung: int | None = None,
+) -> None:
+    """Report `outcome(job)` for every outstanding job it gives one for, until none is left."""
+    for _ in range(20):
+        todo = [
+            (job, r)
+            for job in _outstanding(s, max_rung=max_rung).values()
+            if (r := outcome(job)) is not None
+        ]
+        if not todo:
+            return
+        for _, r in todo:
+            s.report(r)
+    raise AssertionError("still reporting after 20 rounds")
+
+
+def _fail_every_attempt(s: Scheduler, arm: Arm, kind: str = "training") -> None:
+    _report_until(s, lambda job: _fail(job, kind) if job.arm == arm else None)
+
+
+def _fail_with_infra_only(s: Scheduler, arm: Arm) -> None:
+    _fail_every_attempt(s, arm, "timeout")
+
+
+def _ok_all_else(s: Scheduler) -> None:
+    """0.3 for every outstanding rung-0 job (the arms failed before have none left)."""
+    _report_until(s, lambda job: _result(job, 0.3), max_rung=0)
+
+
+def _finish_slot0(s: Scheduler, n_fail: int) -> None:
+    """Both rung-0 slots of the anchors and slot 0 of every ordinary arm; `n_fail` ordinary
+    arms (in label order) have a training failure on their first attempt there, 0.3 elsewhere."""
+    ordinary = sorted(
+        (st.arm for st in s.states() if st.arm.method not in PROTECTED_METHODS),
+        key=Arm.label,
+    )
+    failing = set(ordinary[:n_fail])
+
+    def outcome(job: Job) -> RunResult | None:
+        if job.arm.method in PROTECTED_METHODS:
+            return _result(job, 0.3)
+        if _slot(job) != 0:
+            return None
+        if job.arm in failing and job.seed < RETRY_SEED_OFFSET:
+            return _fail(job)
+        return _result(job, 0.3)
+
+    _report_until(s, outcome, max_rung=0)
+
+
+def _run_rung0(s: Scheduler, fail_on: dict[int, int]) -> None:
+    """Every rung-0 slot; on slot k the first attempt of `fail_on[k]` distinct ordinary arms
+    fails (training), each slot's failing arms taken in turn from the label order."""
+    ordinary = sorted(
+        (st.arm for st in s.states() if st.arm.method not in PROTECTED_METHODS),
+        key=Arm.label,
+    )
+    failing: dict[int, set[Arm]] = {}
+    start = 0
+    for slot, n in sorted(fail_on.items()):
+        failing[slot] = set(ordinary[start : start + n])
+        start += n
+    assert start <= len(ordinary)
+
+    def outcome(job: Job) -> RunResult:
+        if job.arm in failing.get(_slot(job), set()) and job.seed < RETRY_SEED_OFFSET:
+            return _fail(job)
+        return _result(job, 0.3)
+
+    _report_until(s, outcome, max_rung=0)
+
+
+def _run_until_quiet(
+    s: Scheduler, fail: Callable[[Job], bool], order_seed: int | None = None
+) -> None:
+    """Drive `s` to done: each batch reported in a permutation from `order_seed` if given;
+    a job for which `fail` holds is a training failure, every other one scores 0.3."""
+    rng = random.Random(order_seed)
+    for _ in range(100):
+        # Jobs other helpers issued and left running come back too, in one fixed order.
+        jobs = sorted(_outstanding(s).values(), key=lambda j: (j.arm.label(), j.seed))
+        if not jobs:
+            assert s.done()
+            return
+        if order_seed is not None:
+            rng.shuffle(jobs)
+        for job in jobs:
+            s.report(_fail(job) if fail(job) else _result(job, 0.3))
+    raise AssertionError("not quiet after 100 batches")
+
+
+def _run_seeds(s: Scheduler, aucs: dict[Arm, list[float]], rest: float = 0.6) -> None:
+    """Report maze's rung-1 anchors on every slot and every other live maze arm on slots
+    0 .. n-1 (n the length of the lists): the named arms' AUCs by slot, `rest` otherwise."""
+    n = max(len(v) for v in aucs.values())
+    for job in list(_outstanding(s).values()):
+        if not (_maze_group(job) and job.rung == 1):
+            continue
+        if job.arm.method in PROTECTED_METHODS:
+            s.report(_result(job, rest))
+        elif _slot(job) < n:
+            s.report(
+                _result(job, aucs[job.arm][_slot(job)] if job.arm in aucs else rest)
+            )
+
+
+def _run_rung(s: Scheduler, auc_of: AucOf) -> None:
+    """Report every outstanding rung-1 job (both maze groups) until none is left."""
+    _report_until(
+        s, lambda job: _result(job, auc_of(job)) if job.rung == 1 else None, max_rung=1
+    )
+
+
+def _rung1_jobs_in_order(s: Scheduler, auc_of: AucOf, order_seed: int) -> None:
+    """Every rung-1 job of maze (3 slots, anchors included), reported in a permutation drawn
+    from `random.Random(order_seed)`, without calling promotions()."""
+    jobs = [j for j in s.next_jobs(10_000) if _maze_group(j) and j.rung == 1]
+    assert len(jobs) == 3 * len(_MAZE_RUNG1) + 6
+    random.Random(order_seed).shuffle(jobs)
+    for job in jobs:
+        s.report(_result(job, auc_of(job)))
+
+
+def _halt_with_a_job_in_flight() -> tuple[Scheduler, Job]:
+    """acrobot (8 arms) halts at its first rung-0 checkpoint (3 of 8 fail every attempt) while
+    slot 1 of a non-failing ordinary arm is still running."""
+    s = _new(None, _arms(TASK_A))
+    held = next(
+        j
+        for j in _outstanding(s).values()
+        if j.arm.method not in PROTECTED_METHODS
+        and j.arm not in _STORM_FAILING
+        and _slot(j) == 1
+    )
+
+    def outcome(job: Job) -> RunResult | None:
+        if job == held:
+            return None
+        return _fail(job) if job.arm in _STORM_FAILING else _result(job, 0.3)
+
+    _report_until(s, outcome)
+    assert s.halted_groups() == [
+        (TASK_A, ())
+    ]  # guard: the halt happened, held in flight
+    return s, held
+
+
+def _four_ordinary_arms(s: Scheduler) -> list[Arm]:
+    return _MAZE_RUNG1[2:6]
+
+
+def _prune_by_domination(s: Scheduler, arms: list[Arm]) -> None:
+    """uniform leads maze at checkpoint 2 with (0.9, 0.9); `arms` score (0, 0) there and are
+    pruned, every other ordinary arm (0.9, 0.9)."""
+    _run_seeds(s, {a: [0.0, 0.0] for a in arms}, rest=0.9)
+    assert all(s.state(a).status == "pruned" for a in arms)  # guard: they were pruned
+
+
+def _fail_with_timeouts(s: Scheduler, arms: list[Arm]) -> None:
+    _report_until(
+        s, lambda job: _fail(job, "timeout") if job.arm in arms else None, max_rung=1
+    )
+
+
+def _arm_at_rung1_with(ok: list[float], failed_slots: int) -> tuple[Scheduler, Arm]:
+    """task A at rung 1 (_three_arms_at_rung1): WALK_A scores `ok` on its first slots and has
+    a training failure on every attempt of the `failed_slots` after them; the rest 0.5."""
+    s, (arm, _, _) = _three_arms_at_rung1()
+    assert len(ok) + failed_slots == s.config.seeds_per_rung[1]
+
+    def outcome(job: Job) -> RunResult | None:
+        if job.rung != 1:
+            return None
+        if job.arm == arm:
+            return _result(job, ok[_slot(job)]) if _slot(job) < len(ok) else _fail(job)
+        return _result(job, 0.5)
+
+    _report_until(s, outcome, max_rung=1)
+    return s, arm
+
+
+def test_one_lucky_seed_prunes_nobody() -> None:  # W2 section 3.2, ruling F3
+    # Anchors on every slot, every ordinary arm on slots 0-1: checkpoint 2 runs. One lucky
+    # arm at (0.9, 0.0): lcb 0.45 - 2 * 0.402 / sqrt(2) = -0.119; the (0, 0) arms reach
+    # ucb 0 + 2 * 0.163 / sqrt(2) = 0.231 > -0.119, so nobody is pruned.
+    s = _rung1_many()
+    jobs = [
+        j
+        for j in s.next_jobs(10_000)
+        if _maze_group(j) and (j.arm.method in PROTECTED_METHODS or _slot(j) in (0, 1))
+    ]
+    lucky = LEAD
+    for job in jobs:
+        s.report(_result(job, 0.9 if job.arm == lucky and _slot(job) == 0 else 0.0))
+    assert ("maze", (), 1, 2) in [(*g, r, k) for g, r, k in s.checkpoints()]  # guard
+    assert len({j.arm for j in jobs}) > 16
+    assert not any(st.status == "pruned" and st.rung == 1 for st in s.states())
+
+
+def test_rung0_is_decided_by_its_promotion_alone() -> None:  # spec 4.4
+    # V00_A at (0.9, 0.9) would dominate (0, 0) arms at rung 0 (lcb 0.669 > ucb 0.231), but
+    # rung 0 has no pruning: its checkpoints run the storm and failure checks only.
+    s = _new(None, SMALL_A)
+    _step(s, 100, _by_label({V00_A.label(): 0.9}))
+    assert {k for g, r, k in s.checkpoints() if r == 0} == {1, 2}  # guard: they ran
+    assert not any(d.kind == "prune" for d in s.decisions())
+    assert {s.state(a).status for a in (V02_A, V05_A)} == {"active"}
+
+
+def test_a_leader_that_regresses_never_pruned_on_one_seed() -> None:  # 0.3, then 0, 0
+    s = _rung1_many()
+    seen: Counter[Arm] = Counter()
+
+    def auc_of(job: Job) -> float:
+        seen[job.arm] += 1
+        return 0.3 if job.arm == LEAD and seen[LEAD] == 1 else 0.0
+
+    _run_rung(s, auc_of)
+    assert {k for g, r, k in s.checkpoints() if g == ("maze", ()) and r == 1} == {
+        1,
+        2,
+        3,
+    }
+    assert not any(d.kind == "prune" for d in s.decisions())
+
+
+def test_nothing_is_pruned_before_the_checkpoint() -> None:  # spec 4.4
+    s = _rung1_many()
+    jobs = [
+        j
+        for j in s.next_jobs(10_000)
+        if _maze_group(j) and (j.arm.method in PROTECTED_METHODS or _slot(j) in (0, 1))
+    ]
+    jobs.sort(
+        key=lambda j: j.arm.method not in PROTECTED_METHODS
+    )  # the last is not an anchor
+    for job in jobs[:-1]:
+        s.report(_result(job, 0.9 if job.arm == LEAD else 0.0))
+    assert not any(
+        d.kind == "prune" for d in s.decisions()
+    )  # one slot of one arm is out
+    s.report(_result(jobs[-1], 0.9 if jobs[-1].arm == LEAD else 0.0))
+    assert any(d.kind == "prune" for d in s.decisions())
+
+
+def _other_late(job: Job) -> float:
+    """OTHER is (0.0, 0.0, 0.9): dominated on slots 0-1, not once its slot 2 is in."""
+    if job.arm == OTHER:
+        return 0.9 if _slot(job) == 2 else 0.0
+    return 0.9 if job.arm == LEAD else 0.6
+
+
+def test_pruned_set_does_not_depend_on_arrival_order_within_a_rung() -> None:  # G1
+    pruned = set()
+    for order_seed in range(5):
+        s = _rung1_many()
+        _rung1_jobs_in_order(s, _other_late, order_seed)
+        pruned.add(
+            frozenset(
+                st.arm for st in s.states() if st.status == "pruned" and st.rung == 1
+            )
+        )
+    assert len(pruned) == 1 and OTHER in next(iter(pruned))
+
+
+@given(
+    st.randoms(use_true_random=False),
+    st.lists(st.floats(0.0, 1.0), min_size=64, max_size=64),
+)
+@settings(max_examples=25, deadline=None)
+def test_pruned_set_is_the_same_for_any_arrival_order(
+    rnd: random.Random, aucs: list[float]
+) -> None:  # G1, property form
+    table: dict[
+        tuple[Arm, int], float
+    ] = {}  # (arm, seed) -> AUC, fixed before any order
+
+    def pruned(
+        shuffle: bool,
+    ) -> tuple[set[Arm], list[tuple[str, int, tuple[str, ...]]]]:
+        s = _rung1_many()
+        jobs = s.next_jobs(10_000)
+        for j in sorted(jobs, key=lambda j: (j.arm.label(), j.seed)):
+            table.setdefault((j.arm, j.seed), aucs[len(table) % 64])
+        if shuffle:
+            rnd.shuffle(jobs)
+        for j in jobs:
+            s.report(_result(j, table[(j.arm, j.seed)]))
+        prunes = sorted(
+            (d.group, d.rung, d.stopped) for d in s.decisions() if d.kind == "prune"
+        )
+        return {st.arm for st in s.states() if st.status == "pruned"}, prunes
+
+    assert pruned(True) == pruned(False)
+
+
+def test_dominated_arm_is_pruned_with_two_seeds_each_and_logged() -> None:
+    # LEAD (0.9, 0.9): lcb 0.9 - 0.231 = 0.669; OTHER (0, 0): ucb 0.231; the rest at 0.6:
+    # ucb 0.831, not pruned.
+    s = _rung1_many()
+    _run_seeds(s, {LEAD: [0.9, 0.9], OTHER: [0.0, 0.0]})
+    assert (
+        s.state(OTHER).status == "pruned" and s.state(OTHER).stop_reason == "dominated"
+    )
+    (d,) = [d for d in s.decisions() if d.kind == "prune"]
+    assert (d.reason, d.leader, d.stopped) == (
+        "dominated",
+        LEAD.label(),
+        (OTHER.label(),),
+    )
+    other = next(c for c in d.candidates if c.arm == OTHER.label())
+    assert (other.n_ok, other.score, other.seed_failures) == (2, 0.0, 0)
+
+
+def _feed(s: Scheduler, stream: list[tuple[float, str]], k: int) -> None:
+    """k jobs per call; each job's outcome is the next item of `stream` (cycled): an ok result
+    with that AUC, or a timeout. Stops when rung 1 has no job left."""
+    n = 0
+    for _ in range(5000):
+        jobs = s.next_jobs(k, max_rung=1)
+        if not jobs:
+            return
+        for job in jobs:
+            auc, kind = stream[n % len(stream)]
+            n += 1
+            s.report(_result(job, auc) if kind == "ok" else _fail(job, kind))
+    raise AssertionError("rung 1 did not finish")
+
+
+@given(
+    st.lists(
+        st.tuples(st.floats(0.0, 1.0), st.sampled_from(["ok"] * 9 + ["timeout"])),
+        min_size=150,
+        max_size=150,
+    ),
+    st.integers(1, 9),
+)
+@settings(max_examples=30, deadline=None)
+def test_every_prune_had_the_minimum_seeds_on_both_sides(
+    stream: list[tuple[float, str]], k: int
+) -> None:
+    s = _rung1_many()
+    _feed(s, stream, k)
+    assert [c for c in s.checkpoints() if c[1] == 1]  # guard: rung-1 checkpoints ran
+    for d in s.decisions():
+        if d.kind == "prune":
+            n_ok = {c.arm: c.n_ok for c in d.candidates}
+            assert d.leader is not None
+            assert all(n_ok[a] >= 2 for a in d.stopped) and n_ok[d.leader] >= 2
+
+
+def test_training_failure_gets_one_retry_on_a_fresh_seed() -> None:
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A])
+    job = _job_of(s, WALK_A, seed=0)
+    assert job is not None
+    s.report(_fail(job))
+    retry = _job_of(s, WALK_A, seed=1000)
+    assert retry is not None
+    s.report(_fail(retry))
+    assert _seeds_issued(s, WALK_A) & {2000} == set()
+    assert _seeds_issued(s, WALK_A) == {0, 1, 1000}
+
+
+def test_non_finite_failure_is_not_retried() -> None:
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A])
+    job = _job_of(s, WALK_A, seed=0)
+    assert job is not None
+    s.report(_fail(job, "non_finite"))
+    assert _pending_seeds(s, WALK_A) == [1]
+    assert s.seed_failures(WALK_A) == 1
+
+
+def test_infrastructure_failure_is_reissued_twice_on_the_same_seed_and_is_not_evidence() -> (
+    None
+):  # ruling R-B
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A])
+    attempts = []
+    for _ in range(3):  # attempts 0, 1, 2 on seed 0
+        job = _job_of(s, WALK_A, seed=0)
+        assert job is not None
+        attempts.append(job.attempt)
+        s.report(_fail(job, "timeout"))
+    assert attempts == [0, 1, 2]
+    assert (
+        _pending_seeds(s, WALK_A) == [1] and s.halted_groups() == []
+    )  # out of attempts
+    assert s.seed_failures(WALK_A) == 1 and not any(
+        d.kind == "fail" for d in s.decisions()
+    )
+
+
+def test_an_infrastructure_reissue_keeps_the_seed_and_records_both_results(
+    tmp_path: Path,
+) -> None:  # ruling R-B
+    s = _new(tmp_path, [UNIFORM_A, POINT_A, WALK_A])
+    first = _job_of(s, WALK_A, seed=0)
+    assert first is not None
+    s.report(_fail(first, "timeout"))
+    again = _job_of(s, WALK_A, seed=0)
+    assert again is not None and again.attempt == 1
+    s.report(_result(again, 0.4))
+    rows = [
+        json.loads(x) for x in (tmp_path / "results.jsonl").read_text().splitlines()
+    ]
+    walk = [
+        (r["seed"], r["attempt"], r["status"])
+        for r in rows
+        if r["arm_id"] == _arm_id(WALK_A, BUDGETS[0])
+    ]
+    assert walk == [(0, 0, "failed"), (0, 1, "ok")]  # no ConflictingResultError
+    assert [r.seed for r in s.rung_results(WALK_A, 0) if r.status == "ok"] == [0]
+    loaded = Scheduler.load(tmp_path, arm_id_of=_arm_id)
+    assert loaded.state(WALK_A).results == s.state(WALK_A).results
+
+
+def test_a_training_failure_retry_moves_the_seed() -> (
+    None
+):  # ruling R-B, the other path
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A])
+    job = _job_of(s, WALK_A, seed=0)
+    assert job is not None
+    s.report(_fail(job))
+    assert 1000 in _pending_seeds(s, WALK_A) and 0 not in _pending_seeds(s, WALK_A)
+
+
+def test_retry_parity_between_a_protected_and_an_ordinary_arm() -> None:
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A])
+    for arm in (POINT_A, WALK_A):  # seed slot 0 fails twice, slot 1 is ok
+        for seed in (0, 1000):
+            job = _job_of(s, arm, seed=seed)
+            assert job is not None
+            s.report(_fail(job))
+        job = _job_of(s, arm, seed=1)
+        assert job is not None
+        s.report(_result(job, 0.2))
+    assert _seeds_issued(s, POINT_A) == _seeds_issued(s, WALK_A) == {0, 1, 1000}
+    assert s.state(POINT_A).status == s.state(WALK_A).status == "active"
+    assert s.seed_failures(POINT_A) == s.seed_failures(WALK_A) == 1
+
+
+def test_an_arm_out_of_attempts_on_one_slot_stays_live_while_another_runs() -> None:
+    # Spec 4.5: an arm fails only at the rung's last checkpoint, never on arrival.
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A])
+    for seed in (0, 1000):
+        job = _job_of(s, WALK_A, seed=seed)
+        assert job is not None
+        s.report(_fail(job))
+    running = _job_of(s, WALK_A, seed=1)
+    assert running is not None
+    assert s.state(WALK_A).status == "active" and s.is_live(running)
+
+
+def test_arm_with_a_failed_seed_and_ok_seeds_is_still_ranked() -> None:
+    s, arm = _arm_at_rung1_with(ok=[0.6, 0.6], failed_slots=1)
+    s.promotions()
+    d = next(d for d in s.decisions() if d.kind == "promotion" and d.rung == 1)
+    rec = next(c for c in d.candidates if c.arm == arm.label())
+    assert (rec.n_ok, rec.seed_failures, rec.score) == (2, 1, pytest.approx(0.6))
+    assert s.state(arm).status != "failed"
+
+
+def test_arm_with_no_ok_seed_fails_with_a_logged_reason() -> None:
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A, BALL_A, GEN_A])
+    _fail_every_attempt(s, WALK_A)
+    assert s.state(WALK_A).status == "active"  # not on arrival
+    _ok_all_else(s)
+    assert (s.state(WALK_A).status, s.state(WALK_A).stop_reason) == (
+        "failed",
+        "failure",
+    )
+    (d,) = [d for d in s.decisions() if d.kind == "fail"]
+    assert (d.reason, d.stopped, dict(d.causes)) == (
+        "failure",
+        (WALK_A.label(),),
+        {"training": 4},
+    )
+
+
+@pytest.mark.parametrize("order_seed", range(5))
+def test_failure_storm_halts_the_group_and_fails_no_arm(order_seed: int) -> None:
+    # Ruling F4: exactly 3 of acrobot's 6 ordinary arms fail every attempt; uniform never does.
+    s = _new(None, _arms(TASK_A) + _arms("pendulum_sparse"))
+    _run_until_quiet(
+        s, fail=lambda job: job.arm in _STORM_FAILING, order_seed=order_seed
+    )
+    acro = [st for st in s.states() if st.arm.task == TASK_A]
+    assert s.halted_groups() == [(TASK_A, ())]
+    assert all(st.status == "halted" and st.stop_reason == "halted" for st in acro)
+    (d,) = [d for d in s.decisions() if d.kind == "halt"]
+    assert (d.reason, d.group, d.rung, dict(d.causes)) == (
+        "halt",
+        TASK_A,
+        0,
+        {"training": 3},
+    )
+    assert d.stopped == tuple(sorted(st.arm.label() for st in acro))
+    assert not any(d.kind == "fail" for d in s.decisions())
+    assert not any(j.arm.task == TASK_A for j in s.next_jobs(1000))
+    assert any(st.rung >= 1 for st in s.states() if st.arm.task == "pendulum_sparse")
+
+
+def test_jobs_of_a_halted_group_are_not_live() -> None:
+    s, job = _halt_with_a_job_in_flight()
+    assert s.is_live(job) is False
+
+
+@pytest.mark.parametrize(
+    ("n_arms", "n_fail", "halts"),
+    [(7, 3, False), (8, 2, False), (8, 3, True), (20, 4, False), (20, 5, True)],
+)
+def test_storm_threshold(n_arms: int, n_fail: int, halts: bool) -> None:  # R-C, R-D
+    # n_arms arms in all (the two anchors included) finish slot 0; n_fail ordinary ones had a
+    # training failure there. Halt at max(3, ceil(0.25 n)) among at least 8: 3 of 8, 5 of 20.
+    s = _new(None, _arms_of("pendulum_sparse", n_ordinary=n_arms - 2))
+    _finish_slot0(s, n_fail=n_fail)
+    assert [c for c in s.checkpoints() if c[1:] == (0, 1)]  # guard: checkpoint 1 ran
+    assert (s.halted_groups() == [("pendulum_sparse", ())]) is halts
+
+
+def test_infrastructure_failures_do_not_make_a_storm() -> None:
+    # 8 arms, 3 of them time out on their first attempt on slot 0: not evidence (ruling R-B).
+    s = _new(None, _arms_of("pendulum_sparse", n_ordinary=6))
+    ordinary = sorted(
+        (st.arm for st in s.states() if st.arm.method not in PROTECTED_METHODS),
+        key=Arm.label,
+    )
+    failing = set(ordinary[:3])
+
+    def outcome(job: Job) -> RunResult | None:
+        if job.arm.method not in PROTECTED_METHODS and _slot(job) != 0:
+            return None
+        if job.arm in failing and job.attempt == 0:
+            return _fail(job, "timeout")
+        return _result(job, 0.3)
+
+    _report_until(s, outcome, max_rung=0)
+    assert [c for c in s.checkpoints() if c[1:] == (0, 1)]  # guard: checkpoint 1 ran
+    assert s.halted_groups() == []
+
+
+def test_failures_on_different_slots_do_not_add_up() -> None:  # ruling R-C: per slot
+    # 12 ordinary arms (14 in all); 2 fail on slot 0 and 2 others on slot 1: 2 per slot, below
+    # max(3, ceil(3.5)) = 4; 4 over the rung, which a cumulative count would halt on.
+    s = _new(None, _arms_of("pendulum_sparse", n_ordinary=12))
+    _run_rung0(s, fail_on={0: 2, 1: 2})
+    assert [
+        c for c in s.checkpoints() if c[1:] == (0, 2)
+    ]  # guard: both checkpoints ran
+    assert s.halted_groups() == []
+
+
+def test_one_arm_that_keeps_failing_is_not_a_storm() -> None:
+    s = _new(None, _arms("pendulum_sparse") + [WALK_P])
+    _fail_every_attempt(s, WALK_P)
+    _ok_all_else(s)
+    assert s.halted_groups() == [] and s.state(WALK_P).status == "failed"
+
+
+def test_an_anchor_slot_held_back_holds_back_the_prune() -> None:  # R10
+    s = _rung1_many()
+    uniform = next(
+        st.arm
+        for st in s.states()
+        if st.arm.method == "uniform" and st.arm.task == "maze" and st.arm.task_kw == ()
+    )
+    jobs = [j for j in s.next_jobs(10_000) if _maze_group(j) and j.rung == 1]
+    held = next(j for j in jobs if j.arm == uniform and _slot(j) == 2)
+    for job in jobs:
+        if job != held and (
+            job.arm.method in PROTECTED_METHODS or _slot(job) in (0, 1)
+        ):
+            s.report(_result(job, 0.9 if job.arm in (LEAD, uniform) else 0.0))
+    assert not any(d.kind == "prune" for d in s.decisions())  # uniform's slot 2 is out
+    s.report(_result(held, 0.9))
+    assert any(d.kind == "prune" and OTHER.label() in d.stopped for d in s.decisions())
+
+
+def test_quota_is_the_same_after_prunes_and_after_failures() -> None:
+    def quota(stop: Callable[[Scheduler, list[Arm]], None], status: str) -> int:
+        s = _rung1_many()
+        arms = _four_ordinary_arms(s)
+        stop(s, arms)
+        _run_rung(s, lambda job: 0.4)
+        s.promotions()
+        assert {s.state(a).status for a in arms} == {status}  # guard
+        return next(
+            d
+            for d in s.decisions()
+            if d.kind == "promotion" and d.rung == 1 and d.group == "maze"
+        ).quota
+
+    assert quota(_prune_by_domination, "pruned") == quota(_fail_with_timeouts, "failed")
+
+
+def test_anchor_with_no_ok_seed_halts_the_group() -> None:
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A, BALL_A])
+    _fail_every_attempt(s, UNIFORM_A)
+    _ok_all_else(s)
+    (d,) = [d for d in s.decisions() if d.kind == "halt"]
+    assert dict(d.causes) == {"anchor_failed": 1}
+    assert d.stopped == tuple(sorted(a.label() for a in (POINT_A, WALK_A, BALL_A)))
+    assert s.state(UNIFORM_A).status == "failed" and s.state(WALK_A).status == "halted"
+    assert s.halted_groups() == [(TASK_A, ())]
+
+
+def test_group_whose_ordinary_arms_all_fail_closes_without_a_crash() -> None:  # Focus 2
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A, UNIFORM_B, POINT_B, WALK_B])
+    _fail_with_infra_only(s, WALK_A)
+    _run_until_quiet(s, fail=lambda job: False)
+    assert s.state(WALK_A).status == "failed" and s.state(UNIFORM_A).status == "final"
+    assert s.done()
+
+
+def test_late_result_for_a_stopped_arm_changes_nothing() -> None:  # Review Focus 3
+    s, job = _halt_with_a_job_in_flight()
+    n = len(s.decisions())
+    before = [st.status for st in s.states()]
+    s.report(_result(job, 0.9))
+    assert [st.status for st in s.states()] == before and len(s.decisions()) == n
+    assert job.seed in {r.seed for r in s.state(job.arm).results}
+
+
+def test_every_stopped_arm_has_one_stop_reason_and_one_decision() -> (
+    None
+):  # G3, task 5 part
+    s = _new(
+        None, [UNIFORM_A, POINT_A, WALK_A, BALL_A, GEN_A] + _arms("pendulum_sparse")
+    )
+    _fail_every_attempt(s, WALK_A)
+    _run_until_quiet(s, fail=lambda job: False)
+    named = Counter(a for d in s.decisions() for a in d.stopped)
+    stopped = [st for st in s.states() if st.status not in LIVE]
+    assert stopped and all(st.stop_reason is not None for st in stopped)
+    assert named == Counter(st.arm.label() for st in stopped)
+
+
+def test_checkpoints_and_halts_survive_save_and_load(tmp_path: Path) -> None:
+    s = _new(tmp_path, _arms(TASK_A))
+    _report_until(
+        s, lambda job: _fail(job) if job.arm in _STORM_FAILING else _result(job, 0.3)
+    )
+    assert s.halted_groups() == [(TASK_A, ())]
+    loaded = Scheduler.load(tmp_path, arm_id_of=_arm_id)
+    assert (
+        loaded.checkpoints() == s.checkpoints()
+        and loaded.halted_groups() == s.halted_groups()
+    )
+    assert loaded.decisions() == s.decisions()
+
+
+# --- G1 through a rung-1 checkpoint that prunes (review of b24aed4, the interim order) -------
+
+
+def _arrive(jobs: list[Job], arrival: int | str | None, rng: random.Random) -> None:
+    """Reorder `jobs` in place: as issued (None), reversed, or shuffled by `rng`."""
+    if arrival == "reversed":
+        jobs.reverse()
+    elif arrival is not None:
+        rng.shuffle(jobs)
+
+
+def _g1_rung1_outcome(
+    *, order_seed: int | None, arrival: int | str | None
+) -> tuple[list[tuple[str, int, str, str | None]], list[Decision]]:
+    """maze through an all-zero rung 0 and all of rung 1, where the arm with the lowest
+    arm_key scores 0.9, the next (0, 0, 0.9) by slot and everyone else 0.6, then promotions().
+    Returns the statuses and the decisions (by arm_key, n_results dropped, sorted; the log's
+    order across groups follows arrival, which is not a decision). Reversed arrival brings
+    the (0, 0, 0.9) arm's 0.9 first, which saved it from the old per-result prune."""
+    arms = _maze()
+    if order_seed is not None:
+        random.Random(order_seed).shuffle(arms)
+    s = _new(None, arms)
+    rng = random.Random(arrival if isinstance(arrival, int) else 0)
+    jobs = s.next_jobs(10_000)
+    _arrive(jobs, arrival, rng)
+    for job in jobs:
+        s.report(_result(job, 0.0))
+    s.promotions()
+    rung1 = sorted(
+        (
+            st.arm
+            for st in s.states()
+            if st.rung == 1
+            and (st.arm.task, st.arm.task_kw) == ("maze", ())
+            and st.arm.method not in PROTECTED_METHODS
+        ),
+        key=arm_key,
+    )
+    lead, late = rung1[0], rung1[1]
+
+    def auc(job: Job) -> float:
+        if job.arm == late:
+            return 0.9 if _slot(job) == 2 else 0.0
+        return 0.9 if job.arm == lead else 0.6
+
+    jobs = [j for j in s.next_jobs(10_000) if j.rung == 1]
+    _arrive(jobs, arrival, rng)
+    for job in jobs:
+        s.report(_result(job, auc(job)))
+    s.promotions()
+    key_of = {st.arm.label(): arm_key(st.arm) for st in s.states()}
+
+    def keys(labels: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(sorted(key_of[x] for x in labels))
+
+    decisions = sorted(
+        (
+            replace(
+                d,
+                n_results=0,
+                candidates=tuple(
+                    sorted(
+                        (replace(c, arm=key_of[c.arm]) for c in d.candidates),
+                        key=lambda c: c.arm,
+                    )
+                ),
+                tied=keys(d.tied),
+                promoted=keys(d.promoted),
+                stopped=keys(d.stopped),
+                leader=None if d.leader is None else key_of[d.leader],
+            )
+            for d in s.decisions()
+        ),
+        key=lambda d: (d.group, d.rung, d.kind, d.stopped),
+    )
+    states = sorted(
+        (arm_key(st.arm), st.rung, st.status, st.stop_reason) for st in s.states()
+    )
+    return states, decisions
+
+
+@pytest.mark.parametrize(
+    ("order_seed", "arrival"),
+    [
+        (0, None),
+        (1, None),
+        (None, "reversed"),
+        (None, 100),
+        (None, 101),
+        (2, "reversed"),
+        (3, 102),
+    ],
+    ids=["arms0", "arms1", "reversed", "arrival100", "arrival101", "both_rev", "both"],
+)
+def test_no_rung1_decision_depends_on_arm_order_or_arrival_order(
+    order_seed: int | None, arrival: int | str | None
+) -> None:  # G1 at scheduler level, through a rung-1 checkpoint that prunes
+    base_states, base_decisions = _g1_rung1_outcome(order_seed=None, arrival=None)
+    # guard: an arm was pruned by domination at rung 1, and rung 1 was closed
+    assert any(
+        rung == 1 and reason == "dominated" for _, rung, _, reason in base_states
+    )
+    assert any(d.rung == 1 for d in base_decisions if d.kind == "promotion")
+    states, decisions = _g1_rung1_outcome(order_seed=order_seed, arrival=arrival)
+    assert states == base_states
+    assert decisions == base_decisions

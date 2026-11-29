@@ -25,6 +25,7 @@ from resetsweep.sweep.selection import (
     priority,
     select,
     shrunk_sd,
+    storm_halts,
 )
 
 
@@ -604,3 +605,43 @@ def test_audit_maze_case_lucky_leader_on_three_seeds_prunes_nothing():  # audit 
 def test_keys_with_no_seeds_are_an_error():
     with pytest.raises(ValueError, match="no seeds"):
         _dominated({"a": {}, "b": {}})
+
+
+# --- the storm rule (spec 4.5; rulings R-C, R-D, F13) ------------------------------------------
+
+_STORM = {"share": 0.25, "min_failures": 3, "min_results": 8}
+
+
+@pytest.mark.parametrize(
+    ("n", "n_failed", "halts"),
+    [
+        (7, 7, False),  # fewer than 8 arms with a result never halt
+        (8, 2, False),  # 25% of 8, but below the floor of 3
+        (8, 3, True),
+        (20, 4, False),  # ceil(0.25 * 20) = 5
+        (20, 5, True),
+        (62, 15, False),  # ceil(15.5) = 16
+        (62, 16, True),
+        (0, 0, False),
+    ],
+)
+def test_storm_halts_at_max_of_the_floor_and_the_share(n, n_failed, halts):
+    assert storm_halts(n, n_failed, **_STORM) is halts
+
+
+@pytest.mark.parametrize(
+    ("n", "n_failed", "kw"),
+    [
+        (8, 9, {}),  # more failures than arms
+        (-1, 0, {}),
+        (8, -1, {}),
+        (8, 3, {"share": 0.0}),
+        (8, 3, {"share": 1.5}),
+        (8, 3, {"min_failures": 0}),
+        (8, 3, {"min_results": 0}),
+        (8, True, {}),
+    ],
+)
+def test_storm_halts_rejects_bad_counts_and_settings(n, n_failed, kw):
+    with pytest.raises(ValueError):
+        storm_halts(n, n_failed, **{**_STORM, **kw})

@@ -40,6 +40,9 @@ Pruning (`dominated`, spec 4.4):
   an exact tie of two float priorities. So neither insertion order nor names pick the leader.
   An unprotected key is pruned when its upper bound is below the leader's lower bound.
   Protected keys can lead but are never pruned.
+
+The storm rule (`storm_halts`, spec 4.5) is here too, pure, so the scheduler and the pilot's
+learnability gate share one copy of it (pre-flight ruling F13).
 """
 
 import hashlib
@@ -47,6 +50,7 @@ import json
 import math
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Literal
 
 import numpy as np
@@ -367,3 +371,31 @@ def _result(
         uncovered_methods=uncovered_methods,
         uncovered_families=uncovered_families,
     )
+
+
+def storm_halts(
+    n: int, n_failed: int, *, share: float, min_failures: int, min_results: int
+) -> bool:
+    """The failure-storm rule (spec 4.5, rulings R-C and R-D), for one checkpoint level: of the
+    `n` arms with a result on the slot, `n_failed` had a training or non-finite failure there.
+    The group halts when `n >= min_results` and `n_failed >= max(min_failures, ceil(share n))`.
+    The one copy of the rule: the scheduler and the pilot's gate both call it (ruling F13)."""
+    for name, value in (
+        ("n", n),
+        ("n_failed", n_failed),
+        ("min_failures", min_failures),
+        ("min_results", min_results),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"{name} must be an int >= 0, got {value!r}")
+    if min_failures < 1 or min_results < 1:
+        raise ValueError(
+            f"min_failures and min_results must be >= 1, got {min_failures}, {min_results}"
+        )
+    if n_failed > n:
+        raise ValueError(f"n_failed {n_failed} is more than the n = {n} arms counted")
+    if not (math.isfinite(share) and 0.0 < share <= 1.0):
+        raise ValueError(f"share must be in (0, 1], got {share!r}")
+    # The share as the decimal it was written as: ceil(0.3 * 10) on floats is 4, not 3.
+    threshold = max(min_failures, math.ceil(Fraction(repr(share)) * n))
+    return n >= min_results and n_failed >= threshold

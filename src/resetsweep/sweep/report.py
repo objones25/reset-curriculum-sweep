@@ -19,17 +19,16 @@ Rules:
 - Per (group, arm): IQM of the k AUCs used, 95% percentile bootstrap CI (`stats.bootstrap_ci`,
   seed 0), ok seeds, seeds used, total seeds, seeds used whose final success is 0, the rung.
 - Normalisation per group: `uniform` -> 0, the best ranked arm -> 1 (`stats.normalise`).
-  A group is *anchorless* when the scheduler says so (`anchorless_groups()`) or when no
-  `uniform` arm is ranked in it; it is ranked by raw AUC within its task, with no normalised
-  column, and left out of the overall ranking. A group whose best arm is `uniform` itself (best
-  == uniform, nothing to scale by) is *unscaled* and also left out of the overall ranking.
+  A group whose `uniform` failed halts (scheduler, spec 4.5), so its arms are not ranked. A
+  group is *unscaled*, ranked by raw AUC within its task with no normalised column and left out
+  of the overall ranking, when its best arm is `uniform` itself (nothing to scale by) or when no
+  `uniform` row is ranked in it yet (a sweep stopped before uniform's results came in).
 - Overall: per arm configuration (the label without its task), the IQM over groups of its
   normalised score, with the number of groups it counts.
 - Unranked arms (pruned, failed, or stopped below the ranking rung) are listed separately with
   the rung they reached and their IQM there, never ranked. Arms that never ran are only counted.
 - Arm table (spec 5.6, per sweep): every arm with its status, current rung, mean (IQM of ok
-  AUCs at that rung), CI, and the scheduler's LCB/UCB there (`Scheduler.bounds`; empty at
-  rung 0, for stopped arms, and where the bound is infinite).
+  AUCs at that rung) and CI. No UCB bounds: the scheduler has none since task 5 (spec 4.4).
 
 W&B: `WandbReportSink` logs each table as a `wandb.Table` in one sweep-level run. Checked
 against the installed wandb 0.31.2 source: `wandb/sdk/data_types/table.py` `Table.__init__`
@@ -39,7 +38,6 @@ as in `resetsweep.metrics.WandbSink`.
 
 import json
 import logging
-import math
 import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -83,8 +81,6 @@ ARM_COLUMNS = [
     "mean_auc",
     "ci_low",
     "ci_high",
-    "lcb",
-    "ucb",
     "seeds_ok",
 ]
 MIN_COMMON_SEEDS = 2
@@ -101,10 +97,6 @@ class ReportSource(Protocol):
     def states(self) -> tuple[ArmState, ...]: ...
 
     def rung_results(self, arm: Arm, rung: int) -> list[RunResult]: ...
-
-    def anchorless_groups(self) -> list[GroupKey]: ...
-
-    def bounds(self, arm: Arm) -> tuple[float, float] | None: ...
 
 
 class ReportSink(Protocol):
@@ -289,10 +281,6 @@ def _arm_row(
     }
 
 
-def _finite_or_none(value: float) -> float | None:
-    return value if math.isfinite(value) else None
-
-
 def _arm_table_row(source: ReportSource, st: ArmState) -> dict[str, Any]:
     aucs = _ok_aucs(source.rung_results(st.arm, st.rung))
     mean = ci_lo = ci_hi = None
@@ -300,10 +288,6 @@ def _arm_table_row(source: ReportSource, st: ArmState) -> dict[str, Any]:
         arr = np.asarray(aucs, dtype=float)
         mean = iqm(arr)
         ci_lo, ci_hi = bootstrap_ci(arr, seed=0)
-    b = source.bounds(st.arm)
-    lcb, ucb = (
-        (None, None) if b is None else (_finite_or_none(b[0]), _finite_or_none(b[1]))
-    )
     return {
         "arm": st.arm.label(),
         "group": group_label(group_of(st.arm)),
@@ -312,17 +296,17 @@ def _arm_table_row(source: ReportSource, st: ArmState) -> dict[str, Any]:
         "mean_auc": mean,
         "ci_low": ci_lo,
         "ci_high": ci_hi,
-        "lcb": lcb,
-        "ucb": ucb,
         "seeds_ok": len(aucs),
     }
 
 
-def _normalise_group(rows: list[dict[str, Any]], anchored: bool) -> bool:
-    """Fill `normalised` in place; return whether the group has a scale."""
-    if not anchored:
+def _normalise_group(rows: list[dict[str, Any]]) -> bool:
+    """Fill `normalised` in place; return whether the group has a scale (a ranked `uniform`
+    row below the best)."""
+    anchors = [r["iqm_auc"] for r in rows if r["method"] == ANCHOR_METHOD]
+    if not anchors:
         return False
-    low = next(r["iqm_auc"] for r in rows if r["method"] == ANCHOR_METHOD)
+    (low,) = anchors
     high = max(r["iqm_auc"] for r in rows)
     if high <= low:
         return False
@@ -400,17 +384,10 @@ def build_report(
         common[group] = k
         by_group[group] = [_arm_row(st, results, rung, k) for st, results in members]
 
-    flagged = set(source.anchorless_groups())
     groups: list[dict[str, Any]] = []
     scores: dict[str, list[float]] = {}
-    anchorless: list[GroupKey] = []
     for group, rows in by_group.items():
-        anchored = group not in flagged and any(
-            r["method"] == ANCHOR_METHOD for r in rows
-        )
-        if not anchored:
-            anchorless.append(group)
-        scaled = _normalise_group(rows, anchored)
+        scaled = _normalise_group(rows)
         rows.sort(key=lambda r: (-r["iqm_auc"], r["label"]))
         if scaled:
             for r in rows:
@@ -418,14 +395,12 @@ def build_report(
         groups.append(
             {
                 **_group_json(group),
-                "anchored": anchored,
                 "scaled": scaled,
                 "common_seeds": common[group],
                 "insufficient_seeds": common[group] < MIN_COMMON_SEEDS,
                 "arms": rows,
             }
         )
-    anchorless += [g for g in flagged if g not in by_group and g not in anchorless]
     overall = sorted(
         (
             {"config": c, "iqm_normalised": iqm(np.asarray(v)), "n_tasks": len(v)}
@@ -444,7 +419,6 @@ def build_report(
         "step_budget": source.rung_budgets[rung],
         "groups": groups,
         "overall": overall,
-        "anchorless_groups": [_group_json(g) for g in anchorless],
         "unranked": unranked,
         "not_started": not_started,
         "arms": arms,
@@ -482,11 +456,9 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     for g in report["groups"]:
         name = group_label((g["task"], tuple(g["task_kw"].items())))
         notes = []
-        if not g["anchored"]:
-            notes.append("anchorless: ranked by raw AUC, not in the overall ranking")
-        elif not g["scaled"]:
+        if not g["scaled"]:
             notes.append(
-                "unscaled: uniform is the best arm, not in the overall ranking"
+                "unscaled: no uniform below the best arm, not in the overall ranking"
             )
         k = g["common_seeds"]
         if g["insufficient_seeds"]:

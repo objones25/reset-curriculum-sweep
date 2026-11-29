@@ -216,27 +216,39 @@ def test_report_counts_seeds_ending_at_zero(tmp_path: Path) -> None:
     assert (zeros[f"{TASK_A}/uniform/-"], zeros[f"{TASK_A}/point/-"]) == (5, 0)
 
 
-def test_report_anchorless_group_ranked_by_raw_auc_and_left_out_of_overall(
+def test_report_a_group_whose_uniform_failed_is_halted_not_ranked(
     tmp_path: Path,
 ) -> None:
+    # Spec 4.5: a uniform with no ok seed at the rung's last checkpoint halts its group
+    # (`anchor_failed`), so the report has no anchorless group to rank by raw AUC.
     uniform_a = _arm(TASK_A, "uniform/-")
     s = _finished(tmp_path, fails=lambda job: job.arm == uniform_a)
 
     report = _write(tmp_path, s)
 
-    group_a = next(g for g in report["groups"] if g["task"] == TASK_A)
-    assert group_a["anchored"] is False
-    assert [(a["label"], a["normalised"]) for a in group_a["arms"]] == [
-        (f"{TASK_A}/visited[p_task=0.0]/-", None),
-        (f"{TASK_A}/point/-", None),
-    ]
-    assert report["anchorless_groups"] == [{"task": TASK_A, "task_kw": {}}]
-    # point now only counts task B: 0.5
+    assert s.halted_groups() == [(TASK_A, ())]  # guard: the halt happened
+    assert TASK_A not in {g["task"] for g in report["groups"]}
+    unranked = {a["label"]: (a["status"], a["rung"]) for a in report["unranked"]}
+    assert unranked[f"{TASK_A}/uniform/-"] == ("failed", 0)
+    assert unranked[f"{TASK_A}/point/-"] == ("halted", 0)
     point = next(row for row in report["overall"] if row["config"] == "point/-")
-    assert (point["iqm_normalised"], point["n_tasks"]) == (pytest.approx(0.5), 1)
-    assert (f"{TASK_A}/uniform/-", "failed", 0) in [
-        (a["label"], a["status"], a["rung"]) for a in report["unranked"]
-    ]
+    assert point["n_tasks"] == 1  # task B only
+
+
+def test_report_group_without_a_ranked_uniform_is_unscaled(tmp_path: Path) -> None:
+    # A sweep stopped before uniform's rung-0 results came in: no uniform row to scale by.
+    uniform_a = _arm(TASK_A, "uniform/-")
+    s = Scheduler(arms=ARMS, config=CONFIG, state_dir=None, arm_id_of=_arm_id)
+    for job in s.next_jobs(1000):
+        if job.arm != uniform_a:
+            s.report(_result(job, AUC.get(job.arm.label(), DEFAULT_AUC)))
+
+    report = build_report(s, rank_rung=0)
+
+    group_a = next(g for g in report["groups"] if g["task"] == TASK_A)
+    assert f"{TASK_A}/uniform/-" not in {a["label"] for a in group_a["arms"]}
+    assert group_a["scaled"] is False
+    assert {a["normalised"] for a in group_a["arms"]} == {None}
 
 
 def test_report_rank_rung_zero_ranks_rung0_survivors(tmp_path: Path) -> None:
@@ -289,7 +301,7 @@ def test_report_group_where_uniform_is_best_has_no_scale(tmp_path: Path) -> None
     dense = next(g for g in report["groups"] if g["task"] == "pendulum_dense")
 
     # every arm on pendulum_dense scored DEFAULT_AUC: best == uniform, nothing to divide by
-    assert (dense["anchored"], dense["scaled"]) == (True, False)
+    assert dense["scaled"] is False
     assert {a["normalised"] for a in dense["arms"]} == {None}
 
 
@@ -375,7 +387,7 @@ def test_report_flags_group_with_fewer_than_two_common_seeds(tmp_path: Path) -> 
     assert "insufficient seeds: ranked on 1 seed per arm" in md
 
 
-def test_report_arm_table_has_mean_ci_bounds_rung_and_status(tmp_path: Path) -> None:
+def test_report_arm_table_has_mean_ci_rung_and_status(tmp_path: Path) -> None:
     sink = RecordingSink()
 
     report = write_report(
@@ -394,23 +406,15 @@ def test_report_arm_table_has_mean_ci_bounds_rung_and_status(tmp_path: Path) -> 
         "mean_auc",
         "ci_low",
         "ci_high",
-        "lcb",
-        "ucb",
         "seeds_ok",
     ]
-    # 5 seeds at 0.9: sd 0 floored at 0.05, half = 2 * 0.05 / sqrt(5)
-    assert (v00["status"], v00["rung"], v00["mean_auc"]) == (
+    assert (v00["status"], v00["rung"], v00["mean_auc"], v00["seeds_ok"]) == (
         "final",
         2,
         pytest.approx(0.9),
+        5,
     )
-    assert v00["ucb"] == pytest.approx(0.9 + 0.1 / math.sqrt(5))
-    assert (pruned["status"], pruned["rung"], pruned["lcb"], pruned["ucb"]) == (
-        "pruned",
-        0,
-        None,
-        None,
-    )
+    assert (pruned["status"], pruned["rung"], pruned["seeds_ok"]) == ("pruned", 0, 2)
     assert len(report["arms"]) == len(rows)
 
 

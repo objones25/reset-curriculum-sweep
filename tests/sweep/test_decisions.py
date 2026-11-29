@@ -1,6 +1,7 @@
 """The decision record and its JSON codec (spec 4.8)."""
 
 import json
+import math
 from typing import Any
 
 import pytest
@@ -108,4 +109,14 @@ def test_from_json_refuses_a_field_of_the_wrong_type(
     row = {**decision_to_json(FULL), field: value}
 
     with pytest.raises(error, match=field):
+        decision_from_json(row)
+
+
+@pytest.mark.parametrize("score", [math.nan, math.inf, -math.inf])
+def test_from_json_refuses_a_non_finite_candidate_score(score: float) -> None:
+    # json.loads reads NaN and Infinity, so a hand-edited or foreign state can hold them.
+    row = decision_to_json(FULL)
+    row["candidates"][0]["score"] = score
+
+    with pytest.raises(ValueError, match="score must be finite"):
         decision_from_json(row)

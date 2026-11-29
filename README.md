@@ -8,9 +8,10 @@ A sweep of reset-curriculum methods for GPU MuJoCo PPO, run on one RunPod pod un
   `src/resetsweep/tasks/`, the methods in `src/resetsweep/methods/`, the scores in
   `src/resetsweep/scores/`, and the allowed combinations in `src/resetsweep/sweep/arms.py`.
 - **Training.** MuJoCo Warp (`mujoco-warp`) for batched GPU simulation, and a PyTorch PPO learner.
-- **Scheduling.** A UCB successive-rung scheduler (`src/resetsweep/sweep/scheduler.py`). Rung 0
-  runs every arm once on a short step budget. Promising arms are promoted to rungs with 3x and 9x
-  the steps, and arms that cannot win are pruned. Rung sizes are set from calibration
+- **Scheduling.** A successive-rung scheduler (`src/resetsweep/sweep/scheduler.py`). Rung 0
+  runs every arm on a short step budget. Promising arms are promoted to rungs with 3x and 9x
+  the steps; above rung 0, arms that are clearly beaten on at least 2 common seeds are pruned
+  at seed-level checkpoints, and a group with a failure storm or a failed `uniform` halts. Rung sizes are set from calibration
   measurements and the remaining budget, not hard-coded: the whole expected ladder (rung 0, the
   promoted arms and their expansions, with 1, 3 and 5 seeds) is sized to cost 90% of what
   calibration leaves, each job weighted by its measured calibration-probe slowdown. Task variants and other `p_task` values join at rung 1; `inverted(x)`
@@ -137,7 +138,7 @@ and the volume delete command.
   done, arms by status, current rung per group) and, at the end, the arm table and ranking.
 - **Network volume**, mounted at `/workspace`:
   - `/workspace/sweep/` for a full sweep, `/workspace/sweep-smoke/` for a smoke run
-  - `report.md` and `report.json`: arm table (mean, CI, LCB/UCB, rung, status) and final ranking.
+  - `report.md` and `report.json`: arm table (mean, CI, rung, status) and final ranking.
     If the final rung was not reached, the ranking is marked "provisional: ranked at rung k".
     To rebuild both from the saved state (no W&B, while no `sweep-run` uses the dir):
     `uv run sweep-report --state-dir /workspace/sweep`

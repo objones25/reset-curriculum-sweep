@@ -1021,13 +1021,6 @@ class _Source:
         (st,) = [s for s in self._states if s.arm == arm]
         return [r for r in st.results if r.arm_id == _arm_id(arm, rung)]
 
-    def anchorless_groups(self) -> list[GroupKey]:
-        return []
-
-    def bounds(self, arm: Arm) -> tuple[float, float] | None:
-        del arm
-        return None
-
 
 def _arm(
     task: str,
@@ -1176,8 +1169,9 @@ def test_cross_check_matches_build_report_at_the_final_round():
     by_group = {g["task"]: g for g in report["groups"]}
     assert [len(g["arms"]) for g in by_group.values()] == [4, 2, 2]
     assert by_group["maze"]["common_seeds"] == 3
-    assert (by_group["maze"]["anchored"], by_group["maze"]["scaled"]) == (True, True)
-    assert by_group["maze_trap"]["anchored"] is False
+    assert by_group["maze"]["scaled"] is True
+    assert by_group["maze_trap"]["scaled"] is False  # no uniform row: not scaled
+    assert "uniform" not in {a["method"] for a in by_group["maze_trap"]["arms"]}
     assert by_group["arm_sparse"]["scaled"] is False
     board = {r["arm"]: r for r in rows}
     assert board["maze/visited/-"]["aucs_k"] == [0.6, 0.7, 0.5]  # seeds 0, 2, 3

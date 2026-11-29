@@ -54,7 +54,7 @@ Live per-sweep metrics (spec 5.6) go to `state_dir/sweep_metrics.jsonl` and the 
 run every `HEARTBEAT_S` and when the loop stops. A W&B failure, at start or mid-run, is logged,
 counted in `sink_errors` (in the JSONL) and never stops the sweep (`GuardedSweepSink`). Metrics: spend, projected spend (spend + the pod time owed to jobs in flight), jobs
 running and done, arms by status, and the current rung per group. The report adds the arm
-table (mean, CI, LCB/UCB, rung, status) and the final ranking to the same run.
+table (mean, CI, rung, status) and the final ranking to the same run.
 
 `SWEEP_SMOKE=1`: calibrate the pendulum family only (plus the arm-family probes:
 `visited` and `buffer_scored` on arm_sparse), then run only `uniform` and `visited` (p_task 0.5)

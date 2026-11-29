@@ -6,10 +6,9 @@ Pure functions over `RunRecord`s and plain rows; no I/O. Rules (design spec sect
 - Only ``kind == "sweep"`` runs count. Rounds are never mixed: every number comes from the runs
   of one arm at one round (one step budget).
 - The final-round leaderboard follows `sweep.report.build_report` in membership, the common
-  seed count k, the order and the normalisation, so `cross_check` can compare the two. One
-  difference: the report also treats a group as anchorless when the scheduler flags it
-  (`anchorless_groups()`), which the runs alone cannot show. At the final round a flagged
-  group has no ranked `uniform` either, so the two agree.
+  seed count k, the order and the normalisation, so `cross_check` can compare the two. A
+  group with no ranked `uniform` is anchorless here and unscaled in the report: neither
+  normalises it.
 - Rounds 0 and 1 are descriptive: every arm with an ok seed is listed whatever its status,
   scored on its own ok seeds, and compared with `uniform` pairwise (see `leaderboards`).
 - Verdicts: an exact two-sided permutation test on the difference of means of the arm's and

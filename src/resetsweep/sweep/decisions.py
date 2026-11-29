@@ -15,10 +15,12 @@ never disagree with them.
 - **The codec is strict.** `decision_from_json` refuses a row with missing or extra fields, a
   kind or reason outside its literal (ValueError), a row or candidate record that is not an
   object, or a field of the wrong JSON type (TypeError: strings, lists of strings, and
-  non-negative ints that are not bools), so a row of another version is never misread.
+  non-negative ints that are not bools), and a non-finite candidate score (ValueError), so a
+  row of another version is never misread.
 """
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Literal, get_args
@@ -97,6 +99,9 @@ def decision_from_json(row: object) -> Decision:
             raise TypeError(
                 f"candidate record score must be a number or null, got {score!r}"
             )
+        # json.loads reads NaN and Infinity
+        if isinstance(score, float) and not math.isfinite(score):
+            raise ValueError(f"candidate record score must be finite, got {score!r}")
         candidates.append(
             CandidateRecord(
                 arm=_str(rec, "arm"),
