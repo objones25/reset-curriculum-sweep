@@ -28,6 +28,7 @@ Expansion stages (spec 5.4, binding over the plan's Task 20 text; final-review r
 - The smoke test (tests/test_smoke.py) covers 32 envs on CPU only, not the sweep's sizes.
 """
 
+import functools
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, get_args
@@ -182,6 +183,15 @@ def _p_tasks(method: str) -> tuple[float | None, ...]:
 
 
 def _rung0_arms_for(task: str) -> list[Arm]:
+    return list(_rung0_arms_cached(task))
+
+
+@functools.cache
+def _rung0_arms_cached(task: str) -> tuple[Arm, ...]:
+    """Cached because the ladder projection asks for the same task's arms thousands of times
+    (about 3 s per `project_ladder` call uncached). Safe: arms are frozen, and the plans and
+    METHODS are fixed once the registry is loaded (an incomplete one raises, and an exception
+    is not cached)."""
     plans = _score_plans()
     _check_plans_cover_methods(plans)
     arms: list[Arm] = []
@@ -190,7 +200,7 @@ def _rung0_arms_for(task: str) -> list[Arm]:
             for p_task in _p_tasks(method):
                 p_kw: Kw = () if p_task is None else (("p_task", p_task),)
                 arms.append(Arm(task, (), method, p_kw + method_kw, score, score_kw))
-    return arms
+    return tuple(arms)
 
 
 # --- rung 1 ------------------------------------------------------------------------------------
@@ -238,6 +248,12 @@ def _controls_for(task: str, task_kw: Kw) -> list[Arm]:
     ]
 
 
+@functools.cache
+def _rung0_set() -> frozenset[Arm]:
+    """`arm_space("rung0")` as a set, built once: the expansions check against it per call."""
+    return frozenset(arm_space("rung0"))
+
+
 def arm_space(stage: Stage, *, survivors: Sequence[Arm] = ()) -> list[Arm]:
     """Arms for `stage` (see the module docstring). `rung0`: every compatible method x score
     on the sparse tasks. `rung1_expand`: what rung-0 survivors add at rung 1. `final_expand`:
@@ -262,5 +278,5 @@ def arm_space(stage: Stage, *, survivors: Sequence[Arm] = ()) -> list[Arm]:
         raise ValueError(
             f"unknown stage {stage!r}; expected 'rung0', 'rung1_expand' or 'final_expand'"
         )
-    already_run = set(arm_space("rung0")) | set(survivors)
+    already_run = _rung0_set() | set(survivors)
     return [a for a in _unique(controls + added) if a not in already_run]
