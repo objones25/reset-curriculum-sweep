@@ -18,8 +18,11 @@ SHARE_TOLERANCE = 0.02
 REST_IC_ID = 7
 
 
-def _rest_draw(ctx: MethodContext) -> Callable[[int], tuple[StartStates, torch.Tensor]]:
-    def draw(n: int) -> tuple[StartStates, torch.Tensor]:
+def _rest_draw(
+    ctx: MethodContext,
+) -> Callable[[torch.Tensor], tuple[StartStates, torch.Tensor]]:
+    def draw(env_ids: torch.Tensor) -> tuple[StartStates, torch.Tensor]:
+        n = env_ids.numel()
         states = StartStates(
             torch.full((n, 1), 1.5), torch.zeros(n, 1), torch.zeros(n, 0)
         )
@@ -131,8 +134,43 @@ def test_diagnostics_have_required_keys(make_ctx: MakeCtx, cls: type) -> None:
 # --- the reset ledger (spec section 6, resets by source) --------------------------------------
 
 
-def _pool_draw(ctx: MethodContext) -> Callable[[int], tuple[StartStates, torch.Tensor]]:
+def _pool_draw(
+    ctx: MethodContext,
+) -> Callable[[torch.Tensor], tuple[StartStates, torch.Tensor]]:
     return _rest_draw(ctx)
+
+
+def test_the_draw_is_given_the_env_ids_it_serves(make_ctx: MakeCtx) -> None:
+    ctx = make_ctx(p_task=0.5, num_envs=64)
+    served: list[torch.Tensor] = []
+
+    def draw(env_ids: torch.Tensor) -> tuple[StartStates, torch.Tensor]:
+        served.append(env_ids.clone())
+        return _rest_draw(ctx)(env_ids)
+
+    env_ids = torch.arange(64).flip(0)  # not in row order, so rows and ids differ
+    _, ic_ids = mix_task_start(ctx, env_ids, draw)
+
+    (got,) = served
+    assert got.tolist() == env_ids[ic_ids == REST_IC_ID].tolist()
+
+
+def test_a_draw_that_falls_back_moves_its_envs_to_fallback(
+    make_ctx: MakeCtx, make_outcomes: MakeOutcomes
+) -> None:
+    # Task 18's draw calls `ctx.resets.fell_back(env_ids)` for the rows it cannot serve.
+    ctx = make_ctx(p_task=0.0, num_envs=4)
+
+    def draw(env_ids: torch.Tensor) -> tuple[StartStates, torch.Tensor]:
+        ctx.resets.fell_back(env_ids[:2])
+        return _rest_draw(ctx)(env_ids)
+
+    mix_task_start(ctx, torch.arange(4), draw)
+    ctx.resets.settle(make_outcomes(env_ids=[0, 1, 2, 3], success=[True] * 4))
+    out = ctx.resets.take()
+
+    assert (out["resets/pool"], out["resets/fallback"]) == (2, 2)
+    assert (out["episodes/pool_n"], out["episodes/task_n"]) == (2, 2)
 
 
 def test_the_context_carries_a_ledger(make_ctx: MakeCtx) -> None:

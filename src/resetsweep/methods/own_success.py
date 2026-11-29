@@ -197,7 +197,9 @@ class OwnSuccess(MethodBase):
                 (n,), TASK_START_IC_ID, dtype=torch.long, device=self.ctx.device
             )
         else:
-            states, ids = mix_task_start(self.ctx, env_ids, self._draw)
+            states, ids = mix_task_start(
+                self.ctx, env_ids, lambda ids: self._draw(ids.numel())
+            )
         self._versions.start(env_ids, ids)
         return states, ids
 

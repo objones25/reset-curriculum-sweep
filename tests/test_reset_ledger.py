@@ -94,27 +94,68 @@ def test_an_episode_is_settled_by_the_source_it_started_from(
     assert (out["resets/pool"], out["resets/task"]) == (1, 1)
 
 
-def test_pool_fallback_moves_counts() -> None:
+def test_fell_back_moves_counts() -> None:
     led = ResetLedger(5, "cpu")
     led.note(torch.arange(5), POOL)
-    led.pool_fell_back(2)
+    led.fell_back(torch.tensor([1, 3]))
 
     out = led.take()
 
     assert (out["resets/pool"], out["resets/fallback"]) == (3, 2)
 
 
-def test_pool_fell_back_more_than_the_pool_is_an_error() -> None:
-    led = ResetLedger(5, "cpu")
-    led.note(torch.arange(5), torch.tensor([0, 0, 1, 1, 2]))
+def test_fallen_back_envs_settle_as_task_side_episodes(
+    make_outcomes: MakeOutcomes,
+) -> None:
+    # The reviewer's repro: 4 pool notes, all 4 fell back, 4 successes.
+    led = ResetLedger(4, "cpu")
+    led.note(torch.arange(4), POOL)
+    led.fell_back(torch.arange(4))
+    led.settle(make_outcomes(env_ids=[0, 1, 2, 3], success=[True] * 4))
 
-    with pytest.raises(ValueError, match="3 of 2 pool resets"):
-        led.pool_fell_back(3)
+    out = led.take()
+
+    assert (out["episodes/pool_n"], out["resets/fallback"], out["resets/pool"]) == (
+        0,
+        4,
+        0,
+    )
+    assert (out["episodes/task_n"], out["episodes/task_success"]) == (4, 1.0)
+    assert math.isnan(led.pool_success_share())
 
 
-def test_pool_fell_back_rejects_a_negative_count() -> None:
-    with pytest.raises(ValueError, match="-1"):
-        ResetLedger(2, "cpu").pool_fell_back(-1)
+def test_only_the_fallen_back_envs_leave_the_pool(make_outcomes: MakeOutcomes) -> None:
+    led = ResetLedger(4, "cpu")
+    led.note(torch.arange(4), POOL)
+    led.fell_back(torch.tensor([2]))
+    led.settle(make_outcomes(env_ids=[0, 1, 2, 3], success=[True, False, True, True]))
+
+    out = led.take()
+
+    assert (out["episodes/pool_n"], out["episodes/pool_success"]) == (3, 2 / 3)
+    assert (out["episodes/task_n"], out["episodes/task_success"]) == (1, 1.0)
+
+
+@pytest.mark.parametrize("source", [TASK, FALLBACK])
+def test_falling_back_an_env_not_started_from_the_pool_fails_the_window(
+    source: int,
+) -> None:
+    led = ResetLedger(3, "cpu")
+    led.note(torch.arange(3), torch.tensor([POOL, source, POOL]))
+    led.fell_back(torch.tensor([0, 1]))
+
+    with pytest.raises(
+        ResetLedgerError, match="1 fallbacks of envs not started from the pool"
+    ):
+        led.take()
+
+
+def test_falling_back_an_env_never_noted_fails_the_window() -> None:
+    led = ResetLedger(2, "cpu")
+    led.fell_back(torch.tensor([0]))
+
+    with pytest.raises(ResetLedgerError, match="not started from the pool"):
+        led.take()
 
 
 @pytest.mark.parametrize("code", [-1, 3])
@@ -248,8 +289,8 @@ def test_ledger_matches_a_brute_force_reference(
     num_envs: int, steps: int, seed: int
 ) -> None:
     """Random reset patterns as `VecEnv` produces them: every env starts once, then on each
-    step a random subset finishes (settled before it restarts from a random source), with a
-    random `take` between steps. Each window's counts equal the reference's, and its three
+    step a random subset finishes (settled before it restarts from a random source, some
+    pool rows then falling back), with a random `take` between steps. Each window's counts equal the reference's, and its three
     reset counts sum to the resets in it."""
     rng = random.Random(seed)
     led = ResetLedger(num_envs, "cpu")
@@ -260,6 +301,15 @@ def test_ledger_matches_a_brute_force_reference(
     def note(envs: list[int]) -> None:
         codes = [rng.randrange(3) for _ in envs]
         led.note(torch.tensor(envs), torch.tensor(codes))
+        # Some pool rows are not served by the draw and fall back (as `fell_back` is told).
+        fell = [
+            e
+            for e, c in zip(envs, codes, strict=True)
+            if c == POOL and rng.random() < 0.3
+        ]
+        if fell:
+            led.fell_back(torch.tensor(fell))
+        codes = [FALLBACK if e in fell else c for e, c in zip(envs, codes, strict=True)]
         led.close_reset(torch.tensor(envs))
         window.append(("note", envs, codes, [], []))
 

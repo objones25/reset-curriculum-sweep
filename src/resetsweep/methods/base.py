@@ -39,7 +39,11 @@ P_TASK_DEFAULT = 0.5
 P_TASK_SWEEP = (0.0, 0.2, 0.5, 0.8, 1.0)
 TASK_START_IC_ID = -1
 
-DrawFn = Callable[[int], tuple[StartStates, Tensor]]
+DrawFn = Callable[[Tensor], tuple[StartStates, Tensor]]
+"""A pool draw for the rows `mix_task_start` sends to the pool: given those rows' env ids
+(`k` of them, already noted POOL), it returns `k` states and their `k` ic ids. A draw that
+cannot serve some of them fills them from the task start and calls
+`ctx.resets.fell_back(those env ids)`."""
 
 
 @dataclass(frozen=True)
@@ -156,10 +160,10 @@ def mix_task_start(
     ctx: MethodContext, env_ids: Tensor, draw_fn: DrawFn
 ) -> tuple[StartStates, Tensor]:
     """Start states for `env_ids`: each row independently comes from `task.sample_start`
-    (with `ic_id = -1`) with probability `ctx.p_task`, otherwise from `draw_fn(k)`, which
-    returns `k` states and their `k` ic_ids. Row order follows `env_ids`. Notes each row on
+    (with `ic_id = -1`) with probability `ctx.p_task`, otherwise from `draw_fn`, given the
+    env ids of those `k` rows (`DrawFn`). Row order follows `env_ids`. Notes each row on
     `ctx.resets` as `TASK` or `POOL` before `draw_fn` runs, so a draw that cannot serve its
-    rows can move them to fallback (`ResetLedger.pool_fell_back`).
+    rows can move them to fallback (`ResetLedger.fell_back`).
 
     Host-syncs once to size the two groups, which `VecEnv` already does on reset steps.
     """
@@ -177,7 +181,7 @@ def mix_task_start(
             torch.full((k,), TASK_START_IC_ID, dtype=torch.long, device=ctx.device)
         )
     if other_rows.numel() > 0:
-        states, ic_ids = draw_fn(other_rows.numel())
+        states, ic_ids = draw_fn(env_ids[other_rows])
         _check_draw(states, ic_ids, other_rows.numel())
         parts.append(states)
         ids.append(ic_ids)

@@ -647,9 +647,11 @@ def test_an_ok_result_needs_a_fingerprint_and_a_failed_one_has_none(
 _FP_BUDGET = 128
 
 
-def _fingerprinted(seed: int) -> tuple[train.RunResult, _Recorder]:
+def _fingerprinted(
+    seed: int, *, method: str = "uniform"
+) -> tuple[train.RunResult, _Recorder]:
     sink = _Recorder()
-    return run(_spec(seed=seed, step_budget=_FP_BUDGET), sink), sink
+    return run(_spec(seed=seed, step_budget=_FP_BUDGET, method=method), sink), sink
 
 
 def test_the_fingerprint_is_the_hash_of_the_logged_training_series() -> None:
@@ -802,7 +804,20 @@ def _ledger_spec(**overrides: Any) -> RunSpec:
     )
 
 
-def test_run_logs_resets_and_episodes_by_source() -> None:
+def test_run_logs_resets_and_episodes_by_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ends = {"all": 0, "full": 0}
+    real_step = VecEnv.step
+
+    def counting_step(self: VecEnv, action: Tensor) -> Any:
+        out = real_step(self, action)
+        if out.outcomes is not None and self.num_envs == NUM_ENVS:  # the training env
+            ends["all"] += out.outcomes.env_ids.numel()
+            ends["full"] += int(out.outcomes.full.sum())
+        return out
+
+    monkeypatch.setattr(VecEnv, "step", counting_step)
     rec = _Recorder()
     result = run(_ledger_spec(method="visited", method_kw={"p_task": 0.5}), rec)
     last = rec.last_iteration_row()
@@ -833,15 +848,19 @@ def test_plain_ppo_has_task_episodes_and_no_pool_share() -> None:
     assert all(r["resets/task_share"] == 1.0 for r in rows if r["resets/task"] > 0)
 
 
+@pytest.mark.parametrize("method", ["uniform", "point"])
 def test_the_ledger_metrics_do_not_change_the_fingerprint(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
     # Task 8: the fingerprint hashes only FINGERPRINT_KEYS, so logging the ledger's keys must
-    # leave it as it was without them.
-    with_ledger, sink = _fingerprinted(3)
-    assert _LEDGER_KEYS <= sink.last_iteration_row().keys()  # guard: they were logged
+    # leave it as it was without them. `point` has pool resets only, `uniform` task resets only.
+    with_ledger, sink = _fingerprinted(3, method=method)
+    rows = sink.iteration_rows()
+    assert _LEDGER_KEYS <= rows[-1].keys()  # guard: they were logged
+    source = "resets/pool" if method == "point" else "resets/task"
+    assert sum(r[source] for r in rows) > 0  # guard: the ledger counted something
     monkeypatch.setattr(train.ResetLedger, "take", lambda self: {})
-    without, bare = _fingerprinted(3)
+    without, bare = _fingerprinted(3, method=method)
     assert not _LEDGER_KEYS & bare.last_iteration_row().keys()
 
     assert with_ledger.train_fingerprint == without.train_fingerprint

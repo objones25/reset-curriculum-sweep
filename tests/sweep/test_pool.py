@@ -813,6 +813,14 @@ def _scores(result: RunResult) -> dict[str, Any]:
     """Every field but `wall_s`, as the scheduler writes it: NaN as null, so a NaN field (an
     ok run's `pool_success_share` with no pool episode) compares equal to itself."""
     assert result.status == "ok", result
+    # Null would equal null: the scores themselves must be numbers to compare.
+    scores = (
+        result.auc,
+        result.final_success,
+        result.success_at_start,
+        result.best_success,
+    )
+    assert all(math.isfinite(v) for v in scores), result
     return _result_to_json(dataclasses.replace(result, wall_s=0.0))
 
 

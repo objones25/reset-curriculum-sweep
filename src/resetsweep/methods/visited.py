@@ -116,7 +116,9 @@ class Visited(MethodBase):
                 (n,), TASK_START_IC_ID, dtype=torch.long, device=self.ctx.device
             )
             return states, ids
-        return mix_task_start(self.ctx, env_ids, lambda k: self._draw(k, size))
+        return mix_task_start(
+            self.ctx, env_ids, lambda ids: self._draw(ids.numel(), size)
+        )
 
     def _draw(self, k: int, size: int) -> tuple[StartStates, Tensor]:
         idx = torch.randint(

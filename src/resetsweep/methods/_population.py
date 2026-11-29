@@ -146,7 +146,9 @@ class PopulationMixin(MethodBase):
             fresh = self._versions.drop_stale(outcomes)
             self._score.record(fresh)
             self._track(fresh)
-        states, ids = mix_task_start(self.ctx, env_ids, self._placeholder)
+        states, ids = mix_task_start(
+            self.ctx, env_ids, lambda ids: self._placeholder(ids.numel())
+        )
         from_ic = ids >= 0
         ic = (env_ids // self._r).clamp(max=self._k - 1)
         ids = torch.where(from_ic, ic, ids)
@@ -296,7 +298,7 @@ class PopulationMixin(MethodBase):
 
     def _placeholder(self, k: int) -> tuple[StartStates, Tensor]:
         """Rows `mix_task_start` routes away from the task start; `reset` swaps in each env's
-        own IC afterwards, because `draw_fn` is not told which envs it serves."""
+        own IC afterwards, in one vectorised pass over all rows."""
         d = self.ctx.device
         states = StartStates(
             torch.zeros(k, self._qpos.shape[1], device=d),

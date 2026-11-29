@@ -200,8 +200,8 @@ class ResetLedgerError(RuntimeError):
 _W_TASK, _W_POOL, _W_FALLBACK = 0, 1, 2
 _W_TASK_N, _W_POOL_N = 3, 4  # full episodes by start source (task-like, pool)
 _W_TASK_WINS, _W_POOL_WINS = 5, 6
-_W_BAD_CODE, _W_MISNOTED, _W_UNSOURCED = 7, 8, 9
-_W_SIZE = 10
+_W_BAD_CODE, _W_MISNOTED, _W_UNSOURCED, _W_NOT_POOL = 7, 8, 9, 10
+_W_SIZE = 11
 
 
 def _rate(wins: int, n: int) -> float:
@@ -216,9 +216,11 @@ class ResetLedger:
       distribution. `POOL`: the method's pool served it. `FALLBACK`: the pool could not serve
       it (empty, below its fill, inert), so it went to the task start without a `p_task` draw.
     - **Noting.** Every reset is noted exactly once with one source (`note`); `VecEnv` checks
-      it after each reset (`close_reset`). `pool_fell_back(n)` moves `n` of this window's pool
-      resets to fallback, for a draw that could not serve them after it was noted; it moves
-      the counts only, so those envs' episodes still settle as pool episodes.
+      it after each reset (`close_reset`). `fell_back(env_ids)` turns envs noted POOL into
+      FALLBACK, for a pool draw that could not serve them after `mix_task_start` noted them:
+      their counts move and their episodes settle as task-side episodes. Task 18's bounded
+      redraw in `Visited._draw` must call `fell_back(env_ids)` with the envs it fills from the
+      task start (the draw is given its env ids, `methods.base.DrawFn`).
     - **Episodes.** `settle(outcomes)`, called by `VecEnv` before the method resets the
       finished envs, counts the full episodes among them (`Outcomes.full`), each by the
       source its env was last noted with, which is the one it started from. An episode ends
@@ -231,8 +233,8 @@ class ResetLedger:
 
     Everything stays on `device`; `note`, `settle` and `close_reset` never sync the host.
     Broken invariants are counted on the device and raised as `ResetLedgerError` by `take`,
-    which syncs once. `pool_success_share` syncs once per call, `pool_fell_back` once per call
-    with `n > 0` (only when a fallback happened). A bad *int* source raises at once.
+    which syncs once. `pool_success_share` syncs once per call; `fell_back` never syncs. A bad
+    *int* source raises at once.
     """
 
     TASK: ClassVar[int] = 0
@@ -299,20 +301,17 @@ class ResetLedger:
         self._window[_W_MISNOTED] += (self._noted != expected).sum()
         self._noted.zero_()
 
-    def pool_fell_back(self, n: int) -> None:
-        """`n` of this window's pool resets were served from the task start instead."""
-        if n < 0:
-            raise ValueError(f"a fallback count must be >= 0, got {n}")
-        if n == 0:
-            return
-        pool = int(self._window[_W_POOL])
-        if n > pool:
-            raise ValueError(
-                f"{n} of {pool} pool resets fell back: a window cannot fall back more pool "
-                "resets than it noted"
-            )
-        self._window[_W_POOL] -= n
-        self._window[_W_FALLBACK] += n
+    def fell_back(self, env_ids: Tensor) -> None:
+        """`env_ids`, noted POOL in this reset, were served from the task start instead: their
+        start source becomes FALLBACK (so their episodes settle as task-side episodes) and the
+        window's counts move from pool to fallback. An env not noted POOL is a violation,
+        raised at `take`."""
+        ids = env_ids.to(self.device)
+        from_pool = (self._start[ids] == self.POOL).long()
+        self._window[_W_NOT_POOL] += ids.numel() - from_pool.sum()
+        self._window[_W_POOL] -= from_pool.sum()
+        self._window[_W_FALLBACK] += from_pool.sum()
+        self._start[ids] = self.FALLBACK
 
     def settle(self, outcomes: Outcomes) -> None:
         """Count `outcomes`' full episodes by the source their env was started from."""
@@ -331,11 +330,12 @@ class ResetLedger:
         """This window's metrics, then the window is emptied (one host sync)."""
         w, (pool_n_total, pool_wins_total) = self._sync()
         self._window.zero_()
-        if w[_W_BAD_CODE] or w[_W_MISNOTED] or w[_W_UNSOURCED]:
+        if w[_W_BAD_CODE] or w[_W_MISNOTED] or w[_W_UNSOURCED] or w[_W_NOT_POOL]:
             raise ResetLedgerError(
                 f"reset ledger: {w[_W_BAD_CODE]} notes with a source code outside "
                 f"{{0, 1, 2}}, {w[_W_MISNOTED]} envs not noted exactly once in a reset, "
-                f"{w[_W_UNSOURCED]} full episodes with no start source"
+                f"{w[_W_UNSOURCED]} full episodes with no start source, "
+                f"{w[_W_NOT_POOL]} fallbacks of envs not started from the pool"
             )
         task, pool = w[_W_TASK], w[_W_POOL]
         share = _rate(pool_wins_total, pool_n_total)
