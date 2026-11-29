@@ -105,9 +105,13 @@ Decisions (all binding rulings unless marked "ours"):
   rung, so Task 23 can stop paying for it. A result that still arrives is recorded.
 - Duplicates. A result for an (arm_id, seed) with no job running is ignored (debug log) if it
   is identical (NaN-aware) to the latest recorded attempt of that key and raises
-  `ConflictingResultError` otherwise; a late result from a worker that outlived a restart is
-  harmless. Only one attempt of a seed runs at a time, so `report` matches a result to its
-  job by (arm_id, seed).
+  `ConflictingResultError` otherwise. Only one attempt of a seed runs at a time, so `report`
+  matches a result to its job by (arm_id, seed); `RunResult` carries no attempt and the
+  pool returns results without their jobs. So a late result is harmless only while no later
+  attempt of its seed is running: once an infrastructure failure has reissued the seed, a late
+  result from the superseded attempt (a worker that outlived a restart) is taken as the
+  reissue's result. Known limit, not guarded here: telling the two apart needs the pool to
+  return each result with its `Job` (a wider change than task 5).
 - State (version 3): `results.jsonl` is append-only, one RunResult per line (NaN written as
   null) with the `attempt` the scheduler gave the job, so a failed and an ok result on one
   (arm_id, seed) are two records; it is the only copy of the results. `scheduler.json` holds
@@ -677,7 +681,11 @@ class Scheduler:
                 if r.failure_kind is not None and r.failure_kind in EVIDENCE_KINDS
             )
             seed = base + RETRY_SEED_OFFSET * len(evidence)
-            reissues = sum(r.seed == seed for r in results)  # none of them evidence
+            # Infrastructure failures and `killed` results on this seed (none is evidence). A
+            # `killed` result for a live arm is unreachable from main.py (it kills only jobs no
+            # longer live); counting it as a reissue keeps its slot bounded instead of hung
+            # (controller ruling on the review of 7827522).
+            reissues = sum(r.seed == seed for r in results)
             out_of_tries = (
                 "non_finite" in evidence
                 or len(evidence) > RETRIES
@@ -844,6 +852,9 @@ class Scheduler:
         ok seed fail and a failed `uniform` halts the group; (c) at rung >= 1, pruning on the
         slots 0 .. k-1 (spec 4.4, 4.5). The data it reads are complete once it is ready."""
         self._checkpoints.add((group, rung, k))
+        # n (spec 4.5: "the group's arms with a result on slot k - 1") counts the arms live at
+        # this checkpoint only. A stopped arm can still get results after it stopped (jobs in
+        # flight), so counting it would make n depend on which late results had arrived.
         level = [i for i in live if slots[i][k - 1].has_result]
         failing = [i for i in level if slots[i][k - 1].evidence]
         c = self._config

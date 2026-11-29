@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from result_factory import make_result
 
@@ -2019,6 +2019,9 @@ def test_pruned_set_is_the_same_for_any_arrival_order(
         jobs = s.next_jobs(10_000)
         for j in sorted(jobs, key=lambda j: (j.arm.label(), j.seed)):
             table.setdefault((j.arm, j.seed), aucs[len(table) % 64])
+        for j in jobs:  # LEAD (0.95 each) dominates OTHER (0.0 each) at checkpoint 2
+            if j.arm in (LEAD, OTHER):
+                table[(j.arm, j.seed)] = 0.95 if j.arm == LEAD else 0.0
         if shuffle:
             rnd.shuffle(jobs)
         for j in jobs:
@@ -2028,7 +2031,9 @@ def test_pruned_set_is_the_same_for_any_arrival_order(
         )
         return {st.arm for st in s.states() if st.status == "pruned"}, prunes
 
-    assert pruned(True) == pruned(False)
+    shuffled, issued = pruned(True), pruned(False)
+    assert OTHER in issued[0]  # guard: every example prunes
+    assert shuffled == issued
 
 
 def test_dominated_arm_is_pruned_with_two_seeds_each_and_logged() -> None:
@@ -2051,7 +2056,8 @@ def test_dominated_arm_is_pruned_with_two_seeds_each_and_logged() -> None:
 
 def _feed(s: Scheduler, stream: list[tuple[float, str]], k: int) -> None:
     """k jobs per call; each job's outcome is the next item of `stream` (cycled): an ok result
-    with that AUC, or a timeout. Stops when rung 1 has no job left."""
+    with that AUC, or a timeout. LEAD's ok results score 0.95 and OTHER's 0.0, so a prune is
+    in reach. Stops when rung 1 has no job left."""
     n = 0
     for _ in range(5000):
         jobs = s.next_jobs(k, max_rung=1)
@@ -2060,6 +2066,7 @@ def _feed(s: Scheduler, stream: list[tuple[float, str]], k: int) -> None:
         for job in jobs:
             auc, kind = stream[n % len(stream)]
             n += 1
+            auc = {LEAD: 0.95, OTHER: 0.0}.get(job.arm, auc)
             s.report(_result(job, auc) if kind == "ok" else _fail(job, kind))
     raise AssertionError("rung 1 did not finish")
 
@@ -2079,11 +2086,13 @@ def test_every_prune_had_the_minimum_seeds_on_both_sides(
     s = _rung1_many()
     _feed(s, stream, k)
     assert [c for c in s.checkpoints() if c[1] == 1]  # guard: rung-1 checkpoints ran
-    for d in s.decisions():
-        if d.kind == "prune":
-            n_ok = {c.arm: c.n_ok for c in d.candidates}
-            assert d.leader is not None
-            assert all(n_ok[a] >= 2 for a in d.stopped) and n_ok[d.leader] >= 2
+    prunes = [d for d in s.decisions() if d.kind == "prune"]
+    # A stream heavy in timeouts can leave LEAD or OTHER without its base seeds.
+    assume(prunes)
+    for d in prunes:
+        n_ok = {c.arm: c.n_ok for c in d.candidates}
+        assert d.leader is not None
+        assert all(n_ok[a] >= 2 for a in d.stopped) and n_ok[d.leader] >= 2
 
 
 def test_training_failure_gets_one_retry_on_a_fresh_seed() -> None:
@@ -2176,15 +2185,25 @@ def test_retry_parity_between_a_protected_and_an_ordinary_arm() -> None:
 
 
 def test_an_arm_out_of_attempts_on_one_slot_stays_live_while_another_runs() -> None:
-    # Spec 4.5: an arm fails only at the rung's last checkpoint, never on arrival.
+    # Spec 4.5: an arm fails only at the rung's last checkpoint, never on arrival or at an
+    # earlier one. The anchors finish first, WALK's slot 0 runs out of attempts, so
+    # checkpoint 1 runs while WALK's slot 1 is still running.
     s = _new(None, [UNIFORM_A, POINT_A, WALK_A])
+    _report_until(
+        s,
+        lambda job: _result(job, 0.3) if job.arm.method in PROTECTED_METHODS else None,
+    )
     for seed in (0, 1000):
         job = _job_of(s, WALK_A, seed=seed)
         assert job is not None
         s.report(_fail(job))
     running = _job_of(s, WALK_A, seed=1)
     assert running is not None
+    assert [c[1:] for c in s.checkpoints()] == [
+        (0, 1)
+    ]  # guard: checkpoint 1 ran, 2 not
     assert s.state(WALK_A).status == "active" and s.is_live(running)
+    assert not any(d.kind == "fail" for d in s.decisions())
 
 
 def test_arm_with_a_failed_seed_and_ok_seeds_is_still_ranked() -> None:
@@ -2252,6 +2271,70 @@ def test_storm_threshold(n_arms: int, n_fail: int, halts: bool) -> None:  # R-C,
     _finish_slot0(s, n_fail=n_fail)
     assert [c for c in s.checkpoints() if c[1:] == (0, 1)]  # guard: checkpoint 1 ran
     assert (s.halted_groups() == [("pendulum_sparse", ())]) is halts
+
+
+def test_common_seeds_leave_out_an_arm_ok_only_on_a_retry_seed() -> None:  # spec 4.4
+    # OTHER fails seed 0 (training) and scores 0.0 on its retry seed 1000 and on seed 1: on
+    # base seeds it has slot 1 only, so it takes no part at checkpoint 2, though (0, 0) would
+    # be dominated by LEAD's (0.9, 0.9).
+    s = _rung1_many()
+    first = _job_of(s, OTHER, seed=0)
+    assert first is not None
+    s.report(_fail(first))
+    retry = _job_of(s, OTHER, seed=1000)
+    assert retry is not None
+    s.report(_result(retry, 0.0))
+    _run_seeds(s, {LEAD: [0.9, 0.9], OTHER: [0.0, 0.0]})
+    assert (("maze", ()), 1, 2) in s.checkpoints()  # guard: checkpoint 2 ran
+    assert s.state(OTHER).status == "active"
+    assert not any(OTHER.label() in d.stopped for d in s.decisions())
+
+
+def test_a_storm_at_the_last_checkpoint_halts_before_any_arm_fails() -> (
+    None
+):  # spec 4.5
+    # acrobot, 8 arms. Two ordinary arms fail every attempt on both slots (2 of 8 on slot 0:
+    # no storm at checkpoint 1); a third fails every attempt on slot 1 only, so 3 of 8 fail on
+    # slot 1 and checkpoint 2, the rung's last, halts. The two arms with no ok seed are not
+    # failed: the storm check comes first.
+    ordinary = sorted(
+        (a for a in _arms(TASK_A) if a.method not in PROTECTED_METHODS), key=Arm.label
+    )
+    both, slot1 = set(ordinary[:2]), ordinary[2]
+    s = _new(None, _arms(TASK_A))
+
+    def outcome(job: Job) -> RunResult:
+        if job.arm in both or (job.arm == slot1 and _slot(job) == 1):
+            return _fail(job)
+        return _result(job, 0.3)
+
+    _report_until(s, outcome)
+    assert [c[1:] for c in s.checkpoints()] == [(0, 1), (0, 2)]  # guard
+    assert s.halted_groups() == [(TASK_A, ())]
+    (d,) = [d for d in s.decisions() if d.kind == "halt"]
+    assert (d.rung, dict(d.causes), len(d.stopped)) == (0, {"training": 3}, 8)
+    assert not any(d.kind == "fail" for d in s.decisions())
+    assert {s.state(a).status for a in both} == {"halted"}
+
+
+def test_non_finite_failures_count_toward_a_storm() -> None:  # spec 4.5
+    # 8 arms; 3 ordinary ones have a non_finite failure on slot 0 (no retry): 3 of 8 halts.
+    s = _new(None, _arms_of("pendulum_sparse", n_ordinary=6))
+    ordinary = sorted(
+        (st.arm for st in s.states() if st.arm.method not in PROTECTED_METHODS),
+        key=Arm.label,
+    )
+    failing = set(ordinary[:3])
+
+    def outcome(job: Job) -> RunResult | None:
+        if job.arm.method not in PROTECTED_METHODS and _slot(job) != 0:
+            return None
+        return _fail(job, "non_finite") if job.arm in failing else _result(job, 0.3)
+
+    _report_until(s, outcome, max_rung=0)
+    assert s.halted_groups() == [("pendulum_sparse", ())]
+    (d,) = [d for d in s.decisions() if d.kind == "halt"]
+    assert dict(d.causes) == {"non_finite": 3}
 
 
 def test_infrastructure_failures_do_not_make_a_storm() -> None:
@@ -2473,12 +2556,14 @@ def _g1_rung1_outcome(
         (0, None),
         (1, None),
         (None, "reversed"),
-        (None, 100),
-        (None, 101),
+        (None, 102),
+        (None, 104),
         (2, "reversed"),
         (3, 102),
     ],
-    ids=["arms0", "arms1", "reversed", "arrival100", "arrival101", "both_rev", "both"],
+    # Every arrival variant gives another outcome on the base scheduler's per-result prune
+    # (checked against b24aed4: arrival seeds 100 and 101 did not, 102 and 104 do).
+    ids=["arms0", "arms1", "reversed", "arrival102", "arrival104", "both_rev", "both"],
 )
 def test_no_rung1_decision_depends_on_arm_order_or_arrival_order(
     order_seed: int | None, arrival: int | str | None
