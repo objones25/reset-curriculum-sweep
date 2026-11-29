@@ -197,34 +197,34 @@ compared at equal total simulation.
 
 [concept.common_seeds]
 title = "Common seed count (k)"
-short = "The number of seeds per side actually used when an arm is compared with `uniform`."
+short = "The number of seeds an arm shares with `uniform`, on which the two are compared."
 explain = """
-In the final round every arm of a task group is scored on the same number of seeds: k, the
-fewest finished seeds any ranked arm of the group has, taking each arm's first k finished
-seeds in seed order. In earlier rounds each arm's own number uses all its finished seeds,
-and its comparison with `uniform` uses the smaller of the two counts. Failed seeds are
-counted and shown, not dropped silently.
+Each arm's own number uses all its finished seeds, in every round, so an arm short of seeds
+changes no other arm's number. Its comparison with `uniform` pairs the two seed by seed:
+k counts the seeds both finished. A slot one side retried after a training failure ran on
+a different seed from the other side, so it is left out of the pairing and counted, not
+dropped silently. Failed seeds are counted and shown.
 """
 
 # --- concepts: verdicts, evidence, statuses -----------------------------------------------------
 
 [concept.verdict_better]
 title = "better"
-short = "The arm's AUC is higher than `uniform`'s and the corrected permutation test rejects."
+short = "The arm's AUC is higher than `uniform`'s and the corrected paired test rejects."
 explain = """
-Given when at least 3 seeds per side are compared, the exact permutation test on the
-difference of mean AUC has a Benjamini-Hochberg adjusted p-value of at most 0.10, and the
-arm's mean is the higher one. It counts as a finding only at the final round with
+Given when at least 8 seeds are paired with `uniform`, the exact sign-flip test on the
+seed-by-seed differences has a Benjamini-Hochberg adjusted p-value of at most 0.10, and
+the mean difference is positive. It counts as a finding only at the final round with
 authoritative statuses once the sweep has finished; elsewhere it is shown as provisional.
 In a contrast of two arms it is a finding only if both arms are also still live.
 """
 
 [concept.verdict_worse]
 title = "worse"
-short = "The arm's AUC is lower than `uniform`'s and the corrected permutation test rejects."
+short = "The arm's AUC is lower than `uniform`'s and the corrected paired test rejects."
 explain = """
-The mirror image of "better": at least 3 seeds per side, a Benjamini-Hochberg adjusted
-p-value of at most 0.10, and the arm's mean AUC is the lower one. It counts as a finding
+The mirror image of "better": at least 8 seeds paired with `uniform`, a
+Benjamini-Hochberg adjusted p-value of at most 0.10, and a negative mean difference. It counts as a finding
 only at the final round with authoritative statuses once the sweep has finished, and in a
 contrast of two arms only if both arms are also still live.
 """
@@ -233,9 +233,10 @@ contrast of two arms only if both arms are also still live.
 title = "no clear difference"
 short = "The test was run and did not reject: the data cannot separate the arm from `uniform`."
 explain = """
-This is not evidence that the two are equal. With at most 5 seeds per side the smallest
-p-value the test can produce is 2/252, and the correction for testing many arms raises the
-bar further, so a real but moderate difference can easily land here.
+This is not evidence that the two are equal. With 8 paired seeds the smallest p-value the
+test can produce is 2/256, and the correction for testing many arms raises the bar
+further, so a real but moderate difference can land here: the row's stated power says how
+likely a true difference of one spread of its differences was to be found.
 """
 
 [concept.verdict_no_signal]
@@ -244,7 +245,7 @@ short = "Every compared seed of the arm and of `uniform` has an AUC of exactly 0
 explain = """
 Neither side ever succeeded in evaluation, so there is nothing to compare. No test is
 run, the p-value is shown as 1, and the arm is left out of the group's multiple-comparison
-correction so it cannot dilute the arms that were tested. Needs at least 3 seeds per side.
+correction so it cannot dilute the arms that were tested. Needs at least 8 paired seeds.
 """
 
 [concept.verdict_one_seed]
@@ -268,10 +269,10 @@ verdict.
 title = "not tested"
 short = "A comparison of two arms that had too few common seeds, or no partner, to be tested."
 explain = """
-Used in the two-arm tables (the seeds are not paired): a score against `random` or `inverted`, one `p_task` or
-setting against another, and the dense-task check. A pair is tested only at a round where
-both arms have at least 3 common finished seeds; a dense-task row also needs a `uniform`
-in its group. Otherwise the row is shown with this label and a reason.
+On the leaderboards an arm is tested against `uniform` only with at least 8 paired seeds;
+below that its row reads "k paired seeds, 8 needed" (5 seeds can never reach p 0.05). In
+the two-arm tables (seeds not paired) a pair is tested only at a round where both arms
+have at least 3 common finished seeds; a dense-task row also needs a `uniform` in its group.
 """
 
 [concept.verdict_doesnt_hurt]
@@ -343,8 +344,8 @@ short = "Arm statuses were guessed from the run records because the state files 
 explain = """
 The run records alone show how far an arm got, not why it stopped: a run without a result
 may have failed, timed out or been stopped after its arm was pruned. Under inferred
-statuses the membership of the final-round tables and the common seed count can still
-change, so no verdict is stated as a finding.
+statuses the membership of the final-round tables and the seed counts can still change,
+so no verdict is stated as a finding.
 """
 
 [concept.provisional]
@@ -460,11 +461,11 @@ runs. A group has no normalised score when no arm beats `uniform` or when it has
 
 [metric.raw_diff_vs_uniform]
 title = "Raw difference from uniform"
-short = "The arm's IQM AUC minus `uniform`'s IQM AUC in the same task group and round."
+short = "The arm's mean AUC minus `uniform`'s on the seeds both ran, in the same group and round."
 explain = """
-In AUC units, so +0.10 means the area under the arm's success curve is larger by a tenth
-of the largest possible area. It is shown next to the normalised score, which can make a
-small raw gap look large.
+The mean of the seed-by-seed differences, in AUC units, so +0.10 means the area under the
+arm's success curve is larger by a tenth of the largest possible area. It is shown next to
+the normalised score, which can make a small raw gap look large.
 """
 
 [metric.prob_improvement]
@@ -479,13 +480,13 @@ arm wins, not by how much.
 
 [metric.permutation_test]
 title = "Permutation test (p)"
-short = "Exact test of whether the arm's and `uniform`'s mean AUC differ more than relabelling would give."
+short = "Exact test of whether two arms' AUCs differ more than chance relabelling would give."
 explain = """
-Pool the k values of the arm and the k of `uniform`, split them into two groups of k in
-every possible way, and count the share of splits whose difference of means is at least as
-large in size as the observed one. That share is the two-sided p-value. With 5 against 5
-there are 252 splits, so the smallest possible p is 2/252, about 0.008; with 3 against 3
-it is 2/20 = 0.10. The test is run only with at least 3 seeds per side.
+Against `uniform` on the leaderboards, a sign-flip test: flip the sign of each seed's
+difference in every possible way and count the share whose mean is at least as large in
+size as the observed one. With 5 seeds the smallest p is 2/32 = 0.0625, with 8 it is 2/256.
+The two-arm tables split the pooled values of both arms instead: with 3 against 3 the
+smallest p is 2/20 = 0.10, and they test only with at least 3 seeds per side.
 """
 
 [metric.bh_fdr]

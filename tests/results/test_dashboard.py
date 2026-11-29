@@ -261,10 +261,13 @@ def test_statuses_meta_names_the_state_files_when_authoritative(tmp_path: Path):
     assert _meta(doc)["Statuses"]["value"] == "authoritative (sweep state files)"
     board = _load(tmp_path / "out" / "leaderboard_r2.json")["rows"]
     best = one_row(board, arm="maze/walk[p_task=0.5]/rnd")
-    assert (best["verdict"], best["claim"]) == ("better", True)
+    assert (best["verdict"], best["claim"]) == ("not tested", False)
     suggestive = _load(tmp_path / "out" / "leaderboard_r1.json")["rows"]
     row = one_row(suggestive, arm="maze/walk[p_task=0.5]/rnd")
-    assert (row["verdict"], row["claim"]) == ("better", False)  # round 2 never claims
+    assert (row["verdict"], row["claim"]) == (
+        "not tested",
+        False,
+    )  # round 2 never claims
 
 
 def test_dataset_meta_carries_function_source(exported):
@@ -499,7 +502,7 @@ def test_arm_rounds_dataset_joins_the_leaderboard_of_its_round(exported):
     best = one_row(rows, arm="maze/walk[p_task=0.5]/rnd", round=2)
     board = one_row(docs["leaderboard_r2"]["rows"], arm="maze/walk[p_task=0.5]/rnd")
     assert best["normalised"] == board["normalised"] == 1.0
-    assert best["verdict"] == board["verdict"] == "better"
+    assert best["verdict"] == board["verdict"] == "not tested"
     assert best["claim"] is False  # inferred statuses: provisional, never a finding
     assert best["rank"] == 1
     assert json.loads(best["aucs_ok"]) == SEP_HIGH

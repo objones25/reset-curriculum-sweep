@@ -12,6 +12,8 @@ import pytest
 from fixtures.runs import (
     ABS,
     HALF,
+    SEP8_HIGH,
+    SEP8_LOW,
     SEP_HIGH,
     SEP_LOW,
     arm_runs,
@@ -94,8 +96,14 @@ def test_dense_check_compares_finalists_with_uniform_on_the_common_seeds():
     assert ok["prob_improvement"] == pytest.approx(6 / 9)  # 6 of the 9 seed pairs
     hurt = one_row(rows, arm="claw/walk[p_task=0.5]/random")
     assert hurt["ci_high"] < -0.05 and hurt["verdict"] == "hurts"
-    # arm_dense: the group's common k is 2 (the ball arm), so nothing is tested there.
-    few = one_row(rows, arm="arm_dense/walk[p_task=0.5]/rnd")
+    # arm_dense: each arm is compared on the seeds it shares with uniform (spec 8.3), so
+    # the 2-seed ball arm lowers nobody else's k: walk is tested on 3, ball is not.
+    walk = one_row(rows, arm="arm_dense/walk[p_task=0.5]/rnd")
+    assert walk["k"] == 3
+    assert (walk["ci_low"], walk["ci_high"]) == diff_of_means_ci(
+        [0.5, 0.6, 0.7], uniform
+    )
+    few = one_row(rows, arm="arm_dense/ball[p_task=0.5]/rnd")
     assert few["k"] == 2
     assert few["verdict"] == "not tested" and few["ci_low"] is None
     assert "fewer than 3" in few["reason"]
@@ -181,23 +189,25 @@ def test_pruning_audit_rank_correlation_leader_and_uniform_spread():
 
 
 def _overall_runs() -> list[RunRecord]:
-    high5, low5 = [0.6, 0.7, 0.8, 0.9, 1.0], [0.1, 0.2, 0.3, 0.4, 0.5]
+    # Eight seeds where a verdict is expected (spec 8.3: a verdict needs 8 paired seeds).
+    high8 = [0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 1.0]
+    low8 = [0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.5]
     return [
-        # maze: rnd is the best arm (normalised 1) and better.
-        *uniform_runs(low5),
-        *walk_runs("rnd", high5),
-        *walk_runs("random", [0.3, 0.4, 0.5, 0.6, 0.8]),
+        # maze: rnd is the best arm (normalised 1) and better; random overlaps uniform.
+        *uniform_runs(low8),
+        *walk_runs("rnd", high8),
+        *walk_runs("random", [0.3, 0.1, 0.5, 0.2, 0.6, 0.4, 0.45, 0.3]),
         *walk_runs("slope", [0.2], score_kw=ABS, round=0),  # ended at round 0
-        # maze_trap: rnd halfway (and overlapping uniform), ball/rnd best.
+        # maze_trap: rnd halfway (and overlapping uniform), ball/rnd best; 3 seeds.
         *uniform_runs([0.2, 0.2, 0.2], task="maze_trap"),
         *walk_runs("rnd", [0.1, 0.4, 0.7], task="maze_trap"),
         *arm_runs("ball", "rnd", [0.6, 0.6, 0.6], task="maze_trap", method_kw=HALF),
         *walk_runs("slope", [0.2], score_kw=ABS, round=1, task="maze_trap"),
         # maze_narrow: no uniform -> anchorless.
-        *walk_runs("rnd", high5, task="maze_narrow"),
+        *walk_runs("rnd", high8, task="maze_narrow"),
         # maze_coinflip: uniform is the best -> unscaled.
-        *uniform_runs(high5, task="maze_coinflip"),
-        *walk_runs("rnd", low5, task="maze_coinflip"),
+        *uniform_runs(high8, task="maze_coinflip"),
+        *walk_runs("rnd", low8, task="maze_coinflip"),
     ]
 
 
@@ -238,17 +248,20 @@ def test_overall_counts_verdicts_and_where_each_arm_ended():
     rnd = one_row(table, config="walk[p_task=0.5]/rnd")
     assert (rnd["evidence"], rnd["statuses"]) == ("claim", "authoritative")
     assert rnd["n_groups_run"] == 4 and rnd["n_groups_not_run"] == 0
-    assert rnd["better"] == 1  # maze: 5 v 5 separated, the only p below BH's reach
+    assert rnd["better"] == 1  # maze: 8 paired seeds, every difference positive
     assert rnd["worse"] == 1  # maze_coinflip, the only tested arm of its group
     assert rnd["provisional_better"] == 0 and rnd["provisional_worse"] == 0
-    assert rnd["no_clear_difference"] == 1  # maze_trap: overlaps uniform
+    assert rnd["not_tested"] == 1  # maze_trap: 3 paired seeds, 8 needed
+    assert rnd["no_clear_difference"] == 0
     assert rnd["not_compared"] == 1  # anchorless maze_narrow
     assert rnd["k_by_group"] == {
-        "maze": 5,
-        "maze_coinflip": 5,
-        "maze_narrow": 5,
+        "maze": 8,
+        "maze_coinflip": 8,
+        "maze_narrow": 8,
         "maze_trap": 3,
     }
+    random = one_row(table, config="walk[p_task=0.5]/random")
+    assert random["no_clear_difference"] == 1  # maze: tested, overlaps uniform
     slope = one_row(table, config="walk[p_task=0.5]/slope[form=abs]")
     assert slope["n_groups_run"] == 2 and slope["n_groups_not_run"] == 2
     assert slope["furthest_round_0"] == 1 and slope["furthest_round_1"] == 1
@@ -422,11 +435,12 @@ def test_score_effect_is_per_method_and_score_with_the_round_reached():
     assert rnd["best_arm"] == "maze/walk[p_task=0.5]/rnd"
     assert rnd["best_normalised"] == pytest.approx(1.0)
     assert rnd["best_n_iqm"] == 3
-    # The best arm's comparison with uniform, as on the leaderboard: 3 v 3, fully separated.
-    assert rnd["best_verdict"] == "better"
+    # The best arm's comparison with uniform, as on the leaderboard: 3 paired seeds, all
+    # above, so p = 2/8 and no verdict (8 needed).
+    assert rnd["best_verdict"] == "not tested"
     assert rnd["best_k"] == 3
-    assert rnd["best_p_perm"] == pytest.approx(0.1)
-    assert rnd["best_p_bh"] == pytest.approx(0.1)
+    assert rnd["best_p_perm"] == 2 / 8
+    assert rnd["best_p_bh"] is None
     assert rnd["best_prob_improvement"] == 1.0
     assert (rnd["evidence"], rnd["statuses"]) == ("claim", "authoritative")
     slope = one_row(table, group="maze", method="walk", score_label="slope[form=abs]")
@@ -466,8 +480,8 @@ def test_task_variants_puts_one_config_side_by_side_per_round():
     assert row["iqm_k"] == pytest.approx(0.2) and row["n_iqm"] == 3
     assert row["raw_diff_vs_uniform"] == pytest.approx(0.1)
     assert row["n_groups_with_config"] == 2
-    assert (row["verdict"], row["k"]) == ("better", 3)
-    assert row["p_perm"] == pytest.approx(0.1) and row["p_bh"] == pytest.approx(0.1)
+    assert (row["verdict"], row["k"]) == ("not tested", 3)  # 3 paired seeds, 8 needed
+    assert row["p_perm"] == 2 / 8 and row["p_bh"] is None
     assert row["prob_improvement"] == 1.0
     control = one_row(rows, group="maze[lanes=5]", config="uniform/-")
     assert control["verdict"] is None and control["p_perm"] is None
@@ -612,7 +626,8 @@ def test_metric_agreement_flags_different_top_arms():
 
 
 def test_metric_agreement_uses_the_seeds_behind_the_auc_iqm():
-    # ball has 5 ok seeds but the group's common k is 3: only its first 3 finals count.
+    # ball's IQM AUC uses all its 5 ok seeds (spec 8.3), so its final success does too:
+    # IQM of 0.1, 0.1, 0.1, 1.0, 1.0 = 0.4 (its first 3 alone would give 0.1).
     runs = [
         *[make_run(seed=s, auc=0.2, final=0.3) for s in range(3)],
         *[make_run("walk", "rnd", method_kw=HALF, seed=s, auc=0.5, final=0.5) for s in range(3)],
@@ -624,7 +639,9 @@ def test_metric_agreement_uses_the_seeds_behind_the_auc_iqm():
     board, rows = final_board(runs, state_of(runs))
     (row,) = metric_agreement(board, rows)
     assert row["top_by_final_success"] == "maze/walk[p_task=0.5]/rnd"
-    assert row["spearman"] == pytest.approx(0.5)  # AUC ranks 1,3,2 v final ranks 2,3,1
+    assert row["spearman"] == pytest.approx(
+        1.0
+    )  # AUC and final ranks: walk, ball, uniform
 
 
 # --- analyse ------------------------------------------------------------------------------------
@@ -660,13 +677,14 @@ def _analyse_runs() -> list[RunRecord]:
         *walk_runs("random", [0.0], round=0),
         *uniform_runs(SEP_LOW, round=1),
         *walk_runs("rnd", SEP_HIGH, round=1),
-        *uniform_runs(SEP_LOW),
+        # The final round on 8 seeds, the fewest a verdict needs.
+        *uniform_runs(SEP8_LOW),
         *[
             make_run("walk", "rnd", method_kw=HALF, seed=s, auc=a, wall_s=10.0)
-            for s, a in enumerate(SEP_HIGH)
+            for s, a in enumerate(SEP8_HIGH)
         ],
-        *uniform_runs(SEP_LOW, task="claw"),
-        *walk_runs("rnd", SEP_HIGH, task="claw"),
+        *uniform_runs(SEP8_LOW, task="claw"),
+        *walk_runs("rnd", SEP8_HIGH, task="claw"),
     ]
 
 
@@ -857,7 +875,7 @@ def test_dense_check_claim_needs_the_sweep_finished():
 
 
 def test_overall_counts_no_claims_while_the_sweep_runs():
-    runs = [*uniform_runs(SEP_LOW), *walk_runs("rnd", SEP_HIGH)]
+    runs = [*uniform_runs(SEP8_LOW), *walk_runs("rnd", SEP8_HIGH)]
     board, rows = final_board(runs, state_of(runs))
     unfinished = one_row(overall(board, rows), config="walk[p_task=0.5]/rnd")
     assert unfinished["statuses"] == "authoritative"

@@ -25,11 +25,11 @@ from resetsweep.results.analysis import (
     VERDICT_BETTER,
     VERDICT_NO_DIFFERENCE,
     VERDICT_NO_SIGNAL,
+    VERDICT_NOT_TESTED,
     VERDICT_WORSE,
     Row,
 )
 from resetsweep.results.common import (
-    VERDICT_NOT_TESTED,
     Rows,
     any_row,
     arm_statuses,

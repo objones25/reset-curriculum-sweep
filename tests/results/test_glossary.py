@@ -94,7 +94,7 @@ _VERDICT_LABELS = (
     analysis.VERDICT_NO_SIGNAL,
     analysis.VERDICT_ONE_SEED,
     analysis.VERDICT_TOO_FEW_SEEDS,
-    common.VERDICT_NOT_TESTED,
+    analysis.VERDICT_NOT_TESTED,
     common.VERDICT_DOESNT_HURT,
     common.VERDICT_HURTS,
     common.VERDICT_INCONCLUSIVE,

@@ -24,6 +24,7 @@ from resetsweep.results.analysis import (
     duplicate_training,
     leaderboards,
 )
+from resetsweep.results.paired import paired_power
 from resetsweep.results.records import RunKind, RunRecord, Status
 from resetsweep.sweep.arms import Arm, group_label
 from resetsweep.sweep.decisions import Decision, Kind, ReasonClass, StopReason
@@ -39,8 +40,6 @@ from resetsweep.sweep.stats import bootstrap_ci
 from resetsweep.train import RunResult
 
 UNIFORM = "uniform/-"
-ONE_SEED = "1 seed — no verdict"
-TOO_FEW = "fewer than 3 seeds — no verdict"
 
 
 def _run(
@@ -119,17 +118,39 @@ def _seeds(
 
 
 def _board(
-    runs: Sequence[RunRecord],
+    runs: Sequence[RunRecord] = (),
     *,
     round: int = 2,
     arm_status: Mapping[str, tuple[str, int]] | None = None,
+    uniform: Mapping[int, float] | None = None,
+    arms: Mapping[str, Mapping[int, float]] | None = None,
 ) -> dict[str, dict[str, Any]]:
+    """The leaderboard of `runs`, by arm label. `uniform` ({seed: AUC}) and `arms`
+    ({method: {seed: AUC}}, scored by `rnd`) add ok runs of group `maze` at `round`."""
+    runs = [
+        *runs,
+        *(
+            _run(UNIFORM, round=round, seed=s, auc=a)
+            for s, a in (uniform or {}).items()
+        ),
+        *(
+            _run(f"{method}/rnd", round=round, seed=s, auc=a)
+            for method, by_seed in (arms or {}).items()
+            for s, a in by_seed.items()
+        ),
+    ]
     rows = leaderboards(
         arm_rounds(runs, arm_status),
         round=round,
         statuses_authoritative=arm_status is not None,
     )
     return {r["arm"]: r for r in rows}
+
+
+def _row(board: Mapping[str, dict[str, Any]], method: str) -> dict[str, Any]:
+    """The one leaderboard row of `method`."""
+    (row,) = [r for r in board.values() if r["method"] == method]
+    return row
 
 
 def _arm_row(rows: Sequence[dict[str, Any]], arm: str, round: int) -> dict[str, Any]:
@@ -346,8 +367,9 @@ def test_one_seed_under_two_arm_ids_at_a_round_still_raises():
 # --- leaderboards: membership, k, order ---------------------------------------------------------
 
 
-def test_first_k_ok_prefers_base_seeds_over_retries():
-    # Review Focus 4. Seed 1 failed and was retried as seed 1001; uniform sets k = 2.
+def test_a_retry_is_scored_but_paired_only_with_the_same_seed():
+    # Seed 1 failed and was retried as seed 1001; uniform ran seed 1 itself, so base 1 is
+    # left out of the pairing and counted, while the arm's IQM uses all three ok seeds.
     runs = [
         _run("visited/-", seed=1001, auc=0.9),
         _run("visited/-", seed=2, auc=0.4),
@@ -356,15 +378,49 @@ def test_first_k_ok_prefers_base_seeds_over_retries():
         *_seeds(UNIFORM, [0.1, 0.3]),
     ]
     row = _board(runs)["maze/visited/-"]
-    assert row["k"] == 2
-    assert row["aucs_k"] == [0.2, 0.4]  # seeds 0 and 2, not the retry
-    assert row["iqm_k"] == pytest.approx(0.3)
+    assert (row["k"], row["seeds_used"], row["n_excluded_retries"]) == (1, [0], 1)
+    assert (row["aucs_k"], row["uniform_aucs_k"]) == ([0.2], [0.1])
+    assert row["n_iqm"] == 3
+    assert row["aucs_iqm"] == [0.2, 0.4, 0.9]
+    assert row["iqm_k"] == pytest.approx(0.5)
     assert row["seeds_total"] == 4
     assert row["seeds_ok"] == 3
     arm_row = _arm_row(arm_rounds(runs, None), "maze/visited/-", 2)
     assert arm_row["ok_seeds"] == [0, 2, 1001]
     assert arm_row["aucs_ok"] == [0.2, 0.4, 0.9]
     assert arm_row["seeds_total"] == 4
+
+
+def test_two_ok_runs_of_one_arm_on_one_base_seed_are_an_error():
+    runs = [
+        _run("visited/-", seed=0, auc=0.2),
+        _run("visited/-", seed=1000, auc=0.4),
+        *_seeds(UNIFORM, [0.1]),
+    ]
+    with pytest.raises(ValueError, match="base seed 0"):
+        _board(runs)
+
+
+def test_an_arm_sharing_no_seed_with_uniform_has_no_comparison():
+    g = _row(_board(uniform={200: 0.1}, arms={"ball": {201: 0.5, 202: 0.7}}), "ball")
+    assert (g["k"], g["seeds_used"], g["aucs_k"], g["uniform_aucs_k"]) == (
+        0,
+        [],
+        [],
+        [],
+    )
+    assert (g["n_iqm"], g["iqm_k"]) == (2, pytest.approx(0.6))
+    for key in ("mean_diff_vs_uniform", "raw_diff_vs_uniform", "p_perm", "min_p"):
+        assert g[key] is None, key
+    assert (g["prob_improvement"], g["power_1sd"], g["n_excluded_retries"]) == (
+        None,
+        None,
+        0,
+    )
+    assert (g["verdict"], g["verdict_reason"]) == (
+        "not tested",
+        "0 paired seeds, 8 needed",
+    )
 
 
 def test_leaderboard_uses_only_the_requested_round():
@@ -441,7 +497,12 @@ def test_without_the_state_every_arm_with_an_ok_seed_is_a_member():
     ]
     board = _board(runs)
     assert set(board) == {"maze/uniform/-", "maze/visited/-", "maze/walk/rnd"}
-    assert {r["k"] for r in board.values()} == {1}
+    # Each arm keeps its own count: the one-seed arm lowers nobody else's.
+    assert {a: r["k"] for a, r in board.items()} == {
+        "maze/uniform/-": 3,
+        "maze/visited/-": 3,
+        "maze/walk/rnd": 1,
+    }
     assert {r["statuses"] for r in board.values()} == {"inferred"}
     assert board["maze/walk/rnd"]["status"] == "inferred:ended_here"
 
@@ -523,11 +584,11 @@ def test_group_where_best_equals_uniform_is_unscaled_no_nan():
             assert not (isinstance(value, float) and math.isnan(value))
     # The comparison with uniform does not need a scale.
     assert board["maze/walk/rnd"]["raw_diff_vs_uniform"] == pytest.approx(-0.3)
-    assert board["maze/walk/rnd"]["p_perm"] == pytest.approx(2 / 20)
+    assert board["maze/walk/rnd"]["p_perm"] == 2 / 8  # paired: three equal differences
     assert board["maze/visited/-"]["p_perm"] == 1.0
 
 
-def test_k_one_gives_no_verdict_and_no_ci():
+def test_k_one_is_not_tested_and_the_ci_uses_the_arms_own_seeds():
     # Review Focus 5.
     runs = [
         *_seeds(UNIFORM, [0.2]),
@@ -537,178 +598,279 @@ def test_k_one_gives_no_verdict_and_no_ci():
     row = board["maze/visited/-"]
     assert row["k"] == 1
     assert row["aucs_k"] == [0.6]
-    assert row["verdict"] == ONE_SEED
-    assert row["p_perm"] is None
+    assert (row["verdict"], row["verdict_reason"]) == (
+        "not tested",
+        "1 paired seeds, 8 needed",
+    )
+    assert (row["p_perm"], row["min_p"], row["power_1sd"]) == (1.0, 1.0, 0.0)
     assert row["p_bh"] is None
-    assert row["ci_low"] is None
-    assert row["ci_high"] is None
+    assert (row["ci_low"], row["ci_high"]) == bootstrap_ci(
+        np.array([0.6, 0.7, 0.8, 0.9, 1.0]), seed=0
+    )
     assert row["group_flags"] == ["insufficient_seeds"]
-    assert row["raw_diff_vs_uniform"] == pytest.approx(0.4)
+    assert row["raw_diff_vs_uniform"] == pytest.approx(0.4)  # on the one paired seed
     assert row["normalised"] == 1.0
     assert board["maze/uniform/-"]["ci_low"] is None
     assert board["maze/uniform/-"]["verdict"] is None  # the control has no verdict
+    assert board["maze/uniform/-"]["verdict_reason"] is None
 
 
-def test_ci_is_the_bootstrap_of_the_k_values_used():
+def test_ci_is_the_bootstrap_of_all_the_arms_ok_seeds():
     runs = [
         *_seeds(UNIFORM, [0.1, 0.3]),
         *_seeds("visited/-", [0.2, 0.4, 0.9]),
     ]
     row = _board(runs)["maze/visited/-"]
-    assert (row["ci_low"], row["ci_high"]) == bootstrap_ci(np.array([0.2, 0.4]), seed=0)
+    assert (row["ci_low"], row["ci_high"]) == bootstrap_ci(
+        np.array([0.2, 0.4, 0.9]), seed=0
+    )
+
+
+def test_an_arm_is_scored_on_its_own_seeds_whatever_uniform_has():  # maze_narrow: AUDIT 3.24
+    rows = _board(
+        uniform={200: 0.0},
+        arms={"genetic": {200: 0.97, 201: 0.6, 202: 0.7, 203: 0.8, 204: 0.75}},
+    )
+    g = _row(rows, "genetic")
+    assert g["n_iqm"] == 5 and g["iqm_k"] == pytest.approx(0.75) and g["k"] == 1
+    assert (g["verdict"], g["verdict_reason"]) == (
+        "not tested",
+        "1 paired seeds, 8 needed",
+    )
+
+
+def test_a_short_arm_changes_no_other_arms_score():
+    full = {s: 0.1 * (s - 199) for s in range(200, 205)}
+    alone = _row(_board(uniform=full, arms={"ball": dict(full)}), "ball")
+    crowded = _board(uniform=full, arms={"ball": dict(full), "walk": {200: 0.9}})
+    assert _row(crowded, "ball")["iqm_k"] == alone["iqm_k"]
+    assert _row(crowded, "ball")["n_iqm"] == 5
+    assert _row(crowded, "uniform")["n_iqm"] == 5
 
 
 # --- leaderboards: verdicts ----------------------------------------------------------------------
 
 
-def test_complete_separation_5v5_single_arm_family_is_better():
-    runs = [
-        *_seeds(UNIFORM, [0.0, 0.1, 0.1, 0.2, 0.1]),
-        *_seeds("visited/-", [0.5, 0.6, 0.7, 0.8, 0.9]),
-    ]
-    row = _board(runs)["maze/visited/-"]
-    assert row["p_perm"] == pytest.approx(2 / 252)
-    assert row["p_bh"] == pytest.approx(2 / 252)  # a family of one
-    assert row["prob_improvement"] == 1.0
-    assert row["verdict"] == "better"
-    assert row["evidence"] == "claim"
-    assert row["mean_diff_vs_uniform"] == pytest.approx(0.6)
+def test_five_paired_seeds_give_a_difference_and_no_verdict():
+    g = _row(
+        _board(
+            uniform={s: 0.0 for s in range(200, 205)},
+            arms={"ball": {s: 0.8 for s in range(200, 205)}},
+        ),
+        "ball",
+    )
+    assert (
+        g["mean_diff_vs_uniform"] == pytest.approx(0.8) == g["raw_diff_vs_uniform"]
+        and g["min_p"] == 0.0625
+    )
+    assert (g["verdict"], g["verdict_reason"]) == (
+        "not tested",
+        "5 paired seeds, 8 needed",
+    )
 
 
-def test_complete_separation_below_uniform_is_worse():
-    runs = [
-        *_seeds(UNIFORM, [0.5, 0.6, 0.7, 0.8, 0.9]),
-        *_seeds("visited/-", [0.0, 0.1, 0.1, 0.2, 0.1]),
-    ]
-    row = _board(runs)["maze/visited/-"]
-    assert row["p_bh"] == pytest.approx(2 / 252)
-    assert row["prob_improvement"] == 0.0
-    assert row["verdict"] == "worse"
+def test_the_leaderboard_keeps_every_column_the_dashboard_reads():  # D3
+    g = _row(
+        _board(
+            uniform={s: 0.0 for s in range(200, 205)},
+            arms={"ball": {s: 0.8 for s in range(200, 205)}},
+        ),
+        "ball",
+    )
+    assert {
+        "rank",
+        "k",
+        "normalised",
+        "raw_diff_vs_uniform",
+        "prob_improvement",
+        "p_bh",
+        "verdict",
+        "evidence",
+        "statuses",
+        "iqm_k",
+    } <= g.keys()
 
 
-def test_overlapping_samples_are_no_clear_difference():
-    runs = [
-        *_seeds(UNIFORM, [0.1, 0.2, 0.3, 0.4, 0.5]),
-        *_seeds("visited/-", [0.2, 0.3, 0.4, 0.5, 0.6]),
-    ]
-    row = _board(runs)["maze/visited/-"]
-    assert row["p_bh"] > 0.10
-    assert row["verdict"] == "no clear difference"
+def test_eight_paired_seeds_and_a_clear_effect_are_better():
+    seeds = range(300, 308)
+    g = _row(
+        _board(
+            uniform={s: 0.0 for s in seeds},
+            arms={"ball": {s: 0.8 + 0.01 * (s % 3) for s in seeds}},
+        ),
+        "ball",
+    )
+    assert (
+        (g["verdict"], g["verdict_reason"]) == ("better", None)
+        and g["p_perm"] == 2 / 256
+        and g["k"] == 8
+    )
 
 
-def test_bh_threshold_is_inclusive_at_q():
-    # 3 v 3 complete separation: p = 2/20 = 0.10 exactly, a family of one -> rejected at q = 0.10.
-    runs = [
-        *_seeds(UNIFORM, [0.1, 0.2, 0.3]),
-        *_seeds("visited/-", [0.7, 0.8, 0.9]),
-    ]
-    row = _board(runs)["maze/visited/-"]
-    assert row["p_bh"] == pytest.approx(0.10)
-    assert row["verdict"] == "better"
+def test_a_tested_row_states_its_power():
+    seeds = range(300, 308)
+    g = _row(
+        _board(
+            uniform={s: 0.0 for s in seeds},
+            arms={"ball": {s: 0.8 + 0.01 * (s % 3) for s in seeds}},
+        ),
+        "ball",
+    )
+    sd = float(np.std([0.8 + 0.01 * (s % 3) for s in seeds], ddof=1))
+    assert g["min_p"] == 2 / 256
+    assert g["power_1sd"] == paired_power(effect=sd, sd_diff=sd, n=8)
+    assert g["power_1sd"] > 0.5
+    assert g["n_excluded_retries"] == 0
+    assert g["p_bh"] == 2 / 256  # a family of one
+    assert g["evidence"] == "claim"
 
 
-def test_three_fully_separated_arms_on_three_seeds_are_all_better():
-    # Each p is exactly 2/20 = 0.1 = q; a family of three must reject like one of two or four.
-    runs = [
-        *_seeds(UNIFORM, [0.1, 0.2, 0.3]),
-        *_seeds("visited/-", [0.7, 0.8, 0.9]),
-        *_seeds("walk/rnd", [0.6, 0.7, 0.8]),
-        *_seeds("ball/rnd", [0.5, 0.6, 0.7]),
-    ]
-    board = _board(runs)
-    for arm in ("maze/visited/-", "maze/walk/rnd", "maze/ball/rnd"):
-        assert board[arm]["p_perm"] == pytest.approx(0.1)
-        assert board[arm]["p_bh"] == pytest.approx(0.1)
-        assert board[arm]["verdict"] == "better", arm
+def test_equal_differences_have_no_spread_and_no_stated_power():
+    seeds = range(300, 308)
+    g = _row(
+        _board(uniform={s: 0.0 for s in seeds}, arms={"ball": {s: 0.5 for s in seeds}}),
+        "ball",
+    )
+    assert (g["power_1sd"], g["verdict"]) == (0.0, "better")
+
+
+def test_eight_paired_seeds_below_uniform_are_worse():
+    seeds = range(300, 308)
+    g = _row(
+        _board(
+            uniform={s: 0.5 + 0.01 * (s % 3) for s in seeds},
+            arms={"ball": {s: 0.1 for s in seeds}},
+        ),
+        "ball",
+    )
+    assert (g["verdict"], g["p_bh"], g["prob_improvement"]) == ("worse", 2 / 256, 0.0)
+
+
+def test_differences_of_both_signs_are_no_clear_difference():
+    seeds = range(300, 308)
+    swing = [0.1, -0.1, 0.2, -0.2, 0.1, -0.1, 0.05, -0.04]
+    g = _row(
+        _board(
+            uniform={s: 0.5 for s in seeds},
+            arms={"ball": {s: 0.5 + d for s, d in zip(seeds, swing, strict=True)}},
+        ),
+        "ball",
+    )
+    assert g["p_bh"] > 0.10
+    assert (g["verdict"], g["verdict_reason"]) == ("no clear difference", None)
 
 
 def test_bh_family_is_per_group():
-    separated = [0.5, 0.6, 0.7, 0.8, 0.9]
-    low = [0.0, 0.1, 0.1, 0.2, 0.1]
-    group_a = [*_seeds(UNIFORM, low), *_seeds("visited/-", separated)]
+    seeds = range(300, 308)
+    low = {s: 0.1 + 0.01 * (s % 3) for s in seeds}
+    group_a = [
+        *(_run(UNIFORM, seed=s, auc=a) for s, a in low.items()),
+        *(_run("visited/-", seed=s, auc=0.8) for s in seeds),
+    ]
     alone = _board(group_a)["maze/visited/-"]
     # Group B has many arms that do not differ from its uniform; they must not dilute group A.
     group_b = [
-        *_seeds(UNIFORM, low, group="arm_sparse"),
+        *(_run(UNIFORM, group="arm_sparse", seed=s, auc=a) for s, a in low.items()),
         *(
-            run
+            _run(config, group="arm_sparse", seed=s, auc=a)
             for config in ("visited/-", "walk/rnd", "ball/rnd", "genetic/rnd")
-            for run in _seeds(config, low, group="arm_sparse")
+            for s, a in low.items()
         ),
     ]
     both = _board([*group_a, *group_b])
     assert both["maze/visited/-"]["p_perm"] == alone["p_perm"]
-    assert both["maze/visited/-"]["p_bh"] == alone["p_bh"] == pytest.approx(2 / 252)
+    assert both["maze/visited/-"]["p_bh"] == alone["p_bh"] == 2 / 256
     assert both["maze/visited/-"]["verdict"] == "better"
 
 
-def test_bh_family_is_every_arm_of_the_group_against_uniform():
-    # Inside one group the family does grow: 2 arms -> the separated arm's p doubles.
-    runs = [
-        *_seeds(UNIFORM, [0.0, 0.1, 0.1, 0.2, 0.1]),
-        *_seeds("visited/-", [0.5, 0.6, 0.7, 0.8, 0.9]),
-        *_seeds("buffer_scored/inverted[inner=rnd]", [0.0, 0.1, 0.1, 0.2, 0.1]),
-    ]
-    board = _board(runs)
-    assert board["maze/visited/-"]["p_perm"] == pytest.approx(2 / 252)
-    assert board["maze/visited/-"]["p_bh"] == pytest.approx(4 / 252)
-    assert board["maze/buffer_scored/inverted[inner=rnd]"]["p_bh"] == 1.0
-    assert "p_perm" in board["maze/uniform/-"]
-    assert board["maze/uniform/-"]["p_perm"] is None  # uniform is not in its own family
+def test_bh_family_is_every_tested_arm_of_the_group_against_uniform():
+    # Inside one group the family does grow: 2 tested arms -> the separated arm's p doubles.
+    seeds = range(300, 308)
+    low = {s: 0.1 + 0.01 * (s % 3) for s in seeds}
+    board = _board(
+        uniform=low,
+        arms={"ball": {s: 0.8 for s in seeds}, "walk": dict(low)},
+    )
+    assert _row(board, "ball")["p_perm"] == 2 / 256
+    assert _row(board, "ball")["p_bh"] == pytest.approx(4 / 256)
+    assert _row(board, "walk")["p_bh"] == 1.0
+    assert "p_perm" in _row(board, "uniform")
+    assert _row(board, "uniform")["p_perm"] is None  # uniform is not in its own family
+
+
+def test_bh_runs_only_over_arms_with_eight_paired_seeds():
+    seeds = range(300, 308)
+    low = {s: 0.1 + 0.01 * (s % 3) for s in seeds}
+    alone = _row(_board(uniform=low, arms={"ball": {s: 0.8 for s in seeds}}), "ball")
+    board = _board(
+        uniform=low,
+        arms={
+            "ball": {s: 0.8 for s in seeds},
+            "walk": {s: 0.9 for s in range(300, 305)},  # 5 paired seeds: not tested
+            "genetic": {s: 0.1 for s in range(300, 307)},  # 7 paired seeds: not tested
+        },
+    )
+    assert _row(board, "ball")["p_bh"] == alone["p_bh"] == 2 / 256
+    for method, k in (("walk", 5), ("genetic", 7)):
+        row = _row(board, method)
+        assert row["p_perm"] is not None  # described ...
+        assert row["p_bh"] is None  # ... but not in the family
+        assert (row["verdict"], row["verdict_reason"]) == (
+            "not tested",
+            f"{k} paired seeds, 8 needed",
+        )
 
 
 def test_all_zero_both_sides_is_no_signal():
-    runs = [
-        *_seeds(UNIFORM, [0.0] * 5),
-        *_seeds("visited/-", [0.0] * 5),
-        *_seeds("walk/rnd", [0.5, 0.6, 0.7, 0.8, 0.9]),
-    ]
-    board = _board(runs)
-    row = board["maze/visited/-"]
+    seeds = range(300, 308)
+    board = _board(
+        uniform={s: 0.0 for s in seeds},
+        arms={"visited": {s: 0.0 for s in seeds}, "walk": {s: 0.8 for s in seeds}},
+    )
+    row = _row(board, "visited")
     assert row["verdict"] == "no signal"
+    assert row["verdict_reason"] is None
     assert row["p_perm"] == 1.0  # shown, but no test was performed
     assert row["p_bh"] is None  # so it is not in the BH family
     assert row["prob_improvement"] == 0.5
-    assert board["maze/walk/rnd"]["p_bh"] == pytest.approx(2 / 252)
-    assert board["maze/walk/rnd"]["verdict"] == "better"
-
-
-def test_no_signal_arms_do_not_enlarge_the_bh_family():
-    uniform = _seeds(UNIFORM, [0.0] * 5)
-    separated = _seeds("walk/rnd", [0.5, 0.6, 0.7, 0.8, 0.9])
-    alone = _board([*uniform, *separated])["maze/walk/rnd"]
-    crowded = _board(
-        [
-            *uniform,
-            *separated,
-            *_seeds("visited/-", [0.0] * 5),
-            *_seeds("ball/rnd", [0.0] * 5),
-        ]
-    )
-    assert crowded["maze/walk/rnd"]["p_bh"] == alone["p_bh"] == pytest.approx(2 / 252)
-    for arm in ("maze/visited/-", "maze/ball/rnd"):
-        assert crowded[arm]["verdict"] == "no signal"
-        assert crowded[arm]["p_perm"] == 1.0
-        assert crowded[arm]["p_bh"] is None
+    assert _row(board, "walk")["p_bh"] == 2 / 256
+    assert _row(board, "walk")["verdict"] == "better"
 
 
 def test_zero_arm_against_nonzero_uniform_is_not_no_signal():
-    runs = [
-        *_seeds(UNIFORM, [0.5, 0.6, 0.7, 0.8, 0.9]),
-        *_seeds("visited/-", [0.0] * 5),
-    ]
-    assert _board(runs)["maze/visited/-"]["verdict"] == "worse"
+    seeds = range(300, 308)
+    board = _board(
+        uniform={s: 0.5 + 0.01 * (s % 3) for s in seeds},
+        arms={"visited": {s: 0.0 for s in seeds}},
+    )
+    assert _row(board, "visited")["verdict"] == "worse"
 
 
-def test_round_one_with_three_seeds_is_suggestive():
+def test_round_one_with_three_seeds_is_suggestive_and_not_tested():
     runs = [
         *_seeds(UNIFORM, [0.1, 0.2, 0.3], round=1),
         *_seeds("visited/-", [0.7, 0.8, 0.9], round=1),
     ]
     row = _board(runs, round=1)["maze/visited/-"]
     assert row["evidence"] == "suggestive"
-    assert row["p_perm"] == pytest.approx(2 / 20)
-    assert row["verdict"] == "better"
+    assert row["p_perm"] == 2 / 8
+    assert (row["verdict"], row["verdict_reason"]) == (
+        "not tested",
+        "3 paired seeds, 8 needed",
+    )
+
+
+def test_round_one_with_eight_paired_seeds_is_tested():
+    seeds = range(100, 108)
+    g = _row(
+        _board(
+            round=1,
+            uniform={s: 0.1 for s in seeds},
+            arms={"ball": {s: 0.8 + 0.01 * (s % 3) for s in seeds}},
+        ),
+        "ball",
+    )
+    assert (g["evidence"], g["verdict"], g["p_bh"]) == ("suggestive", "better", 2 / 256)
 
 
 def test_round_one_with_two_seeds_gets_no_verdict():
@@ -718,15 +880,13 @@ def test_round_one_with_two_seeds_gets_no_verdict():
     ]
     row = _board(runs, round=1)["maze/visited/-"]
     assert row["k"] == 2
-    assert row["verdict"] == TOO_FEW
-    assert row["p_perm"] is None
+    assert row["verdict"] == "not tested"
     assert row["p_bh"] is None
     assert row["evidence"] == "suggestive"
-    assert row["ci_low"] is not None  # k >= 2 still gets an interval
+    assert row["ci_low"] is not None  # its own three seeds get an interval
 
 
 def test_final_round_with_two_seeds_gets_no_verdict_and_no_bh_entry():
-    # Ruling A: 2 v 2 has smallest exact p = 2/6 > 0.10, so it can never reject; it is not tested.
     runs = [
         *_seeds(UNIFORM, [0.1, 0.2]),
         *_seeds("visited/-", [0.7, 0.8]),
@@ -736,12 +896,15 @@ def test_final_round_with_two_seeds_gets_no_verdict_and_no_bh_entry():
     for arm in ("maze/visited/-", "maze/walk/rnd"):
         row = board[arm]
         assert row["k"] == 2
-        assert row["verdict"] == TOO_FEW
-        assert row["p_perm"] is None
+        assert (row["verdict"], row["verdict_reason"]) == (
+            "not tested",
+            "2 paired seeds, 8 needed",
+        )
         assert row["p_bh"] is None
         assert row["evidence"] == "claim"
     assert board["maze/visited/-"]["prob_improvement"] == 1.0  # still described
     assert board["maze/visited/-"]["mean_diff_vs_uniform"] == pytest.approx(0.6)
+    assert board["maze/walk/rnd"]["n_iqm"] == 3
 
 
 # --- leaderboards: rounds 0 and 1 (ruling B: per-arm seeds, pairwise k, any status) ---------------
@@ -762,16 +925,12 @@ def test_early_round_arm_pruned_after_one_seed_does_not_lower_another_arms_k():
     assert full["k"] == 3
     assert full["aucs_k"] == [0.7, 0.8, 0.9]
     assert full["uniform_aucs_k"] == [0.1, 0.2, 0.3]
-    assert full["p_perm"] == pytest.approx(2 / 20)
-    assert full["p_bh"] == pytest.approx(
-        2 / 20
-    )  # the one-seed arm is not in the family
-    assert full["verdict"] == "better"
+    assert full["p_perm"] == 2 / 8
+    assert full["verdict"] == "not tested"
     assert short["k"] == 1
     assert short["aucs_k"] == [0.5]
     assert short["uniform_aucs_k"] == [0.1]
-    assert short["verdict"] == ONE_SEED
-    assert short["p_perm"] is None
+    assert short["verdict"] == "not tested"
     assert short["p_bh"] is None
     assert uniform["k"] == 3
     assert uniform["iqm_k"] == pytest.approx(0.2)
@@ -782,7 +941,7 @@ def test_early_round_arm_pruned_after_one_seed_does_not_lower_another_arms_k():
 
 def test_early_round_iqm_and_ci_use_the_arms_own_ok_seeds():
     # Uniform has two ok seeds, the arm three: the arm's IQM and CI use all three of its own;
-    # the comparison uses the first two of each side.
+    # the comparison uses the two seeds they share.
     runs = [
         *_seeds(UNIFORM, [0.1, 0.3], round=1),
         *_seeds("visited/-", [0.2, 0.4, 0.9], round=1),
@@ -799,8 +958,10 @@ def test_early_round_iqm_and_ci_use_the_arms_own_ok_seeds():
     assert row["seeds_used"] == [0, 1]
     assert row["uniform_aucs_k"] == [0.1, 0.3]
     assert row["mean_diff_vs_uniform"] == pytest.approx(0.1)
-    assert row["raw_diff_vs_uniform"] == pytest.approx(0.3)  # IQM 0.5 - IQM 0.2
-    assert row["verdict"] == TOO_FEW
+    assert row["raw_diff_vs_uniform"] == pytest.approx(
+        0.1
+    )  # the paired mean difference
+    assert row["verdict"] == "not tested"
     assert row["normalised"] == 1.0
 
 
@@ -812,7 +973,7 @@ def test_early_round_pairwise_k_is_limited_by_the_arm():
     row = _board(runs, round=1)["maze/visited/-"]
     assert row["k"] == 2
     assert row["uniform_aucs_k"] == [0.1, 0.2]
-    assert row["verdict"] == TOO_FEW
+    assert row["verdict"] == "not tested"
 
 
 def test_early_round_lists_an_arm_pruned_later_with_its_status():
@@ -855,18 +1016,21 @@ def test_early_round_lists_an_arm_pruned_later_with_its_status():
 
 
 def test_early_round_bh_family_is_the_groups_tested_arms():
-    runs = [
-        *_seeds(UNIFORM, [0.1, 0.2, 0.3], round=1),
-        *_seeds("visited/-", [0.7, 0.8, 0.9], round=1),
-        *_seeds("ball/rnd", [0.1, 0.2, 0.3], round=1),
-        *_seeds("walk/rnd", [0.5, 0.6], round=1),
-    ]
-    board = _board(runs, round=1)
-    assert board["maze/visited/-"]["p_perm"] == pytest.approx(2 / 20)
-    assert board["maze/visited/-"]["p_bh"] == pytest.approx(4 / 20)  # family of two
-    assert board["maze/visited/-"]["verdict"] == "no clear difference"
-    assert board["maze/ball/rnd"]["p_bh"] == 1.0
-    assert board["maze/walk/rnd"]["p_bh"] is None
+    seeds = range(100, 108)
+    low = {s: 0.1 + 0.01 * (s % 3) for s in seeds}
+    board = _board(
+        round=1,
+        uniform=low,
+        arms={
+            "visited": {s: 0.8 for s in seeds},
+            "ball": dict(low),
+            "walk": {100: 0.5, 101: 0.6},
+        },
+    )
+    assert _row(board, "visited")["p_perm"] == 2 / 256
+    assert _row(board, "visited")["p_bh"] == pytest.approx(4 / 256)  # family of two
+    assert _row(board, "ball")["p_bh"] == 1.0
+    assert _row(board, "walk")["p_bh"] is None
 
 
 def test_early_round_uniforms_own_seed_count_is_not_a_compared_k():
@@ -909,8 +1073,11 @@ def test_round_zero_is_descriptive_with_no_verdict():
     ]
     row = _board(runs, round=0)["maze/visited/-"]
     assert row["evidence"] == "descriptive"
-    assert row["verdict"] == ONE_SEED
-    assert row["p_perm"] is None
+    assert (row["verdict"], row["verdict_reason"]) == (
+        "not tested",
+        "1 paired seeds, 8 needed",
+    )
+    assert row["p_bh"] is None
 
 
 def test_round_zero_orders_by_iqm_then_label():
@@ -940,7 +1107,7 @@ def test_worked_example_numbers():
         A:           0.6, 0.5, 0.7, 0.9, 0.4
         B:           0.3, 0.1, 0.4, 0.2, 0.3
 
-    k = 5 (every arm has five ok seeds).
+    Every arm has five ok seeds, all first attempts, so each pairs with uniform on k = 5.
 
     IQM (5 values: drop the lowest and the highest, average the middle three):
         U sorted 0.1 0.2 0.2 0.2 0.3 -> (0.2 + 0.2 + 0.2) / 3 = 0.2
@@ -949,30 +1116,25 @@ def test_worked_example_numbers():
 
     Normalised (uniform = 0, best = A = 1): (iqm - 0.2) / (0.6 - 0.2)
         U 0, A 1, B (0.8/3 - 0.2) / 0.4 = 1/6 = 0.1667
-    Raw IQM difference from uniform: A 0.4, B 0.8/3 - 0.2 = 0.0667.
 
-    Means: U 1.0/5 = 0.20, A 3.1/5 = 0.62, B 1.3/5 = 0.26.
-    Difference of means from uniform: A 0.42, B 0.06.
+    Paired differences, seed by seed:
+        A - U: 0.4, 0.4, 0.4, 0.7, 0.2  -> mean 2.1 / 5 = 0.42
+        B - U: 0.1, 0.0, 0.1, 0.0, 0.1  -> mean 0.3 / 5 = 0.06
+    `raw_diff_vs_uniform` and `mean_diff_vs_uniform` are both this mean.
 
-    Exact two-sided permutation test (252 ways to split 10 values into 5 and 5):
-        A: every A value is above every U value, so only the observed split and its mirror
-           image reach |diff| >= 0.42: p = 2/252 = 0.00794.
-        B: in tenths the pooled values are 1 1 2 2 2 2 3 3 3 4 (sum 23). A split whose first
-           half sums to s has |diff| = |2s - 23| / 50, and the observed |diff| is 0.06, so a
-           split counts when s <= 10 or s >= 13. A half summing to s leaves a half summing to
-           23 - s, so the two cases are equally many. Halves with s <= 10, by how many 1s,
-           2s, 3s and 4s they take:
-             s = 8:  (2,3,0,0) -> 1 * 4 = 4
-             s = 9:  (2,2,1,0) -> 1 * 6 * 3 = 18;  (1,4,0,0) -> 2 * 1 = 2
-             s = 10: (2,2,0,1) -> 6;  (2,1,2,0) -> 4 * 3 = 12;  (1,3,1,0) -> 2 * 4 * 3 = 24
-           4 + 20 + 42 = 66 halves, so p = 2 * 66 / 252 = 132/252 = 0.5238.
+    Exact sign-flip test (2^5 = 32 sign patterns of the differences):
+        A: every difference is positive, so only the observed pattern and its mirror image
+           reach |mean| >= 0.42: p = 2/32 = 0.0625, the smallest p five seeds can give.
+        B: the two zeros take either sign without changing the mean, so the 32 patterns are
+           4 copies of the 8 patterns of 0.1, 0.1, 0.1, of which 2 (all +, all -) reach
+           |sum| = 0.3: p = 4 * 2 / 32 = 0.25.
 
-    Benjamini-Hochberg over the group's family of two (A and B against uniform):
-        smallest p (A): 2/252 * 2/1 = 4/252 = 0.0159;  largest (B): 132/252 * 2/2 = 132/252.
-        A: 0.0159 <= 0.10 and its mean is above uniform's -> better.
-        B: 0.5238 > 0.10 -> no clear difference.
+    No verdict: 5 paired seeds are fewer than the 8 a verdict needs, so both are "not tested"
+    ("5 paired seeds, 8 needed"), with no BH-adjusted p. At 0.05 five seeds could never
+    reject (2/32 > 0.05), so the stated power is 0 for both.
 
-    Probability of improvement, P(arm > U) + P(arm = U) / 2 over the 25 seed pairs:
+    Probability of improvement, P(arm > U) + P(arm = U) / 2 over the 25 pairs of the 5
+    paired values:
         A: all 25 pairs above -> 1.
         B: 0.1 -> 0 above, 1 tie = 0.5;  0.2 -> 1 above, 3 ties = 2.5;
            0.3 (twice) -> 4 above, 1 tie = 4.5 each = 9;  0.4 -> 5 above = 5.
@@ -1002,20 +1164,24 @@ def test_worked_example_numbers():
     assert u["normalised"] == 0.0
     assert a["normalised"] == 1.0
     assert b["normalised"] == pytest.approx(1 / 6)
-    assert a["raw_diff_vs_uniform"] == pytest.approx(0.4)
-    assert b["raw_diff_vs_uniform"] == pytest.approx(0.8 / 3 - 0.2)
+    assert a["raw_diff_vs_uniform"] == pytest.approx(0.42)
+    assert b["raw_diff_vs_uniform"] == pytest.approx(0.06)
     assert a["mean_diff_vs_uniform"] == pytest.approx(0.42)
     assert b["mean_diff_vs_uniform"] == pytest.approx(0.06)
 
-    assert a["p_perm"] == pytest.approx(2 / 252)
-    assert b["p_perm"] == pytest.approx(132 / 252)
-    assert a["p_bh"] == pytest.approx(4 / 252)
-    assert b["p_bh"] == pytest.approx(132 / 252)
+    assert a["p_perm"] == 2 / 32
+    assert b["p_perm"] == 8 / 32
+    assert (a["min_p"], b["min_p"]) == (2 / 32, 2 / 32)
+    assert (a["power_1sd"], b["power_1sd"]) == (0.0, 0.0)
+    assert a["p_bh"] is None and b["p_bh"] is None
     assert a["prob_improvement"] == 1.0
     assert b["prob_improvement"] == pytest.approx(17 / 25)
 
-    assert a["verdict"] == "better"
-    assert b["verdict"] == "no clear difference"
+    for row in (a, b):
+        assert (row["verdict"], row["verdict_reason"]) == (
+            "not tested",
+            "5 paired seeds, 8 needed",
+        )
     assert u["verdict"] is None
     assert u["p_perm"] is None
     assert a["aucs_k"] == [0.6, 0.5, 0.7, 0.9, 0.4]  # seed order, as run
@@ -1181,7 +1347,9 @@ def test_a_frozen_format_1_report_at_the_final_round_is_not_comparable():
     )
     assert cross_check(rows, report) == [NOT_COMPARABLE]
     board = {r["arm"]: r for r in rows}
-    assert board["maze/visited/-"]["aucs_k"] == [0.6, 0.7, 0.5]  # seeds 0, 2, 3
+    # Paired with uniform on seeds 0, 2, 3, 4; 1001 retried a slot uniform ran as seed 1.
+    assert board["maze/visited/-"]["aucs_k"] == [0.6, 0.7, 0.5, 0.4]
+    assert board["maze/visited/-"]["n_excluded_retries"] == 1
     assert board["maze_trap[trap_scale=2.0]/visited/-"]["group_flags"] == ["anchorless"]
     assert board["arm_sparse/visited/-"]["group_flags"] == ["unscaled"]
 
@@ -1294,8 +1462,9 @@ def _group_state(
 
 def _e2e_states() -> tuple[list[ArmState], dict[GroupKey, GroupState], list[Decision]]:
     """`maze` complete on the final round (3 planned seeds): uniform, ball, and a
-    visited_count arm whose settings are not in key order, all with every seed; genetic
-    pruned there on 1 ok seed; phased failed there with no ok seed; point cut at rung 1.
+    visited_count arm whose settings are not in key order, all with every seed; walk live
+    there on 2 ok seeds; genetic pruned there on 1 ok seed; phased failed there with no ok
+    seed; point cut at rung 1.
     `arm_sparse` partial at rung 1 (2 planned): uniform and visited with every seed, walk
     on the rung with no result yet."""
     vc = Arm(
@@ -1314,6 +1483,11 @@ def _e2e_states() -> tuple[list[ArmState], dict[GroupKey, GroupState], list[Deci
             _arm("maze", "ball", "rnd"), "final", 2, {1: [0.3, 0.3], 2: [0.5, 0.6, 0.7]}
         ),
         _state(vc, "final", 2, {1: [0.2, 0.2], 2: [0.4, 0.3, 0.5]}),
+        # walk is live on 2 of the 3 planned seeds (stopped by the budget mid-round): the
+        # report leaves it unranked on its own 2 seeds, and the others keep their own 3.
+        _state(
+            _arm("maze", "walk", "rnd"), "final", 2, {1: [0.3, 0.3], 2: [0.45, 0.25]}
+        ),
         _state(_arm("maze", "genetic", "rnd"), "pruned", 2, {1: [0.4, 0.4], 2: [0.99]}),
         _state(_arm("maze", "phased"), "failed", 2, {1: [0.2, 0.2], 2: [None, None]}),
         _state(_arm("maze", "point"), "pruned", 1, {1: [0.0, 0.0]}),
@@ -1400,6 +1574,10 @@ def test_a_real_format_2_report_matches_the_leaderboards_built_from_the_same_run
     )
     assert maze["ranked"] and sparse["state"] == "partial" and sparse["rung"] == 1
     assert {a["status"] for a in maze["arms"]} == {"final", "pruned", "failed"}
+    # A live arm short of seeds at the final round, unranked by the report: the leaderboard
+    # must score it, and every other arm, on its own ok seeds to match.
+    (short,) = [a for a in maze["arms"] if a["short_seeds"] and a["status"] == "final"]
+    assert (short["method"], short["seeds_ok"], short["rank"]) == ("walk", 2, None)
     assert "maze/visited_count[p_task=0.5,count=neighbour]/visit_count" in {
         a["label"] for a in maze["arms"]
     }
@@ -1437,12 +1615,12 @@ def test_a_real_format_2_report_matches_the_leaderboards_built_from_the_same_run
     tables = read_result_tables(conn)
     assert tables["cross_check"] == []
     (meta,) = tables["analysis_meta"]
-    # maze: uniform, ball, visited_count (genetic and phased are expected absent);
+    # maze: uniform, ball, visited_count, walk (genetic and phased are expected absent);
     # arm_sparse: uniform, visited (walk has no ok seed).
     assert (meta["cross_check"], meta["mismatches"], meta["arms_compared"]) == (
         "match",
         0,
-        5,
+        6,
     )
 
 

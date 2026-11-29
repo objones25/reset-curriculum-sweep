@@ -9,13 +9,14 @@ Pure functions over `RunRecord`s and plain rows; no I/O. Rules (design spec sect
   (`sweep.report.build_report`, spec 8.2): each report group at its own rung, arm by arm on
   `arm_id`. A group with no ranked `uniform` is anchorless here and unscaled in the report:
   neither normalises it.
-- Rounds 0 and 1 are descriptive: every arm with an ok seed is listed whatever its status,
-  scored on its own ok seeds, and compared with `uniform` pairwise (see `leaderboards`).
-- Verdicts: an exact two-sided permutation test on the difference of means of the arm's and
-  `uniform`'s k values, k >= 3, Benjamini-Hochberg adjusted within the group (one family =
-  every tested arm of the group at that round against the group's `uniform`; an arm that is
-  all zeros against an all-zero `uniform` is "no signal" and is not tested), rejected at
-  q = 0.10.
+- Rounds 0 and 1 are descriptive: every arm with an ok seed is listed whatever its status.
+  At every round each arm is scored on its own ok seeds and compared with `uniform` on the
+  seeds they share (spec 8.3, see `leaderboards`).
+- Verdicts: an exact two-sided sign-flip test on the seed-paired differences
+  (`paired.sign_flip_p`), only with at least `paired.MIN_PAIRED_SEEDS_FOR_VERDICT` (8)
+  paired seeds, Benjamini-Hochberg adjusted within the group (one family = every tested arm
+  of the group at that round against the group's `uniform`; an arm that is all zeros against
+  an all-zero `uniform` is "no signal" and is not tested), rejected at q = 0.10.
 - Duplicate training (`duplicate_training`, spec 5.8): the scheduler's duplicate classes per
   group and round, with a run whose fingerprint is not known reported as unknown, never as
   "no duplicates".
@@ -31,25 +32,28 @@ from typing import Any, Final
 
 import numpy as np
 
-from resetsweep.results.inference import (
-    bh_adjust,
-    permutation_p,
-    prob_improvement,
-    rejects,
+from resetsweep.results.inference import bh_adjust, prob_improvement, rejects
+from resetsweep.results.paired import (
+    MIN_PAIRED_SEEDS_FOR_VERDICT,
+    min_attainable_p,
+    paired_diffs,
+    paired_power,
+    sign_flip_p,
 )
 from resetsweep.results.records import RunRecord
 from resetsweep.sweep.arms import group_label
 from resetsweep.sweep.duplicates import RunKey, duplicate_classes
 from resetsweep.sweep.report import REPORT_FORMAT
-from resetsweep.sweep.scheduler import ANCHOR_METHOD, LIVE_STATUSES
+from resetsweep.sweep.scheduler import ANCHOR_METHOD, LIVE_STATUSES, RETRY_SEED_OFFSET
 from resetsweep.sweep.stats import bootstrap_ci, iqm, normalise
 
 _log = logging.getLogger(__name__)
 
 FINAL_ROUND: Final = 2
 BH_Q: Final = 0.10
-# A comparison is tested only with at least this many seeds per side: 2 against 2 has a
-# smallest exact p of 2/6, which can never be rejected at q = 0.10.
+# The two-arm contrasts (`contrasts`, `questions.dense_check`) test only with at least this
+# many seeds per side: 2 against 2 has a smallest exact p of 2/6, never rejected at q = 0.10.
+# The leaderboard needs `paired.MIN_PAIRED_SEEDS_FOR_VERDICT` paired seeds instead.
 MIN_SEEDS_VERDICT: Final = 3
 # Absolute: both sides compute the same IQM and normalisation in float64.
 CROSS_CHECK_TOLERANCE: Final = 1e-12
@@ -57,8 +61,7 @@ NOT_COMPARABLE_OLD_REPORT: Final = (
     "not comparable: the report has no seed_policy (written before 2026-11-28)"
 )
 
-# The leaderboard's common-seed floor: a group with fewer common ok seeds is flagged. Kept here
-# since the sweep's report (spec 8.1, task 9) has no common seed count; task 26 replaces it.
+# A group where no arm shares this many paired seeds with `uniform` is flagged.
 MIN_COMMON_SEEDS: Final = 2
 
 EVIDENCE: Final[Mapping[int, str]] = {
@@ -72,6 +75,9 @@ VERDICT_NO_DIFFERENCE: Final = "no clear difference"
 VERDICT_NO_SIGNAL: Final = "no signal"
 VERDICT_ONE_SEED: Final = "1 seed — no verdict"
 VERDICT_TOO_FEW_SEEDS: Final = "fewer than 3 seeds — no verdict"
+# A leaderboard row below `MIN_PAIRED_SEEDS_FOR_VERDICT` paired seeds, and an untested
+# two-arm contrast or dense-task row.
+VERDICT_NOT_TESTED: Final = "not tested"
 
 FLAG_ANCHORLESS: Final = "anchorless"
 FLAG_UNSCALED: Final = "unscaled"
@@ -307,43 +313,64 @@ def _sort_group(pairs: list[tuple[Row, Mapping[str, Any]]]) -> None:
     pairs.sort(key=lambda pair: (-pair[0]["iqm_k"], pair[0]["arm"]))
 
 
+def _by_seed(m: Mapping[str, Any]) -> dict[int, float]:
+    return dict(zip(m["ok_seeds"], m["aucs_ok"], strict=True))
+
+
+def _power_1sd(diffs: Sequence[float]) -> float:
+    """Simulated power for a true effect of one sd of the row's own differences, at their
+    count; 0.0 when they have no spread or fewer than two."""
+    if len(diffs) < 2:
+        return 0.0
+    sd = float(np.std(diffs, ddof=1))
+    if sd == 0.0:
+        return 0.0
+    return paired_power(effect=sd, sd_diff=sd, n=len(diffs))
+
+
 def _compare_with_uniform(
     pairs: Sequence[tuple[Row, Mapping[str, Any]]],
     uniform: tuple[Row, Mapping[str, Any]],
-    *,
-    round: int,
 ) -> None:
-    """Fill the comparison fields of every arm but `uniform`, in place. Both sides use their
-    first k ok seeds: k is the group's common count at the final round (already in the row),
-    and min(the arm's, uniform's ok seeds) below it."""
+    """Fill the comparison fields of every arm but `uniform`, in place, on the seeds the
+    arm shares with `uniform` (`paired.paired_diffs`)."""
     u_entry, u_member = uniform
+    u_values = _by_seed(u_member)
     tested: list[Row] = []
     for e, m in pairs:
         if e is u_entry:
             continue
-        if round != FINAL_ROUND:
-            k = min(m["seeds_ok"], u_member["seeds_ok"])
-            e["k"] = k
-            e["seeds_used"] = list(m["ok_seeds"][:k])
-            e["aucs_k"] = list(m["aucs_ok"][:k])
-        k = e["k"]
-        a = e["aucs_k"]
-        b = list(u_member["aucs_ok"][:k])
+        values = _by_seed(m)
+        paired = paired_diffs(values, u_values)
+        k = len(paired.bases)
+        seed_of = {seed % RETRY_SEED_OFFSET: seed for seed in values}
+        seeds = [seed_of[base] for base in paired.bases]
+        a = [values[seed] for seed in seeds]
+        b = [u_values[seed] for seed in seeds]
+        e["k"] = k
+        e["seeds_used"] = seeds
+        e["aucs_k"] = a
         e["uniform_aucs_k"] = b
-        e["raw_diff_vs_uniform"] = e["iqm_k"] - u_entry["iqm_k"]
-        e["mean_diff_vs_uniform"] = float(np.mean(a) - np.mean(b))
+        e["n_excluded_retries"] = paired.n_excluded_retries
+        e["verdict"] = VERDICT_NOT_TESTED
+        e["verdict_reason"] = f"{k} paired seeds, {MIN_PAIRED_SEEDS_FOR_VERDICT} needed"
+        if k == 0:
+            continue
+        mean_diff = float(np.mean(paired.diffs))
+        e["mean_diff_vs_uniform"] = mean_diff
+        e["raw_diff_vs_uniform"] = mean_diff
         e["prob_improvement"] = prob_improvement(a, b)
-        if k == 1:
-            e["verdict"] = VERDICT_ONE_SEED
-        elif k < MIN_SEEDS_VERDICT:
-            e["verdict"] = VERDICT_TOO_FEW_SEEDS
-        elif all(v == 0.0 for v in (*a, *b)):
+        e["p_perm"] = sign_flip_p(paired.diffs)
+        e["min_p"] = min_attainable_p(k)
+        e["power_1sd"] = _power_1sd(paired.diffs)
+        if k < MIN_PAIRED_SEEDS_FOR_VERDICT:
+            continue
+        e["verdict_reason"] = None
+        if all(v == 0.0 for v in (*a, *b)):
             # Nothing to test: the p-value is 1 by construction, and the arm stays out of
             # the BH family so it cannot dilute the arms that were tested.
-            e["p_perm"] = 1.0
             e["verdict"] = VERDICT_NO_SIGNAL
         else:
-            e["p_perm"] = permutation_p(a, b)
             tested.append(e)
     if not tested:
         return
@@ -362,12 +389,12 @@ def _entry(
     group: str,
     m: Mapping[str, Any],
     round: int,
-    n: int,
     *,
     statuses_authoritative: bool,
 ) -> Row:
-    """One arm's row, scored on its first `n` ok seeds (ok runs are in seed order)."""
-    aucs = list(m["aucs_ok"][:n])
+    """One arm's row, scored on all its ok seeds (ok runs are in seed order)."""
+    aucs = list(m["aucs_ok"])
+    n = len(aucs)
     ci_low, ci_high = bootstrap_ci(np.asarray(aucs), seed=0) if n >= 2 else (None, None)
     return {
         "group": group,
@@ -389,15 +416,19 @@ def _entry(
         "ci_high": ci_high,
         "normalised": None,
         "k": n,
-        "seeds_used": list(m["ok_seeds"][:n]),
+        "seeds_used": list(m["ok_seeds"]),
         "aucs_k": list(aucs),
         "uniform_aucs_k": None,
+        "n_excluded_retries": None,
         "raw_diff_vs_uniform": None,
         "mean_diff_vs_uniform": None,
         "p_perm": None,
+        "min_p": None,
+        "power_1sd": None,
         "p_bh": None,
         "prob_improvement": None,
         "verdict": None,
+        "verdict_reason": None,
         "evidence": EVIDENCE[round],
         "statuses": "authoritative" if statuses_authoritative else "inferred",
         "status": m["status"],
@@ -412,19 +443,8 @@ def _group_board(
     *,
     statuses_authoritative: bool,
 ) -> list[Row]:
-    # Final round: the sweep's common seed count. Earlier rounds: each arm's own ok seeds.
-    common = min(m["seeds_ok"] for m in members) if round == FINAL_ROUND else None
     pairs = [
-        (
-            _entry(
-                group,
-                m,
-                round,
-                m["seeds_ok"] if common is None else common,
-                statuses_authoritative=statuses_authoritative,
-            ),
-            m,
-        )
+        (_entry(group, m, round, statuses_authoritative=statuses_authoritative), m)
         for m in members
     ]
     anchors = [pair for pair in pairs if pair[0]["method"] == ANCHOR_METHOD]
@@ -442,7 +462,7 @@ def _group_board(
         else:
             for e, _ in pairs:
                 e["normalised"] = normalise(e["iqm_k"], low=low, high=high)
-        _compare_with_uniform(pairs, anchors[0], round=round)
+        _compare_with_uniform(pairs, anchors[0])
     else:
         flags.append(FLAG_ANCHORLESS)
     # uniform's own row carries its seed count, not a compared k: leave it out when there
@@ -464,52 +484,58 @@ def leaderboards(
     round: int,
     statuses_authoritative: bool,
 ) -> list[Row]:
-    """One row per (group, arm) at `round`, groups by label, arms by IQM then label (round 0:
-    the scheduler's rung-0 key).
+    """One row per (group, arm) at `round`, groups by label, arms by IQM then label.
 
-    **Final round** (evidence ``claim``) follows the sweep's own ranking, which `cross_check`
+    **Final round** (evidence ``claim``) follows the sweep's own report, which `cross_check`
     compares. Members are the arms with an ok seed at the round and, when the statuses are
-    authoritative, a live status (`scheduler.LIVE_STATUSES`). Every member is scored on the
-    group's common seed count `k` (the fewest ok seeds among the members), using its first k
-    ok seeds in seed order.
+    authoritative, a live status (`scheduler.LIVE_STATUSES`).
 
     **Rounds 0 and 1** (``descriptive`` / ``suggestive``) list every arm with an ok seed at
-    the round, whatever its status. Each arm's IQM and CI use all of its own ok seeds there;
-    its comparison with `uniform` uses k = min(its ok seeds, uniform's ok seeds) and the
-    first k ok seeds of each side, so an arm pruned after one seed lowers nobody else's k.
+    the round, whatever its status.
 
-    Fields: `iqm_k` is the IQM of `aucs_iqm` (`n_iqm` values), with `ci_low`/`ci_high` when
-    ``n_iqm >= 2``. `k`, `seeds_used`, `aucs_k` and `uniform_aucs_k` are the seeds and values
-    compared with `uniform`. At the final round ``n_iqm == k`` and ``aucs_iqm == aucs_k``.
-    For `uniform` itself and in an anchorless group, `k`/`aucs_k` repeat `n_iqm`/`aucs_iqm`
-    and the comparison fields are None.
+    At every round (spec 8.3) each arm is scored on all of its own ok seeds, so an arm short
+    of seeds changes no other arm's score, and compared with `uniform` on the seeds the two
+    share (`paired.paired_diffs`: paired on base seed, a retried slot only with the same
+    seed).
+
+    Fields: `iqm_k` is the IQM of `aucs_iqm` (all `n_iqm` ok seeds; the name is kept for the
+    dashboard), with `ci_low`/`ci_high` when ``n_iqm >= 2``. `k` is the number of seeds
+    paired with `uniform`, and `seeds_used`, `aucs_k` and `uniform_aucs_k` are those seeds
+    and both sides' values on them, in base-seed order; `n_excluded_retries` counts the
+    shared bases left out because the two sides ran different seeds there. For `uniform`
+    itself and in an anchorless group, `k`/`aucs_k` repeat `n_iqm`/`aucs_iqm` and the
+    comparison fields are None.
 
     `normalised` maps `uniform`'s `iqm_k` to 0 and the best `iqm_k` to 1. It is None in a
     group flagged `anchorless` (no `uniform` among the members) or `unscaled` (no arm beats
     `uniform`); `insufficient_seeds` flags a group where no comparison has k >= 2
     (`uniform`'s own row does not count unless it is the only row).
 
-    Against `uniform`, for every other arm of an anchored group: `raw_diff_vs_uniform`
-    (`iqm_k` minus uniform's `iqm_k`), `mean_diff_vs_uniform` (over the k compared values:
-    the tested statistic), `prob_improvement`, and `verdict`:
+    Against `uniform`, for every other arm of an anchored group with k >= 1:
+    `mean_diff_vs_uniform` (the mean paired difference, the tested statistic) and
+    `raw_diff_vs_uniform` (the same value), `prob_improvement` over the k paired values,
+    `p_perm` (`paired.sign_flip_p`), `min_p` (the smallest p k seeds can reach, 2 / 2**k)
+    and `power_1sd` (`paired.paired_power` for a true effect of one sd of the row's own
+    differences, 0.0 when they have no spread or k < 2). With k = 0 these are None. Then
+    `verdict` and `verdict_reason`:
 
-    - ``"1 seed — no verdict"`` when k = 1;
-    - ``"fewer than 3 seeds — no verdict"`` when k = 2, at every round: 2 against 2 has a
-      smallest exact p of 2/6, so the test could never reject;
-    - ``"no signal"`` when k >= 3 and every value on both sides is 0: no test is performed,
-      `p_perm` is shown as 1.0 and `p_bh` stays None;
-    - otherwise `p_perm` (exact two-sided permutation test) and `p_bh` are set, and the
-      verdict is ``"better"``/``"worse"`` when ``p_bh <= 0.10`` (`inference.rejects`) by the sign of the
-      difference of means, else ``"no clear difference"``.
+    - ``"not tested"`` with ``"<k> paired seeds, 8 needed"`` when k is below
+      `paired.MIN_PAIRED_SEEDS_FOR_VERDICT` (8): at 5 seeds the smallest p is 0.0625, so the
+      sweep's own final round gives no verdict; `p_bh` stays None;
+    - ``"no signal"`` when k >= 8 and every compared value on both sides is 0: `p_perm` is
+      1.0 by construction and `p_bh` stays None;
+    - otherwise `p_bh` is set, and the verdict is ``"better"``/``"worse"`` when
+      ``p_bh <= 0.10`` (`inference.rejects`) by the sign of the mean difference, else
+      ``"no clear difference"``; `verdict_reason` is None.
 
-    The BH family is the group's tested arms at the round: every arm compared with `uniform`
-    on k >= 3 seeds where some value is non-zero (`inverted` controls included). Arms with
-    a no-verdict label or ``"no signal"`` are not in it.
+    The BH family is the group's tested arms at the round: every arm with k >= 8 paired
+    seeds where some value is non-zero (`inverted` controls included).
 
     `statuses` says whether the rows' `status` comes from the sweep's state.
 
     Raises ValueError for an unknown round, rows whose statuses do not match
-    `statuses_authoritative`, and a group with more than one `uniform` arm.
+    `statuses_authoritative`, a group with more than one `uniform` arm, an arm with two
+    ok seeds on one base seed, and more than `paired.MAX_PAIRED_SEEDS` (20) paired seeds.
     """
     if round not in EVIDENCE:
         raise ValueError(f"round must be one of {sorted(EVIDENCE)}, got {round}")
@@ -579,11 +605,7 @@ def _compare_arm(
     name: str, row: Mapping[str, Any], arm: Mapping[str, Any], *, values: bool
 ) -> list[str]:
     """One arm on both sides: `seeds_ok`, and with `values` its IQM, and its normalised
-    score where the report ranks it (an unranked report row must have none).
-
-    Known gap until task 26: at round 2 the leaderboard scores every member on the group's
-    common k ok seeds while the report uses each arm's own ok seeds, so in a group with an
-    arm short of seeds there, `iqm_auc` differs on every arm."""
+    score where the report ranks it (an unranked report row must have none)."""
     problems: list[str] = []
     if row["seeds_ok"] != arm["seeds_ok"]:
         problems.append(
@@ -628,10 +650,7 @@ def _check_order(
 ) -> list[str]:
     """The report's ranked arms in rank order against the same arms in leaderboard order, as
     tie blocks: the report's by equal rank, the leaderboard's by equal `iqm_k`. Arms on one
-    side only are already problems, so they are left out of both sequences.
-
-    The same task-26 gap as `_compare_arm`: a short arm at round 2 can reorder the
-    leaderboard."""
+    side only are already problems, so they are left out of both sequences."""
     ranked = [a for a in report_arms if a["rank"] is not None and a["arm_id"] in board]
     ids = {a["arm_id"] for a in ranked}
     theirs = _tie_blocks(

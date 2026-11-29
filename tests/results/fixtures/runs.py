@@ -12,6 +12,10 @@ ABS = {"form": "abs"}
 SEP_HIGH = [0.7, 0.8, 0.9]  # completely above SEP_LOW: exact p = 2/20 = 0.1
 SEP_LOW = [0.1, 0.2, 0.3]
 MIXED = [0.1, 0.5, 0.9]
+# Eight seeds, the fewest a leaderboard verdict needs (spec 8.3): paired seed by seed with
+# SEP8_LOW every difference is positive, so the exact sign-flip p = 2/256.
+SEP8_HIGH = [0.70, 0.72, 0.74, 0.76, 0.78, 0.80, 0.82, 0.84]
+SEP8_LOW = [0.10, 0.12, 0.14, 0.16, 0.18, 0.20, 0.22, 0.24]
 SNAPSHOT = {
     "taken_at": "2026-11-27T10:00:00Z",
     "sweep_finished": False,

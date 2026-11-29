@@ -16,7 +16,6 @@ from resetsweep.results.analysis import (
 
 STATUSES_AUTHORITATIVE: Final = "authoritative"
 STATUSES_INFERRED: Final = "inferred"
-VERDICT_NOT_TESTED: Final = "not tested"
 VERDICT_DOESNT_HURT: Final = "doesn't hurt"
 VERDICT_HURTS: Final = "hurts"
 VERDICT_INCONCLUSIVE: Final = "inconclusive"

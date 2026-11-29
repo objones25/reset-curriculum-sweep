@@ -14,7 +14,7 @@ every table:
   statuses come from the sweep's state files, else ``inferred``). A verdict is a *claim* only
   at the final round under authoritative statuses once the sweep has finished (`is_claim`);
   under inferred statuses, or while the sweep still runs, the final-round membership and the
-  common seed count can still change.
+  seed counts can still change.
 - **No invented values.** Where a number cannot be computed the cell is None and a `reason`
   or note column says why. Anchorless and unscaled groups have no normalised score and are
   left out of `overall`'s score.
@@ -55,6 +55,7 @@ from resetsweep.results.analysis import (
     VERDICT_BETTER,
     VERDICT_NO_DIFFERENCE,
     VERDICT_NO_SIGNAL,
+    VERDICT_NOT_TESTED,
     VERDICT_ONE_SEED,
     VERDICT_TOO_FEW_SEEDS,
     VERDICT_WORSE,
@@ -71,7 +72,6 @@ from resetsweep.results.common import (
     VERDICT_DOESNT_HURT,
     VERDICT_HURTS,
     VERDICT_INCONCLUSIVE,
-    VERDICT_NOT_TESTED,
     Rows,
     any_row,
     arm_statuses,
@@ -144,6 +144,7 @@ _VERDICT_COLUMNS: Final[Mapping[str | None, str]] = {
     VERDICT_NO_SIGNAL: "no_signal",
     VERDICT_ONE_SEED: "one_seed",
     VERDICT_TOO_FEW_SEEDS: "too_few_seeds",
+    VERDICT_NOT_TESTED: "not_tested",
     None: "not_compared",
 }
 
@@ -597,8 +598,9 @@ def dense_verdict(ci_low: float, ci_high: float) -> str:
 
 def dense_check(leaderboard_final: Rows, *, sweep_finished: bool = False) -> list[Row]:
     """Q7, one row per finalist on a dense task (`arms.DENSE_TASKS`) other than `uniform`:
-    the 95% bootstrap interval of mean(arm) - mean(uniform) on the group's common k seeds
-    (`inference.diff_of_means_ci`, seed 0) and `dense_verdict`. ``not tested`` (with the
+    the 95% bootstrap interval of mean(arm) - mean(uniform) on the k seeds the arm shares
+    with `uniform` (the leaderboard's `aucs_k`, `uniform_aucs_k`; `inference.diff_of_means_ci`,
+    seed 0) and `dense_verdict`. ``not tested`` (with the
     `reason`) when k < 3 or the group has no `uniform`. `claim` as in `is_claim`, which
     needs `sweep_finished` (False unless the caller says the sweep is over)."""
     out: list[Row] = []
@@ -721,8 +723,7 @@ def _audit_row(group: str, rows: Sequence[Mapping[str, Any]], statuses: str) -> 
 
 def pruning_audit(arm_rounds_rows: Rows) -> list[Row]:
     """Q8, one row per group. Every IQM here is an arm's IQM AUC over its own ok seeds at one
-    round (`arm_rounds`), so the final-round leader can differ from the leaderboard's, which
-    uses the common seed count.
+    round (`arm_rounds`), as on the leaderboard (spec 8.3).
 
     - `spearman_rA_rB` for r0-r1, r0-r2 and r1-r2: the rank correlation between the arms'
       IQMs at the two rounds, over the `n_rA_rB` arms with an ok seed at both; None with
