@@ -5,7 +5,7 @@ from typing import Literal
 import torch
 from torch import Tensor
 
-from resetsweep.scores.base import SCORES, BaseScore
+from resetsweep.scores.base import RANK_BETA_DEFAULT, SCORES, BaseScore
 from resetsweep.scores.success_band import SuccessBand
 from resetsweep.types import Outcomes
 
@@ -36,7 +36,7 @@ class VisitCount(BaseScore):
         eps: float = 0.05,
         history: int = 100,
         min_count: int = 1,
-        beta: float = 0.1,
+        beta: float = RANK_BETA_DEFAULT,
     ) -> None:
         if post_reward not in _POST_REWARD:
             raise ValueError(

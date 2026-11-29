@@ -202,12 +202,12 @@ def test_score_part_ranks_only_trusted_slots(make_ctx: MakeCtx) -> None:
 
     probs = method.slot_probs()
 
-    # Rank weights over the 2 trusted slots only, beta = 0.1: 1 and 2^-10. The 6 untrusted
-    # slots take the lower median of the two, 2^-10. Normalised over 8 slots.
-    total = 1.0 + 7 * 2.0**-10
+    # Rank weights over the 2 trusted slots only, beta = 1: 1 and 2^-1. The 6 untrusted
+    # slots take the lower median of the two, 2^-1. Normalised over 8 slots.
+    total = 1.0 + 7 * 2.0**-1
     assert slot_a != slot_b
     assert probs[slot_a].item() == pytest.approx(1.0 / total)
-    assert probs[slot_b].item() == pytest.approx(2.0**-10 / total)
+    assert probs[slot_b].item() == pytest.approx(2.0**-1 / total)
 
 
 def _forgotten_probs(make_ctx: MakeCtx, *, rehearsal: float) -> tuple[Tensor, int]:

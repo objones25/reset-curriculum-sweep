@@ -27,9 +27,10 @@ frontier states, one per trajectory. Over the candidates the draw is uniform, or
 score, buffer_scored's step 2 (`score.probs` over the trusted candidates, the median of
 those for untrusted ones, uniform when none is trusted). A `p_task` share goes to the task
 start, and until the first trajectory is stored every reset does (inert). With the
-`steps_to_reward` score this is the score's documented PLR rank weighting (beta = 0.1):
-almost every draw lands on the candidates nearest the reward, so `uniform` + S6 is close to
-"restart next to the reward", not uniform along the trajectory.
+`steps_to_reward` score this is the score's rank weighting (beta = 1: weight 1/rank, tied
+ranks averaged): the draw favours the candidates nearest the reward without taking all of the
+probability, so `uniform` + S6 leans toward "restart next to the reward" rather than being
+uniform along the trajectory.
 
 Frontier moves (2607.26417 L90: advance and retreat thresholds per context). The window is
 the last `window` outcomes of episodes that started at the trajectory's current frontier

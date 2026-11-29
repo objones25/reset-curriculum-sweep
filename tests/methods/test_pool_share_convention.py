@@ -6,6 +6,7 @@ import json
 import math
 from collections.abc import Callable
 
+import pytest
 import torch
 from torch import Tensor
 
@@ -193,4 +194,6 @@ def test_pool_share_of_frontier_order_is_over_all_stored_states(
     share = _share_from("own_success", 0.5, diag)
     assert share is not None
     assert abs(share - _effective_number(weights) / 5) < 1e-6
-    assert share <= 0.4 + 1e-9
+    # The two frontier states tie, so the draw is exactly uniform and the share is exactly the
+    # 0.4 bound; 1e-6 covers the float32 logging of the entropy (about 1.5e-9 off here).
+    assert share == pytest.approx(0.4, abs=1e-6)

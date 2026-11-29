@@ -3,7 +3,7 @@
 import torch
 from torch import Tensor
 
-from resetsweep.scores.base import SCORES, BaseScore
+from resetsweep.scores.base import RANK_BETA_DEFAULT, SCORES, BaseScore
 from resetsweep.types import Outcomes, RolloutStats
 
 
@@ -12,7 +12,12 @@ class Random(BaseScore):
     """An iid uniform value per IC, fixed until that IC is forgotten. Always trusted."""
 
     def __init__(
-        self, *, capacity: int, device: str, seed: int = 0, beta: float = 0.1
+        self,
+        *,
+        capacity: int,
+        device: str,
+        seed: int = 0,
+        beta: float = RANK_BETA_DEFAULT,
     ) -> None:
         self._set_beta(beta)
         if capacity <= 0:
@@ -53,7 +58,7 @@ class Inverted(BaseScore):
         device: str,
         inner: str,
         inner_kw: dict[str, object] | None = None,
-        beta: float = 0.1,
+        beta: float = RANK_BETA_DEFAULT,
     ) -> None:
         self._set_beta(beta)
         self._capacity = capacity

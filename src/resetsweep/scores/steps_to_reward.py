@@ -3,7 +3,7 @@
 import torch
 from torch import Tensor
 
-from resetsweep.scores.base import SCORES, BaseScore, median_fill
+from resetsweep.scores.base import RANK_BETA_DEFAULT, SCORES, BaseScore, median_fill
 from resetsweep.types import Outcomes
 
 
@@ -16,7 +16,9 @@ class StepsToReward(BaseScore):
     Only those ICs are trusted; the rest get the median of the trusted ones.
     """
 
-    def __init__(self, *, capacity: int, device: str, beta: float = 0.1) -> None:
+    def __init__(
+        self, *, capacity: int, device: str, beta: float = RANK_BETA_DEFAULT
+    ) -> None:
         if capacity <= 0:
             raise ValueError(f"capacity must be positive, got {capacity}")
         self._set_beta(beta)

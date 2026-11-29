@@ -5,7 +5,7 @@ from typing import Literal
 import torch
 from torch import Tensor
 
-from resetsweep.scores.base import SCORES, TableScore
+from resetsweep.scores.base import RANK_BETA_DEFAULT, SCORES, TableScore
 
 Form = Literal["signed", "abs", "fast_minus_slow"]
 _FORMS: tuple[Form, ...] = ("signed", "abs", "fast_minus_slow")
@@ -32,7 +32,7 @@ class Slope(TableScore):
         slow: float = 0.01,
         history: int = 100,
         min_count: int = 2,
-        beta: float = 0.1,
+        beta: float = RANK_BETA_DEFAULT,
     ) -> None:
         if form not in _FORMS:
             raise ValueError(f"form must be one of {_FORMS}, got {form!r}")

@@ -1,6 +1,6 @@
 """Score protocol, the shared per-IC outcome table and the rank-based default sampler."""
 
-from typing import Protocol
+from typing import Final, Protocol
 
 import torch
 from torch import Tensor
@@ -9,6 +9,10 @@ from resetsweep.registry import make_registry
 from resetsweep.types import Outcomes, RolloutStats
 
 SCORES = make_registry("score")
+
+# Rank temperature (PLR convention): p_i ~ rank_i^(-1/beta). 1.0 keeps the top slot of 1024
+# near 1/H(1024) = 0.133 (spec 5.1); the Procgen setting beta = 0.1 gave it 0.999.
+RANK_BETA_DEFAULT: Final = 1.0
 
 
 class Score(Protocol):
@@ -134,10 +138,10 @@ def median_fill(lp: Tensor, trusted: Tensor) -> Tensor:
 class BaseScore:
     """Defaults: no rollout data used, and PLR rank sampling from `values`.
 
-    `beta` is PLR's temperature (default 0.1, the Procgen setting): see `probs`.
+    `beta` is PLR's rank temperature (default `RANK_BETA_DEFAULT`): see `probs`.
     """
 
-    beta: float = 0.1
+    beta: float = RANK_BETA_DEFAULT
     _capacity: int
 
     @property
@@ -163,18 +167,36 @@ class BaseScore:
         raise NotImplementedError
 
     def probs(self, ic_ids: Tensor) -> Tensor:
-        """PLR rank prioritisation: p_i = h_i^(1/beta) / sum_j h_j^(1/beta), h = 1/rank.
+        """PLR rank weighting: p_i ~ rank_i^(-1/beta), rank 1 the largest lp.
 
-        Rank 1 is the largest lp; ties rank in input order (stable sort). Source:
-        papers/text/2010.03934_prioritized-level-replay.txt L204-214 (definition) and
-        L299, L848 (beta = 0.1 for Procgen).
+        Tied lp share the average of their ranks, so they get the same probability
+        exactly (equal ranks give equal floats). Trust is not read here: `values` has
+        already filled untrusted entries.
         """
         lp, _ = self.values(ic_ids)
-        order = torch.argsort(lp, descending=True, stable=True)
-        rank = torch.empty_like(order)
-        rank[order] = torch.arange(1, order.numel() + 1, device=order.device)
-        weight = rank.to(torch.float32) ** (-1.0 / self.beta)
+        weight = _average_ranks_desc(lp) ** (-1.0 / self.beta)
         return weight / weight.sum()
+
+
+def _average_ranks_desc(x: Tensor) -> Tensor:
+    """1-based ranks of 1-D `x`, largest first; each run of equal values gets the mean of
+    its positions (scipy `rankdata(method="average")` on `-x`). O(n log n), vectorised."""
+    n = x.numel()
+    order = torch.argsort(x, descending=True, stable=True)
+    sorted_x = x[order]
+    new_run = torch.ones(n, dtype=torch.bool, device=x.device)
+    new_run[1:] = sorted_x[1:] != sorted_x[:-1]
+    run_id = torch.cumsum(new_run, 0) - 1
+    position = torch.arange(1, n + 1, device=x.device, dtype=torch.float64)
+    run_sum = torch.zeros(n, dtype=torch.float64, device=x.device).index_add_(
+        0, run_id, position
+    )
+    run_len = torch.zeros(n, dtype=torch.float64, device=x.device).index_add_(
+        0, run_id, torch.ones_like(position)
+    )
+    ranks = torch.empty(n, dtype=torch.float64, device=x.device)
+    ranks[order] = (run_sum / run_len)[run_id]
+    return ranks.to(torch.float32)
 
 
 class TableScore(BaseScore):

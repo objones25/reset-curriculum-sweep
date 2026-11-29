@@ -18,7 +18,13 @@ import time
 import torch
 from torch import Tensor, nn
 
-from resetsweep.scores.base import SCORES, BaseScore, ICTable, median_fill
+from resetsweep.scores.base import (
+    RANK_BETA_DEFAULT,
+    SCORES,
+    BaseScore,
+    ICTable,
+    median_fill,
+)
 from resetsweep.types import Outcomes, RolloutStats
 
 
@@ -149,7 +155,7 @@ class SuccessClassifier(_SideModel):
         lr: float = 1e-3,
         steps_per_update: int = 50,
         history: int = 100,
-        beta: float = 0.1,
+        beta: float = RANK_BETA_DEFAULT,
     ) -> None:
         super().__init__(
             capacity=capacity,
@@ -238,7 +244,7 @@ class RND(_SideModel):
         out: int = 32,
         lr: float = 1e-3,
         steps_per_update: int = 50,
-        beta: float = 0.1,
+        beta: float = RANK_BETA_DEFAULT,
     ) -> None:
         super().__init__(
             capacity=capacity,
@@ -335,7 +341,7 @@ class StepDistance(_SideModel):
         hidden: int = 64,
         lr: float = 1e-3,
         steps_per_update: int = 50,
-        beta: float = 0.1,
+        beta: float = RANK_BETA_DEFAULT,
     ) -> None:
         super().__init__(
             capacity=capacity,

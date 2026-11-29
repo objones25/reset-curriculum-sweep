@@ -9,7 +9,7 @@ from typing import Literal
 import torch
 from torch import Tensor
 
-from resetsweep.scores.base import SCORES, BaseScore, median_fill
+from resetsweep.scores.base import RANK_BETA_DEFAULT, SCORES, BaseScore, median_fill
 from resetsweep.types import Outcomes, RolloutStats
 
 Form = Literal["pos_value_loss", "max_mc", "abs_gae"]
@@ -80,7 +80,7 @@ class CriticLoss(_PerICScore):
     """
 
     def __init__(
-        self, *, capacity: int, device: str, form: Form, beta: float = 0.1
+        self, *, capacity: int, device: str, form: Form, beta: float = RANK_BETA_DEFAULT
     ) -> None:
         if form not in _FORMS:
             raise ValueError(f"form must be one of {_FORMS}, got {form!r}")
@@ -137,7 +137,7 @@ class CriticValue(_PerICScore):
         device: str,
         vmax: float,
         temperature: float = 1.0,
-        beta: float = 0.1,
+        beta: float = RANK_BETA_DEFAULT,
     ) -> None:
         if vmax <= 0.0:
             raise ValueError(f"vmax must be positive, got {vmax}")

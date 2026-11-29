@@ -5,7 +5,7 @@ from typing import Literal
 import torch
 from torch import Tensor
 
-from resetsweep.scores.base import SCORES, TableScore
+from resetsweep.scores.base import RANK_BETA_DEFAULT, SCORES, TableScore
 
 Form = Literal["sgs", "pq"]
 _FORMS: tuple[Form, ...] = ("sgs", "pq")
@@ -40,7 +40,7 @@ class SuccessBand(TableScore):
         kappa: float = 1.0,
         eps: float = 1e-4,
         temperature: float = 2.0,
-        beta: float = 0.1,
+        beta: float = RANK_BETA_DEFAULT,
     ) -> None:
         if form not in _FORMS:
             raise ValueError(f"form must be one of {_FORMS}, got {form!r}")

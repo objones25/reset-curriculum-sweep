@@ -85,22 +85,20 @@ def test_rank_probs_favour_highest_lp_first() -> None:
     ids = torch.arange(4)
     lp, _ = score.values(ids)
     probs = score.probs(ids)
-    # PLR (2010.03934 L204-214, beta = 0.1 at L299): p_i ~ (1/rank_i)^(1/beta) = rank^-10.
-    # Z = 1 + 2^-10 + 3^-10 + 4^-10 = 1 + 9.765625e-4 + 1.6935e-5 + 9.537e-7 = 1.00099445.
-    # Rank 1 -> 1/Z = 0.99900662; rank 4 -> 9.537e-7/Z = 9.527e-7.
-    # (The earlier expectation 12/25 and 3/25 encoded beta = 1, i.e. no temperature.)
+    # Rank weighting, beta = 1 (the default): p_i ~ 1/rank_i, normaliser 25/12.
+    # Rank 1 -> 12/25 = 0.48; rank 4 -> 3/25 = 0.12.
     assert probs.sum().item() == pytest.approx(1.0)
     best = int(torch.argmax(lp))
-    assert probs[best].item() == pytest.approx(0.99900662, abs=1e-7)
+    assert probs[best].item() == pytest.approx(12 / 25)
     worst = int(torch.argmin(lp))
-    assert probs[worst].item() == pytest.approx(9.527e-7, abs=1e-9)
+    assert probs[worst].item() == pytest.approx(3 / 25)
 
 
 def test_rank_probs_beta_one_is_plain_inverse_rank() -> None:
     score = Random(capacity=4, device="cpu", seed=0, beta=1.0)
     ids = torch.arange(4)
     lp, _ = score.values(ids)
-    # beta = 1: p ~ 1/rank, normaliser 1 + 1/2 + 1/3 + 1/4 = 25/12.
+    # beta = 1: p ~ rank^(-1/beta) = 1/rank, normaliser 1 + 1/2 + 1/3 + 1/4 = 25/12.
     assert score.probs(ids)[int(torch.argmax(lp))].item() == pytest.approx(12 / 25)
 
 
