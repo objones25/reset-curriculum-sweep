@@ -19,7 +19,7 @@ from resetsweep.results.state_source import (
 )
 from resetsweep.results.store import connect, read_runs, write_snapshot
 from resetsweep.sweep.arms import Arm, arm_space
-from resetsweep.sweep.scheduler import Job, Scheduler
+from resetsweep.sweep.scheduler import Job, Scheduler, SchedulerConfig
 from resetsweep.train import RunResult
 
 BUDGETS = (10, 30, 90)
@@ -52,7 +52,12 @@ def state_dir(tmp_path: Path) -> Path:
     run, so some arms have an id at rung 1 too."""
     d = tmp_path / "state"
     d.mkdir()
-    s = Scheduler(arms=ARMS, rung_budgets=BUDGETS, state_dir=d, arm_id_of=_arm_id)
+    s = Scheduler(
+        arms=ARMS,
+        config=SchedulerConfig(rung_budgets=BUDGETS, tie_seed=7),
+        state_dir=d,
+        arm_id_of=_arm_id,
+    )
     for i, job in enumerate(s.next_jobs(100)):
         s.report(_result(job, auc=0.1 * i))
     s.promotions()

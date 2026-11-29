@@ -22,12 +22,13 @@ from resetsweep.sweep.report import (
     build_report,
     write_report,
 )
-from resetsweep.sweep.scheduler import Job, Scheduler
+from resetsweep.sweep.scheduler import Job, Scheduler, SchedulerConfig
 from resetsweep.train import RunResult
 
 TASK_A = "acrobot_swingup_sparse"
 TASK_B = "arm_sparse"
 BUDGETS = (10, 30, 90)
+CONFIG = SchedulerConfig(rung_budgets=BUDGETS, tie_seed=7)
 TAILS = (
     "uniform/-",
     "point/-",
@@ -90,7 +91,7 @@ def _finished(
     tmp_path: Path, fails: Callable[[Job], bool] = lambda job: False
 ) -> Scheduler:
     s = Scheduler(
-        arms=ARMS, rung_budgets=BUDGETS, state_dir=tmp_path / "state", arm_id_of=_arm_id
+        arms=ARMS, config=CONFIG, state_dir=tmp_path / "state", arm_id_of=_arm_id
     )
     _drive(s, fails)
     return s
@@ -205,7 +206,7 @@ def test_report_overall_is_iqm_of_normalised_scores_across_tasks(
 def test_report_counts_seeds_ending_at_zero(tmp_path: Path) -> None:
     AUC_ZERO = {**AUC, f"{TASK_A}/uniform/-": 0.0}
     s = Scheduler(
-        arms=ARMS, rung_budgets=BUDGETS, state_dir=tmp_path / "state", arm_id_of=_arm_id
+        arms=ARMS, config=CONFIG, state_dir=tmp_path / "state", arm_id_of=_arm_id
     )
     _drive(s, auc=AUC_ZERO)
 
@@ -240,7 +241,7 @@ def test_report_anchorless_group_ranked_by_raw_auc_and_left_out_of_overall(
 
 def test_report_rank_rung_zero_ranks_rung0_survivors(tmp_path: Path) -> None:
     s = Scheduler(
-        arms=ARMS, rung_budgets=BUDGETS, state_dir=tmp_path / "state", arm_id_of=_arm_id
+        arms=ARMS, config=CONFIG, state_dir=tmp_path / "state", arm_id_of=_arm_id
     )
     for job in s.next_jobs(1000):
         s.report(_result(job, AUC.get(job.arm.label(), DEFAULT_AUC)))
@@ -250,9 +251,9 @@ def test_report_rank_rung_zero_ranks_rung0_survivors(tmp_path: Path) -> None:
 
     group_a = next(g for g in report["groups"] if g["task"] == TASK_A)
     assert [(a["label"], a["rung"], a["seeds_ok"]) for a in group_a["arms"]] == [
-        (f"{TASK_A}/visited[p_task=0.0]/-", 0, 1),
-        (f"{TASK_A}/point/-", 0, 1),
-        (f"{TASK_A}/uniform/-", 0, 1),
+        (f"{TASK_A}/visited[p_task=0.0]/-", 0, 2),
+        (f"{TASK_A}/point/-", 0, 2),
+        (f"{TASK_A}/uniform/-", 0, 2),
     ]
 
 
@@ -317,7 +318,7 @@ def test_wandb_report_sink_rejects_secret_like_config_keys() -> None:
 def _to_final_rung(tmp_path: Path) -> tuple[Scheduler, list[Job]]:
     """Drive every rung below the last; return the scheduler and its first final-rung jobs."""
     s = Scheduler(
-        arms=ARMS, rung_budgets=BUDGETS, state_dir=tmp_path / "state", arm_id_of=_arm_id
+        arms=ARMS, config=CONFIG, state_dir=tmp_path / "state", arm_id_of=_arm_id
     )
     for _ in range(50):
         jobs = s.next_jobs(1000)
@@ -360,9 +361,10 @@ def test_report_ranks_on_common_seed_count_after_budget_stop_mid_final_rung(
 
 def test_report_flags_group_with_fewer_than_two_common_seeds(tmp_path: Path) -> None:
     s = Scheduler(
-        arms=ARMS, rung_budgets=BUDGETS, state_dir=tmp_path / "state", arm_id_of=_arm_id
+        arms=ARMS, config=CONFIG, state_dir=tmp_path / "state", arm_id_of=_arm_id
     )
-    for job in s.next_jobs(1000):
+    # Only seed 0 of each arm has come back (seed 1 still running): one common seed.
+    for job in [j for j in s.next_jobs(1000) if j.seed == 0]:
         s.report(_result(job, AUC.get(job.arm.label(), DEFAULT_AUC)))
 
     report = _write(tmp_path, s, rank_rung=0)
@@ -451,7 +453,7 @@ def test_report_at_rung0_orders_rows_by_iqm_then_label(tmp_path: Path) -> None:
     # Two arms of task A have an AUC; the rest tie at 0. visited[0.2] reached success early
     # at AUC 0, which the old rung-0 key ranked above the other zeros: it must not move.
     s = Scheduler(
-        arms=ARMS, rung_budgets=BUDGETS, state_dir=tmp_path / "state", arm_id_of=_arm_id
+        arms=ARMS, config=CONFIG, state_dir=tmp_path / "state", arm_id_of=_arm_id
     )
     v02 = _arm(TASK_A, "visited[p_task=0.2]/-")
     aucs = {

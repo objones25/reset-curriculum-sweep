@@ -11,7 +11,7 @@ Steps:
 3. Size the rungs (`size_rungs`, final-review ruling C2b): `ladder.project_ladder` gives the
    expected arm count per family at each rung from the real arm space (quota ceil(n / eta) per
    group plus the expected rung-1 and final-rung expansions); a rung-k arm costs
-   seeds_k x budget_k = 1, 9, 45 rung-0 runs, times the job's measured probe slowdown
+   seeds_k x budget_k = 2, 9, 45 rung-0 runs, times the job's measured probe slowdown
    (`Plan.method_factors`; unprobed methods x1). r0 is chosen so the whole expected ladder costs
    `LADDER_SHARE` (90%) of what calibration left, at the calibrated steps/s and worker count;
    r1 = 3 r0, r2 = 9 r0. The projected USD per rung and r0 are logged. If r0 would fall below
@@ -23,11 +23,17 @@ Steps:
    [`SWEEP_SMOKE_MIN_R0_STEPS` (default 100,000), `SWEEP_SMOKE_R0_MAX_STEPS` (default
    1,000,000)]; below the floor it raises r0 rather than exiting 5.
    On resume the saved budgets are used.
+   The scheduler is built with `SEEDS_PER_RUNG` (2, 3, 5) and a tie seed (spec 4.3, 4.9):
+   `SWEEP_TIE_SEED`, or `secrets.randbits(32)` when it is unset. It is logged, saved in
+   scheduler.json (the copy the scheduler uses) and recorded in `sweep_meta.json`. On resume
+   the saved seed is used; a `SWEEP_TIE_SEED` other than the saved one refuses to start
+   (exit 2) before any job is issued, since every later decision would come from another
+   generator and the decision log would no longer reproduce from the state.
 4. Loop (`SweepLoop`): poll results -> report -> kill jobs whose arm is no longer live ->
    heartbeat -> stop checks -> `next_jobs(1)` -> `can_start` -> submit, until the scheduler is
    done or the guard refuses a job; then wait for the jobs in flight.
 5. Write the report (`report.write_report`) and log it to a sweep-level W&B run.
-6. Return 0. Bad settings return 2; a new sweep whose budget is already spent, or calibration
+6. Return 0. Bad settings, or a changed `SWEEP_TIE_SEED` on resume, return 2; a new sweep whose budget is already spent, or calibration
    with no usable measurement, returns 3; r0 below `SWEEP_MIN_R0_STEPS` returns 5; device "cpu" while `RUNPOD_POD_ID` is set (a
    pod whose GPU is not visible) returns 6; a state dir made
    by another mode or arm set or on another commit (`sweep_meta.json` records `REPO_REF`;
@@ -101,6 +107,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import signal
 import statistics
 import time
@@ -113,7 +120,7 @@ from types import FrameType
 from typing import Final, NoReturn, Protocol, get_args
 
 from resetsweep.metrics import JsonlSink, WandbMode
-from resetsweep.sweep.arms import Arm, arm_space
+from resetsweep.sweep.arms import Arm, arm_space, group_label
 from resetsweep.sweep.budget import (
     CALIBRATION_CAP_USD,
     CAP_USD_DEFAULT,
@@ -155,7 +162,6 @@ from resetsweep.sweep.report import (
     ReportSink,
     ReportSource,
     WandbReportSink,
-    group_label,
     write_report,
 )
 from resetsweep.sweep.scheduler import (
@@ -166,6 +172,7 @@ from resetsweep.sweep.scheduler import (
     Job,
     RunDefaults,
     Scheduler,
+    SchedulerConfig,
     Status,
     spec_for,
 )
@@ -187,7 +194,7 @@ SMOKE_R0_MAX_STEPS_DEFAULT: Final = 1_000_000
 # passes the account cap).
 PROJECT_CAP_USD_DEFAULT: Final = CAP_USD_DEFAULT
 REPORT_RESERVE_S_DEFAULT: Final = 300.0  # stop this long before SWEEP_DEADLINE_EPOCH
-SEEDS_PER_RUNG: Final = (1, 3, 5)
+SEEDS_PER_RUNG: Final = (2, 3, 5)
 ETA: Final = 3
 EVALS_PER_RUN: Final = 20  # eval points per run: the AUC's resolution
 POLL_S: Final = 5.0
@@ -304,6 +311,9 @@ class Settings:
     deadline_epoch: float | None
     report_reserve_s: float
     hang_s: float
+    # SWEEP_TIE_SEED: None draws secrets.randbits(32) at first start; on resume a value other
+    # than the saved tie_seed refuses to start (exit 2).
+    tie_seed: int | None
 
 
 def _positive_float(env: Mapping[str, str], name: str) -> float:
@@ -344,6 +354,19 @@ def _int_list(
             f"{name} must be distinct comma-separated positive integers"
         )
     return tuple(int(p) for p in parts)
+
+
+_TIE_SEED_MAX: Final = 2**64
+
+
+def _tie_seed(env: Mapping[str, str]) -> int | None:
+    raw = env.get("SWEEP_TIE_SEED")
+    if raw is None or raw == "":
+        return None
+    text = raw.strip()
+    if not text.isdigit() or int(text) >= _TIE_SEED_MAX:
+        raise SettingsError("SWEEP_TIE_SEED must be a non-negative integer below 2**64")
+    return int(text)
 
 
 def load_settings(environ: Mapping[str, str]) -> Settings:
@@ -410,6 +433,7 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
             if environ.get("SWEEP_REPORT_RESERVE_S")
             else REPORT_RESERVE_S_DEFAULT
         ),
+        tie_seed=_tie_seed(environ),
     )
 
 
@@ -537,7 +561,7 @@ def size_rungs(
 
     `arms_per_rung[k]` maps (family, method) -> expected arms at rung k
     (`ladder.project_ladder`); a
-    rung-k arm costs ``seeds_per_rung[k] * ETA**k`` r0-runs (1, 9, 45). A rung's pod time is
+    rung-k arm costs ``seeds_per_rung[k] * ETA**k`` r0-runs (2, 9, 45). A rung's pod time is
     the larger of its full-pool share and one whole job wall (`_rung_lines`). Raises
     `BudgetTooSmallError` when r0 would be below `min_r0_steps` or one rollout: a paid run must
     not produce noise.
@@ -591,7 +615,7 @@ def size_smoke_rung(
         raise ValueError(f"smoke arm counts must be non-negative and non-empty: {arms}")
     if not (math.isfinite(usd_per_s) and usd_per_s > 0):
         raise ValueError(f"bad usd_per_s {usd_per_s}")
-    lines = [_rung_lines(arms, plan, 1, 1, smoke_job_factor(plan))]
+    lines = [_rung_lines(arms, plan, SEEDS_PER_RUNG[0], 1, smoke_job_factor(plan))]
     sized = _max_r0(lines, SMOKE_SHARE * remaining_usd / usd_per_s)
     floor_steps = max(min_r0_steps, _rollout_steps(arms, plan))
     r0 = min(max_r0_steps, max(sized, floor_steps))
@@ -1152,6 +1176,14 @@ def _check_state(
     return None
 
 
+def _record_tie_seed(state: Path, tie_seed: int) -> None:
+    """Add the tie seed to `sweep_meta.json`, for the operator; scheduler.json holds the one
+    the scheduler uses."""
+    path = state / META_FILE
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**meta, "tie_seed": tie_seed}) + "\n", encoding="utf-8")
+
+
 def _arm_counts(arms: list[Arm], *, smoke: bool) -> list[dict[ArmKey, float]]:
     """Expected arms per (family, method) at each rung the sweep will run (smoke: rung 0)."""
     ladder = project_ladder(arms, eta=ETA, n_rungs=1 if smoke else len(SEEDS_PER_RUNG))
@@ -1417,15 +1449,44 @@ def _run_sweep(
 
     if resuming:
         scheduler = Scheduler.load(state, arm_id_of=arm_id_of)
-        _log.info("resumed scheduler with rung budgets %s", scheduler.rung_budgets)
+        saved_seed = scheduler.config.tie_seed
+        if settings.tie_seed is not None and settings.tie_seed != saved_seed:
+            # A silent change would draw every later decision from another generator (G2).
+            _log.error(
+                "SWEEP_TIE_SEED=%d differs from the saved tie_seed %d; unset it to resume, "
+                "or start a new state dir",
+                settings.tie_seed,
+                saved_seed,
+            )
+            return 2
+        _log.info(
+            "resumed scheduler with rung budgets %s, tie seed %d",
+            scheduler.rung_budgets,
+            saved_seed,
+        )
     else:
         rungs = _plan_rungs(settings, arms, plan, guard)
         if rungs is None:
             return 5
-        scheduler = Scheduler(
-            arms=arms, rung_budgets=rungs, state_dir=state, arm_id_of=arm_id_of
+        tie_seed = (
+            secrets.randbits(32) if settings.tie_seed is None else settings.tie_seed
         )
-        _log.info("new scheduler: %d arms, rung budgets %s", len(arms), rungs)
+        config = SchedulerConfig(
+            rung_budgets=rungs,
+            seeds_per_rung=SEEDS_PER_RUNG,
+            eta=ETA,
+            tie_seed=tie_seed,
+        )
+        scheduler = Scheduler(
+            arms=arms, config=config, state_dir=state, arm_id_of=arm_id_of
+        )
+        _record_tie_seed(state, tie_seed)
+        _log.info(
+            "new scheduler: %d arms, rung budgets %s, tie seed %d",
+            len(arms),
+            rungs,
+            tie_seed,
+        )
 
     safe = _SignalSafeScheduler(scheduler)
     pool = pool_factory(plan.n_workers, device, runner_cfg)

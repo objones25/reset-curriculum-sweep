@@ -14,8 +14,8 @@ from result_factory import make_result
 
 from resetsweep.results.analysis import arm_rounds, cross_check, leaderboards
 from resetsweep.results.records import RunKind, RunRecord, Status
-from resetsweep.sweep.arms import Arm
-from resetsweep.sweep.report import build_report, group_label
+from resetsweep.sweep.arms import Arm, group_label
+from resetsweep.sweep.report import build_report
 from resetsweep.sweep.scheduler import ArmState, GroupKey, group_of
 from resetsweep.sweep.stats import bootstrap_ci
 from resetsweep.train import RunResult

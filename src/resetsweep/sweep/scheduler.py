@@ -1,14 +1,23 @@
-"""UCB successive-rung scheduler with resume (spec section 7, Task 22 controller rulings).
+"""Successive-rung scheduler with resume (spec section 7, Task 22 controller rulings; audit
+fixes spec 4.2-4.9).
 
-The scheduler is a state machine over arms. Each arm has a current rung and a status:
+The scheduler is a state machine over arms. Each arm has a current rung, a status and, once
+stopped, exactly one `stop_reason` (`decisions.StopReason`):
 
     active    live; entered its rung without a promotion (rung-0 arms, rung-1 expansions)
     promoted  live; promoted into its current rung (below the final rung)
     final     live; on the final rung
-    pruned    stopped: UCB fell below the group leader's LCB, or not promoted out of its rung
-    failed    stopped: one seed failed on every allowed attempt
+    pruned    stopped: not promoted out of its rung (`cut_evidence`, `cut_tie_draw`,
+              `cut_no_evidence`), or UCB fell below the group leader's LCB (`dominated`)
+    failed    stopped: one seed failed on every allowed attempt (`failure`)
+    halted    stopped: its group halted (`halted`; set from task 5 on)
 
 Decisions (all binding rulings unless marked "ours"):
+
+- Config. Every setting is in one frozen `SchedulerConfig`, checked on construction and saved
+  in the state: rung budgets, `seeds_per_rung` (default (2, 3, 5): at least 2 seeds on every
+  rung that is cut, at most 100, at most 10 rungs), eta, beta, the pruning prior, `tie_tol`,
+  `tie_share`, the storm thresholds and the required `tie_seed`.
 
 - Groups. Ranking, promotion, pruning and normalisation happen per group
   ``(arm.task, arm.task_kw)``: a task variant such as ``maze[lanes=5]`` is its own group, with
@@ -23,14 +32,12 @@ Decisions (all binding rulings unless marked "ours"):
   ``s + j * RETRY_SEED_OFFSET``. Ordinary arms get 1 retry, protected arms 3, each with a fresh
   seed. When the last allowed attempt fails the arm is `failed`: excluded from ranking,
   promotion and job selection. Results at a rung count only toward that rung.
-- sd floor (ruling on review minor 6). Every sd the UCB uses is ``max(sd, sd_floor)``, with
-  ``sd_floor = 0.05`` AUC units by default. Seeds with identical AUCs (common at 0 on sparse
-  tasks) would otherwise give a zero-width interval, so an arm would prune or be pruned with
-  full confidence from two runs. 0.05 is 1/20 of the AUC range: small next to the gaps worth
-  acting on, and about half the seed-to-seed noise we expect (ours, not measured yet; revisit
-  from the rung-0 results). `sd_floor=0` restores the plain rule.
-- Order. Pending rung-0 jobs are always issued first, in arm order, so rung 0 runs every arm
-  once before any UCB choice. After that, jobs on rung >= 1 are picked one at a time by
+- sd floor (temporary, pre-flight ruling F1). The sd floor left the config (spec 4.4 item
+  3), but the job order and the per-result pruning below still use one, the constant
+  ``_LEGACY_SD_FLOOR = 0.05``, until tasks 5 and 6 replace them with pruning at checkpoints on
+  a shrinkage interval and an allocation that reads no AUC. Promotion never reads it.
+- Order (until task 6). Pending rung-0 jobs are always issued first, in arm order, so rung 0
+  runs every seed of every arm before any UCB choice; the order of jobs decides nothing. After that, jobs on rung >= 1 are picked one at a time by
   (rung ascending, batch UCB descending, jobs in flight ascending, arm order); lower rungs
   first is ours (they gate promotions; UCB is not comparable across step budgets). The batch
   UCB counts the arm's jobs in flight, including those picked earlier in the same call, as
@@ -41,18 +48,27 @@ Decisions (all binding rulings unless marked "ours"):
   the group's non-failed arms at that rung; 1.0, the AUC range, if fewer than 2 have results).
   An arm with no result yet (n = 0, e.g. a rung-1 expansion) has UCB +inf and LCB -inf: it is
   explored first and can be neither pruned nor the leader until it has a result.
-- Rung 0: the "mean" is each arm's mean ok AUC (`selection.mean_score`, spec section 4.3),
-  rank-transformed to [0, 1] within the group (ties share the average rank). Nothing else
-  (reaching success, how early) enters it. Every arm has one seed there, so the spread term
-  is the same for all arms and UCB order equals rank order; rung 0 only uses it to rank
-  promotions, and pruning starts at rung 1.
+- Rung 0: pruning starts at rung 1; rung 0 is decided by its promotion alone.
 - Promotion out of rung r for a group happens once the rung is finished for that group (no job
   running at that rung, no live arm with a pending seed). Out of rung >= 1 it also waits until
   every group with rung-0 arms has promoted out of rung 0, because rung-1 expansions keep
   adding dense-task and variant arms until then. Trade-off (accepted): a fast group idles at
-  the end of rung 1 until the slowest group finishes rung 0. The top ``ceil(n / eta)``
-  non-protected arms are promoted, where n counts the group's non-protected, non-failed arms
-  on the rung (pruned ones included); rank at rung 0, UCB above. The rest are pruned.
+  the end of rung 1 until the slowest group finishes rung 0.
+- Promotion (spec 4.3) is `selection.select` at every rung. The candidates are the group's
+  live non-protected arms at the rung, each scored by the mean of its ok AUCs there
+  (`selection.mean_score`, by base seed ``seed % 1000``), with key `arm_key(arm)` (the arm's
+  canonical JSON), its method and its `score_family`. The quota is ``ceil(n / eta)``, where n
+  counts every non-protected arm of the group that entered the rung, whatever happened to it
+  since (pruned and failed ones included, R8). The tie priorities come from
+  ``decision_id = (group_label(group), rung)`` and `tie_seed`, one per arm, so no arm index,
+  list position, name order or arrival order enters a promotion (G1). Cut arms are `pruned`
+  with the stop reason of the selection's reason; a group with no arm on the rung closes
+  without a record.
+- Decision log (spec 4.8). Every promotion appends one `decisions.Decision` (reason, quota and
+  its base, every candidate's score, ok seeds and seed failures, the tied, promoted and stopped
+  sets, the methods and score families coverage left out, `tie_seed`, the result count). Arms
+  are named by `Arm.label()`: the selection works on keys and `_promote` maps them. Prune,
+  failure and halt records come with tasks 5-7.
 - Protected arms (`uniform`, `point`) are never pruned and are promoted to every rung outside
   the quota, so the normalisation anchor reaches the final rung with the same seed count.
 - Anchorless groups: a group that has been promoted to its final rung but has no live
@@ -77,10 +93,11 @@ Decisions (all binding rulings unless marked "ours"):
 - Duplicates. A result whose (arm_id, seed) is already recorded is ignored (debug log) if it
   is identical (NaN-aware) and raises `ConflictingResultError` otherwise; a late result from
   a worker that outlived a restart is harmless.
-- State: `results.jsonl` is append-only, one RunResult per line (NaN written as null), and is
-  the only copy of the results. `scheduler.json` holds everything else (config, arms, rungs,
-  statuses, arm ids, jobs in flight, promotions done, and how many results.jsonl lines it
-  reflects); it is rewritten atomically (temp file, fsync, `os.replace`) after every change,
+- State (version 3): `results.jsonl` is append-only, one RunResult per line (NaN written as
+  null), and is the only copy of the results. `scheduler.json` holds everything else (the
+  config with its tie seed, arms, rungs, statuses and stop reasons, arm ids, jobs in flight,
+  promotions done, the decision log, and how many results.jsonl lines it reflects); it is
+  rewritten atomically (temp file, fsync, `os.replace`) after every change,
   so its size does not grow with the results. A result is appended before the state is
   saved; `load` applies any logged result the snapshot missed (a crash between the two
   writes), then hands the in-flight jobs back first from `next_jobs`. A last line that does
@@ -88,7 +105,12 @@ Decisions (all binding rulings unless marked "ours"):
   warning and its job is resubmitted; any other bad line raises. A row whose fields are not
   those of the current `RunResult` (an older or a newer run result version) raises
   `StaleResultError`, wherever it is, and is never truncated. After each `os.replace`
-  the directory is fsynced so the rename itself survives a power loss.
+  the directory is fsynced so the rename itself survives a power loss. Every write goes
+  through `_write`, which returns at once for `state_dir=None`: an in-memory scheduler, for
+  simulations and property tests, writes nothing. `load` refuses a state of any version but 3,
+  naming the version it found: an older state belongs to a finished sweep and is never read as
+  a new one. A resumed scheduler keeps the saved tie seed and decision log, so it never draws a
+  decision again; `sweep-run` refuses a changed `SWEEP_TIE_SEED` (G2).
 - Bounds. `promotions` runs at most `_MAX_PROMOTION_PASSES` (1000) passes and raises
   `RuntimeError` beyond that; each pass closes at least one (group, rung) and a sweep has a
   few dozen groups times 2 promotable rungs. A batch picks at most `k` jobs. Every other loop
@@ -112,14 +134,21 @@ from typing import Any, Final, Literal
 import numpy as np
 
 from resetsweep.ppo.update import PPOConfig
-from resetsweep.sweep.arms import SPARSE_TASKS, Arm, Kw, arm_space
-from resetsweep.sweep.selection import mean_score
+from resetsweep.sweep.arms import SPARSE_TASKS, Arm, Kw, arm_space, group_label
+from resetsweep.sweep.decisions import (
+    CandidateRecord,
+    Decision,
+    StopReason,
+    decision_from_json,
+    decision_to_json,
+)
+from resetsweep.sweep.selection import Candidate, Reason, Selection, mean_score, select
 from resetsweep.sweep.stats import iqm
 from resetsweep.train import RunResult, RunSpec
 
 _log = logging.getLogger(__name__)
 
-Status = Literal["active", "promoted", "pruned", "final", "failed"]
+Status = Literal["active", "promoted", "pruned", "final", "failed", "halted"]
 ArmIdOf = Callable[[Arm, int], str]
 GroupKey = tuple[str, Kw]  # (task, task_kw)
 
@@ -131,8 +160,19 @@ RETRIES: Final = 1
 PROTECTED_RETRIES: Final = 3
 STATE_FILE: Final = "scheduler.json"
 RESULTS_FILE: Final = "results.jsonl"
-_STATE_VERSION: Final = 2
+_STATE_VERSION: Final = 3
 _NO_RESULTS_SD: Final = 1.0  # the AUC range
+# Temporary (pre-flight ruling F1): the sd floor left the config in task 4, but the UCB batch
+# and the per-result pruning still read it until tasks 5 and 6 replace them.
+_LEGACY_SD_FLOOR: Final = 0.05
+_MAX_RUNGS: Final = 10
+_MAX_SEEDS_PER_RUNG: Final = 100
+# The stop reason of an arm cut at a promotion, by the selection's reason (G3).
+_CUT_REASON: Final[dict[Reason, StopReason]] = {
+    "evidence": "cut_evidence",
+    "tie_draw": "cut_tie_draw",
+    "no_evidence": "cut_no_evidence",
+}
 # Each pass closes at least one (group, rung); there are a few dozen groups and 3 rungs.
 _MAX_PROMOTION_PASSES: Final = 1000
 # Floats a failed result holds as NaN; JSON has none, so they are written as null.
@@ -169,6 +209,29 @@ class ArmState:
     rung: int
     results: list[RunResult]
     status: Status
+    stop_reason: StopReason | None = None  # set exactly when the arm is stopped
+
+
+@dataclass(frozen=True, kw_only=True)
+class SchedulerConfig:
+    """Every scheduler setting (spec 4.2), checked on construction; saved in the state."""
+
+    rung_budgets: tuple[int, ...]
+    seeds_per_rung: tuple[int, ...] = (2, 3, 5)
+    eta: int = 3
+    beta: float = 2.0
+    prior_sd: float = 0.20
+    prior_dof: float = 2.0
+    min_seeds_prune: int = 2
+    tie_tol: float = 0.005
+    tie_share: float = 0.5
+    storm_share: float = 0.25
+    storm_min_failures: int = 3
+    storm_min_results: int = 8
+    tie_seed: int  # required: the seed of every tie priority (spec 4.3)
+
+    def __post_init__(self) -> None:
+        _check_config(self)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -211,6 +274,16 @@ def group_of(arm: Arm) -> GroupKey:
     return (arm.task, arm.task_kw)
 
 
+def arm_key(arm: Arm) -> str:
+    """The arm's canonical JSON: the selection's `Candidate.key` and its tie-priority identity."""
+    return json.dumps(_arm_to_json(arm), sort_keys=True, separators=(",", ":"))
+
+
+def score_family(arm: Arm) -> str:
+    """The arm's score family for stratified coverage (spec 4.3): `arm.score`, or "none"."""
+    return arm.score or "none"
+
+
 def ucb_bounds(
     values: Sequence[float],
     *,
@@ -251,31 +324,66 @@ def _check_sd_floor(sd_floor: float) -> None:
         raise ValueError(f"sd_floor must be finite and >= 0, got {sd_floor}")
 
 
-def _check_config(
-    rung_budgets: Sequence[int], seeds_per_rung: Sequence[int], eta: int, beta: float
-) -> None:
-    if len(rung_budgets) < 2:
-        raise ValueError(f"need at least 2 rungs, got rung_budgets={rung_budgets}")
-    if len(seeds_per_rung) != len(rung_budgets):
-        raise ValueError(
-            f"need one seed count per rung: seeds_per_rung={seeds_per_rung}, "
-            f"rung_budgets={rung_budgets}"
+def _is_int(x: object) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _positive_finite(x: float) -> bool:
+    return math.isfinite(x) and x > 0
+
+
+def _check_config(c: SchedulerConfig) -> None:
+    budgets, seeds = c.rung_budgets, c.seeds_per_rung
+    if not (isinstance(budgets, tuple) and isinstance(seeds, tuple)):
+        raise TypeError(
+            f"rung_budgets and seeds_per_rung must be tuples, got {budgets!r}, {seeds!r}"
         )
-    if any(b <= 0 for b in rung_budgets):
-        raise ValueError(f"rung budgets must be positive, got {rung_budgets}")
-    if any(a >= b for a, b in itertools.pairwise(rung_budgets)):
+    if len(budgets) < 2:
+        raise ValueError(f"need at least 2 rungs, got rung_budgets={budgets}")
+    if len(budgets) > _MAX_RUNGS:
+        raise ValueError(f"at most {_MAX_RUNGS} rungs, got {len(budgets)}")
+    if len(seeds) != len(budgets):
         raise ValueError(
-            f"rung budgets must be strictly increasing, got {rung_budgets}"
+            f"need one seed count per rung: seeds_per_rung={seeds}, rung_budgets={budgets}"
         )
-    if any(not 1 <= s < RETRY_SEED_OFFSET for s in seeds_per_rung):
+    if not all(_is_int(b) and b > 0 for b in budgets):
+        raise ValueError(f"rung budgets must be positive ints, got {budgets}")
+    if any(a >= b for a, b in itertools.pairwise(budgets)):
+        raise ValueError(f"rung budgets must be strictly increasing, got {budgets}")
+    # A rung that is cut needs 2 seeds on each side (spec 4.4); the last rung is never cut.
+    floors = [2] * (len(seeds) - 1) + [1]
+    if not all(
+        _is_int(n) and lo <= n <= _MAX_SEEDS_PER_RUNG
+        for n, lo in zip(seeds, floors, strict=True)
+    ):
         raise ValueError(
-            f"seeds per rung must be at least 1 and below {RETRY_SEED_OFFSET}, "
-            f"got {seeds_per_rung}"
+            f"seeds per rung must be 2..{_MAX_SEEDS_PER_RUNG} on every rung but the last "
+            f"and 1..{_MAX_SEEDS_PER_RUNG} on the last, got {seeds}"
         )
-    if eta < 2:
-        raise ValueError(f"eta must be >= 2, got {eta}")
-    if not (math.isfinite(beta) and beta >= 0.0):
-        raise ValueError(f"beta must be finite and >= 0, got {beta}")
+    if not (_is_int(c.eta) and c.eta >= 2):
+        raise ValueError(f"eta must be an int >= 2, got {c.eta!r}")
+    if not (math.isfinite(c.beta) and c.beta >= 0.0):
+        raise ValueError(f"beta must be finite and >= 0, got {c.beta}")
+    if not _positive_finite(c.prior_sd):
+        raise ValueError(f"prior_sd must be finite and > 0, got {c.prior_sd}")
+    if not _positive_finite(c.prior_dof):
+        raise ValueError(f"prior_dof must be finite and > 0, got {c.prior_dof}")
+    if not (_is_int(c.min_seeds_prune) and c.min_seeds_prune >= 2):
+        raise ValueError(
+            f"min_seeds_prune must be an int >= 2, got {c.min_seeds_prune!r}"
+        )
+    if not _positive_finite(c.tie_tol):
+        raise ValueError(f"tie_tol must be finite and > 0, got {c.tie_tol}")
+    if not (0.0 < c.tie_share <= 1.0):
+        raise ValueError(f"tie_share must be in (0, 1], got {c.tie_share}")
+    if not (0.0 < c.storm_share <= 1.0):
+        raise ValueError(f"storm_share must be in (0, 1], got {c.storm_share}")
+    for name in ("storm_min_failures", "storm_min_results"):
+        value = getattr(c, name)
+        if not (_is_int(value) and value >= 1):
+            raise ValueError(f"{name} must be an int >= 1, got {value!r}")
+    if not (_is_int(c.tie_seed) and c.tie_seed >= 0):
+        raise ValueError(f"tie_seed must be a non-negative int, got {c.tie_seed!r}")
 
 
 def _max_retries(arm: Arm) -> int:
@@ -283,24 +391,19 @@ def _max_retries(arm: Arm) -> int:
 
 
 class Scheduler:
-    """See the module docstring for the rules. Writes `state_dir/scheduler.json` and
-    `state_dir/results.jsonl`; refuses a `state_dir` that already holds a sweep (use `load`)."""
+    """See the module docstring for the rules. With a `state_dir`, writes
+    `state_dir/scheduler.json` and `state_dir/results.jsonl` and refuses a `state_dir` that
+    already holds a sweep (use `load`); with `state_dir=None` it keeps everything in memory."""
 
     def __init__(
         self,
         *,
         arms: list[Arm],
-        rung_budgets: tuple[int, int, int],
-        seeds_per_rung: tuple[int, int, int] = (1, 3, 5),
-        eta: int = 3,
-        beta: float = 2.0,
-        sd_floor: float = 0.05,
-        state_dir: Path,
+        config: SchedulerConfig,
+        state_dir: Path | None,
         arm_id_of: ArmIdOf,
     ) -> None:
-        self._configure(
-            rung_budgets, seeds_per_rung, eta, beta, sd_floor, state_dir, arm_id_of
-        )
+        self._configure(config, state_dir, arm_id_of)
         if not arms:
             raise ValueError("arms is empty")
         if len(set(arms)) != len(arms):
@@ -310,34 +413,24 @@ class Scheduler:
                 raise ValueError(
                     f"{arm.label()} is not a rung-0 arm (sparse task, no task_kw)"
                 )
-        for name in (STATE_FILE, RESULTS_FILE):
-            if (state_dir / name).exists():
-                raise FileExistsError(
-                    f"{state_dir / name} exists; resume with Scheduler.load({state_dir!s})"
-                )
-        state_dir.mkdir(parents=True, exist_ok=True)
+        if state_dir is not None:
+            for name in (STATE_FILE, RESULTS_FILE):
+                if (state_dir / name).exists():
+                    raise FileExistsError(
+                        f"{state_dir / name} exists; resume with Scheduler.load({state_dir!s})"
+                    )
+            state_dir.mkdir(parents=True, exist_ok=True)
         self._rung0_groups = tuple(dict.fromkeys(group_of(a) for a in arms))
         for arm in arms:
             self._add_arm(arm, rung=0, status="active")
         self.save()
 
     def _configure(
-        self,
-        rung_budgets: Sequence[int],
-        seeds_per_rung: Sequence[int],
-        eta: int,
-        beta: float,
-        sd_floor: float,
-        state_dir: Path,
-        arm_id_of: ArmIdOf,
+        self, config: SchedulerConfig, state_dir: Path | None, arm_id_of: ArmIdOf
     ) -> None:
-        _check_config(rung_budgets, seeds_per_rung, eta, beta)
-        _check_sd_floor(sd_floor)
-        self._sd_floor = sd_floor
-        self._budgets = tuple(rung_budgets)
-        self._seeds = tuple(seeds_per_rung)
-        self._eta = eta
-        self._beta = beta
+        self._config = config
+        self._budgets = config.rung_budgets
+        self._seeds = config.seeds_per_rung
         self._dir = state_dir
         self._arm_id_of = arm_id_of
         self._last_rung = len(self._budgets) - 1
@@ -349,6 +442,7 @@ class Scheduler:
         self._running: dict[tuple[str, int], Job] = {}  # (arm_id, seed) -> job
         self._resubmit: list[Job] = []
         self._promoted_out: set[tuple[GroupKey, int]] = set()
+        self._decisions: list[Decision] = []
         self._n_results = 0  # lines of results.jsonl reflected in this state
 
     # --- public interface ----------------------------------------------------------------------
@@ -476,6 +570,14 @@ class Scheduler:
     def rung_budgets(self) -> tuple[int, ...]:
         return self._budgets
 
+    @property
+    def config(self) -> SchedulerConfig:
+        return self._config
+
+    def decisions(self) -> tuple[Decision, ...]:
+        """The decision log, oldest first (spec 4.8)."""
+        return tuple(self._decisions)
+
     def rung_results(self, arm: Arm, rung: int) -> list[RunResult]:
         """Results `arm` got at `rung` (ok and failed); empty if it never reached it."""
         if not 0 <= rung <= self._last_rung:
@@ -584,7 +686,10 @@ class Scheduler:
         spreads = self._spreads(indices)
         return {
             i: ucb_bounds(
-                self._ok_aucs(i), spread_sd=sd, beta=self._beta, sd_floor=self._sd_floor
+                self._ok_aucs(i),
+                spread_sd=sd,
+                beta=self._config.beta,
+                sd_floor=_LEGACY_SD_FLOOR,
             )
             for i, sd in spreads.items()
         }
@@ -600,7 +705,9 @@ class Scheduler:
         spreads = self._spreads(pending)
         n_ok = {i: len(self._ok_aucs(i)) for i in pending}
         mean_sd = {
-            i: _mean_sd(self._ok_aucs(i), spread_sd=spreads[i], sd_floor=self._sd_floor)
+            i: _mean_sd(
+                self._ok_aucs(i), spread_sd=spreads[i], sd_floor=_LEGACY_SD_FLOOR
+            )
             for i in pending
             if n_ok[i]
         }
@@ -615,7 +722,7 @@ class Scheduler:
             ucb = math.inf
             if n_ok[i]:
                 mean, sd = mean_sd[i]
-                ucb = mean + self._beta * sd / math.sqrt(n_ok[i] + in_flight[i])
+                ucb = mean + self._config.beta * sd / math.sqrt(n_ok[i] + in_flight[i])
             return (self._states[i].rung, -ucb, in_flight[i], i)
 
         jobs: list[Job] = []
@@ -628,22 +735,6 @@ class Scheduler:
             in_flight[i] += 1
         return jobs
 
-    def _rung0_ranks(self, members: Sequence[int]) -> dict[int, float]:
-        keys = {
-            i: mean_score(
-                {r.seed: r.auc for r in self._rung_results(i, 0) if r.status == "ok"}
-            )
-            for i in members
-        }
-        m = len(keys)
-        ranks: dict[int, float] = {}
-        for i, key in keys.items():
-            below = sum(1 for other in keys.values() if other < key)
-            equal = sum(1 for other in keys.values() if other == key)
-            ranks[i] = (below + (equal - 1) / 2) / (m - 1) if m > 1 else 1.0
-        assert all(0.0 <= r <= 1.0 for r in ranks.values()), ranks
-        return ranks
-
     # --- results, pruning, promotion -----------------------------------------------------------
 
     def _apply(self, job: Job, result: RunResult) -> None:
@@ -652,7 +743,7 @@ class Scheduler:
         st.results.append(result)
         last_attempt = job.seed // RETRY_SEED_OFFSET >= _max_retries(st.arm)
         if result.status == "failed" and last_attempt and self._is_live(i):
-            st.status = "failed"
+            st.status, st.stop_reason = "failed", "failure"
         if job.rung >= 1 and st.rung == job.rung:
             self._prune(group_of(st.arm), job.rung)
 
@@ -666,6 +757,7 @@ class Scheduler:
             protected = self._states[i].arm.method in PROTECTED_METHODS
             if not protected and bounds[i][1] < leader_lcb:
                 self._states[i].status = "pruned"
+                self._states[i].stop_reason = "dominated"
 
     def _groups(self) -> list[GroupKey]:
         return list(dict.fromkeys(group_of(st.arm) for st in self._states))
@@ -694,28 +786,44 @@ class Scheduler:
         return ready
 
     def _promote(self, group: GroupKey, rung: int) -> None:
+        """Close (group, rung): `select` picks the winners among the live non-protected arms
+        with an ok seed, the rest are cut, and one promotion decision is logged (spec 4.3)."""
         members = [i for i in range(len(self._states)) if self._in(i, group, rung)]
         protected = [
             i
             for i in members
             if self._is_live(i) and self._states[i].arm.method in PROTECTED_METHODS
         ]
-        contenders = [
+        # Every non-protected arm that entered the rung, whatever happened to it since (R8).
+        entered = [
             i
-            for i in members
-            if self._states[i].arm.method not in PROTECTED_METHODS
-            and self._states[i].status != "failed"
+            for i in range(len(self._states))
+            if (i, rung) in self._id_at
+            and group_of(self._states[i].arm) == group
+            and self._states[i].arm.method not in PROTECTED_METHODS
         ]
-        candidates = [i for i in contenders if self._is_live(i)]
-        if rung == 0:
-            score = self._rung0_ranks(candidates)
-        else:
-            score = {i: ucb for i, (_, ucb) in self._bounds(candidates).items()}
-        quota = math.ceil(len(contenders) / self._eta)
-        winners = sorted(candidates, key=lambda i: (-score[i], i))[:quota]
-        for i in candidates:
-            if i not in winners:
-                self._states[i].status = "pruned"
+        live = [i for i in entered if self._is_live(i) and self._in(i, group, rung)]
+        by_key = {arm_key(self._states[i].arm): i for i in live}
+        candidates = [self._candidate(i, rung) for i in live]
+        quota = math.ceil(len(entered) / self._config.eta)
+        selection = select(
+            candidates,
+            quota=quota,
+            tie_tol=self._config.tie_tol,
+            tie_share=self._config.tie_share,
+            tie_seed=self._config.tie_seed,
+            decision_id=(group_label(group), rung),
+        )
+        winners = [by_key[k] for k in selection.promoted]
+        for k in selection.cut:
+            st = self._states[by_key[k]]
+            st.status, st.stop_reason = "pruned", _CUT_REASON[selection.reason]
+        if entered or protected:  # a group with no arm on the rung decides nothing
+            self._decisions.append(
+                self._promotion_record(
+                    group, rung, selection, candidates, by_key, quota_base=len(entered)
+                )
+            )
         new_rung = rung + 1
         for i in sorted(protected + winners):
             st = self._states[i]
@@ -723,7 +831,7 @@ class Scheduler:
             st.status = "final" if new_rung == self._last_rung else "promoted"
             self._register_id(i, new_rung)
         self._promoted_out.add((group, rung))
-        survivors = [self._states[i].arm for i in winners]
+        survivors = sorted((self._states[i].arm for i in winners), key=arm_key)
         if rung == 0:
             entry: Status = "final" if self._last_rung == 1 else "active"
             for arm in arm_space("rung1_expand", survivors=survivors):
@@ -734,33 +842,142 @@ class Scheduler:
                 if arm not in self._index:
                     self._add_arm(arm, rung=new_rung, status="final")
 
+    def _candidate(self, i: int, rung: int) -> Candidate:
+        st = self._states[i]
+        aucs = self._ok_aucs_by_slot(i, rung)
+        if not aucs:
+            # An arm whose seed ran out of attempts is failed on arrival, so a live arm at the
+            # end of its rung has an ok seed in every slot.
+            raise RuntimeError(
+                f"{st.arm.label()} is live at the end of rung {rung} without an ok seed"
+            )
+        return Candidate(
+            key=arm_key(st.arm),
+            method=st.arm.method,
+            score_family=score_family(st.arm),
+            score=mean_score(aucs),
+            n_ok=len(aucs),
+        )
+
+    def _ok_aucs_by_slot(self, i: int, rung: int) -> dict[int, float]:
+        """{base seed: AUC} of arm `i`'s ok results at `rung`; one ok result per seed slot."""
+        out: dict[int, float] = {}
+        for r in self._rung_results(i, rung):
+            if r.status != "ok":
+                continue
+            slot = r.seed % RETRY_SEED_OFFSET
+            if slot in out:
+                raise RuntimeError(
+                    f"{self._states[i].arm.label()} has two ok results on seed slot {slot} "
+                    f"at rung {rung}"
+                )
+            out[slot] = r.auc
+        return out
+
+    def _seed_failures(self, i: int, rung: int) -> int:
+        """Seed slots of arm `i` at `rung` that have a failed result and no ok one."""
+        results = self._rung_results(i, rung)
+        failed = {r.seed % RETRY_SEED_OFFSET for r in results if r.status == "failed"}
+        return len(failed - self._ok_aucs_by_slot(i, rung).keys())
+
+    def _promotion_record(
+        self,
+        group: GroupKey,
+        rung: int,
+        selection: Selection,
+        candidates: Sequence[Candidate],
+        by_key: dict[str, int],
+        *,
+        quota_base: int,
+    ) -> Decision:
+        """The decision for one promotion; every arm named by its label, not its key."""
+        label = {k: self._states[i].arm.label() for k, i in by_key.items()}
+        if len(set(label.values())) != len(label):
+            raise RuntimeError(f"two arms of {group_label(group)} share a label")
+
+        def labels(keys: Iterable[str]) -> tuple[str, ...]:
+            return tuple(sorted(label[k] for k in keys))
+
+        records = sorted(
+            (
+                CandidateRecord(
+                    arm=label[c.key],
+                    score=c.score,
+                    n_ok=c.n_ok,
+                    seed_failures=self._seed_failures(by_key[c.key], rung),
+                )
+                for c in candidates
+            ),
+            key=lambda r: r.arm,
+        )
+        return Decision(
+            kind="promotion",
+            group=group_label(group),
+            rung=rung,
+            reason=selection.reason,
+            quota=selection.quota,
+            quota_base=quota_base,
+            uncovered_methods=selection.uncovered_methods,
+            uncovered_families=selection.uncovered_families,
+            candidates=tuple(records),
+            tied=labels(selection.tied),
+            promoted=labels(selection.promoted),
+            stopped=labels(selection.cut),
+            tie_seed=self._config.tie_seed,
+            n_results=self._n_results,
+        )
+
     # --- persistence ---------------------------------------------------------------------------
 
-    def _append_result(self, result: RunResult) -> None:
-        with (self._dir / RESULTS_FILE).open("a", encoding="utf-8") as f:
-            f.write(json.dumps(_result_to_json(result), allow_nan=False) + "\n")
+    def _write(self, name: str, render: Callable[[], str], *, append: bool) -> None:
+        """The one place the scheduler writes a file; returns at once in memory
+        (`state_dir=None`), before rendering. An append is fsynced; a rewrite goes through a
+        temp file, fsync, `os.replace` and a directory fsync."""
+        if self._dir is None:
+            return
+        path = self._dir / name
+        if append:
+            with path.open("a", encoding="utf-8") as f:
+                f.write(render())
+                f.flush()
+                os.fsync(f.fileno())
+            return
+        tmp = self._dir / f"{name}.tmp"
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(render())
             f.flush()
             os.fsync(f.fileno())
+        os.replace(tmp, path)
+        dir_fd = os.open(self._dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)  # make the rename itself durable
+        finally:
+            os.close(dir_fd)
+
+    def _append_result(self, result: RunResult) -> None:
+        self._write(
+            RESULTS_FILE,
+            lambda: json.dumps(_result_to_json(result), allow_nan=False) + "\n",
+            append=True,
+        )
         self._n_results += 1
 
     def _job_json(self, job: Job) -> dict[str, int]:
         return {"arm": self._index[job.arm], "seed": job.seed, "rung": job.rung}
 
-    def save(self) -> None:
-        """Write scheduler.json atomically (temp file, fsync, os.replace)."""
+    def _state_json(self) -> dict[str, Any]:
         in_flight = list(self._running.values()) + self._resubmit
-        state = {
+        return {
             "version": _STATE_VERSION,
-            "config": {
-                "rung_budgets": list(self._budgets),
-                "seeds_per_rung": list(self._seeds),
-                "eta": self._eta,
-                "beta": self._beta,
-                "sd_floor": self._sd_floor,
-            },
+            "config": dataclasses.asdict(self._config),
             "rung0_groups": [_group_to_json(g) for g in self._rung0_groups],
             "arms": [
-                {"arm": _arm_to_json(st.arm), "rung": st.rung, "status": st.status}
+                {
+                    "arm": _arm_to_json(st.arm),
+                    "rung": st.rung,
+                    "status": st.status,
+                    "stop_reason": st.stop_reason,
+                }
                 for st in self._states
             ],
             "arm_ids": [[i, rung, arm_id] for (i, rung), arm_id in self._id_at.items()],
@@ -769,47 +986,45 @@ class Scheduler:
                 [*_group_to_json(g), r]
                 for g, r in sorted(self._promoted_out, key=lambda x: (repr(x[0]), x[1]))
             ],
+            "decisions": [decision_to_json(d) for d in self._decisions],
             "n_results": self._n_results,
         }
-        tmp = self._dir / f"{STATE_FILE}.tmp"
-        with tmp.open("w", encoding="utf-8") as f:
-            f.write(json.dumps(state, allow_nan=False))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self._dir / STATE_FILE)
-        dir_fd = os.open(self._dir, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)  # make the rename itself durable
-        finally:
-            os.close(dir_fd)
+
+    def save(self) -> None:
+        """Write scheduler.json atomically (statuses and decision log together); nothing in
+        memory."""
+        self._write(
+            STATE_FILE,
+            lambda: json.dumps(self._state_json(), allow_nan=False),
+            append=False,
+        )
 
     @classmethod
     def load(cls, state_dir: Path, *, arm_id_of: ArmIdOf) -> Scheduler:
-        """Resume from `state_dir`. Raises ValueError if `arm_id_of` gives different ids than
-        the saved ones, or if results.jsonl holds a result the state cannot account for."""
-        state = json.loads((state_dir / STATE_FILE).read_text(encoding="utf-8"))
-        if state.get("version") != _STATE_VERSION:
+        """Resume from `state_dir`. Raises ValueError for a state of another version (named),
+        if `arm_id_of` gives different ids than the saved ones, or if results.jsonl holds a
+        result the state cannot account for."""
+        path = state_dir / STATE_FILE
+        state = json.loads(path.read_text(encoding="utf-8"))
+        version = state.get("version") if isinstance(state, dict) else None
+        if version != _STATE_VERSION:
             raise ValueError(
-                f"unsupported scheduler state version {state.get('version')!r}"
+                f"{path} is a scheduler state of version {version!r}; this code reads "
+                f"version {_STATE_VERSION} only. An older state belongs to a finished sweep "
+                "and is not migrated: resume it with the code that wrote it, or start a new "
+                "state dir"
             )
-        cfg = state["config"]
         self = cls.__new__(cls)
-        self._configure(
-            tuple(cfg["rung_budgets"]),
-            tuple(cfg["seeds_per_rung"]),
-            cfg["eta"],
-            cfg["beta"],
-            cfg["sd_floor"],
-            state_dir,
-            arm_id_of,
-        )
+        self._configure(_config_from_json(state["config"], path), state_dir, arm_id_of)
         self._rung0_groups = tuple(
             _group_from_json(t, kw) for t, kw in state["rung0_groups"]
         )
         for i, row in enumerate(state["arms"]):
             arm = _arm_from_json(row["arm"])
             self._index[arm] = i
-            self._states.append(ArmState(arm, row["rung"], [], row["status"]))
+            self._states.append(
+                ArmState(arm, row["rung"], [], row["status"], row["stop_reason"])
+            )
         for i, rung, saved_id in state["arm_ids"]:
             self._register_id(i, rung)
             if self._id_at[(i, rung)] != saved_id:
@@ -820,6 +1035,7 @@ class Scheduler:
         self._promoted_out = {
             (_group_from_json(t, kw), r) for t, kw, r in state["promoted_out"]
         }
+        self._decisions = [decision_from_json(row) for row in state["decisions"]]
         for row in state["running"]:
             i, rung = row["arm"], row["rung"]
             arm = self._states[i].arm
@@ -836,6 +1052,8 @@ class Scheduler:
     def _replay_results(self, n_applied: int) -> None:
         """Attach the first `n_applied` logged results (already reflected in the saved
         statuses); apply later ones, which a crash kept out of the snapshot, as reports."""
+        if self._dir is None:
+            raise AssertionError("replay needs a state dir")
         path = self._dir / RESULTS_FILE
         raw = path.read_bytes() if path.exists() else b""
         lines = raw.decode("utf-8").splitlines(keepends=True)
@@ -885,6 +1103,17 @@ class Scheduler:
 
 
 # --- JSON codecs -------------------------------------------------------------------------------
+
+
+def _config_from_json(row: dict[str, Any], path: Path) -> SchedulerConfig:
+    fields = dict(row)
+    for name in ("rung_budgets", "seeds_per_rung"):
+        if name in fields:
+            fields[name] = tuple(fields[name])
+    try:
+        return SchedulerConfig(**fields)
+    except TypeError as e:  # missing or unknown fields: a state from other code
+        raise ValueError(f"{path}: config does not match SchedulerConfig ({e})") from e
 
 
 def _kw_to_json(kw: Kw) -> list[list[Any]]:

@@ -165,6 +165,13 @@ def test_settings_defaults(tmp_path: Path) -> None:
     )
 
 
+def test_settings_read_sweep_tie_seed(tmp_path: Path) -> None:
+    assert load_settings(_env(tmp_path)).tie_seed is None
+    assert load_settings(_env(tmp_path, SWEEP_TIE_SEED="11")).tie_seed == 11
+    with pytest.raises(SettingsError, match="^SWEEP_TIE_SEED must be"):
+        load_settings(_env(tmp_path, SWEEP_TIE_SEED="-3"))
+
+
 def test_settings_reject_unknown_wandb_mode(tmp_path: Path) -> None:
     with pytest.raises(SettingsError, match="^WANDB_MODE must be one of"):
         load_settings(_env(tmp_path, WANDB_MODE="dryrun"))
@@ -207,12 +214,12 @@ COUNTS = ({A: 10.0, B: 5.0}, {A: 4.0, B: 2.0}, {A: 2.0, B: 1.0})
 
 
 def test_size_rungs_fits_the_whole_ladder_in_90_percent_of_remaining() -> None:
-    # Per-arm cost in r0 units: seeds x budget = 1x1, 3x3, 5x9 = 1, 9, 45.
-    # Pod-s per r0 step: rung 0 10/1000 + 5/500 = 0.02; rung 1 9 * (4/1000 + 2/500) = 0.072;
-    #   rung 2 45 * (2/1000 + 1/500) = 0.18; total 0.272.
-    # Overhead (4 s per job over 2 workers): rung 0 15 * 1 * 2 = 30; rung 1 6 * 3 * 2 = 36;
-    #   rung 2 3 * 5 * 2 = 30; total 96 s.
-    # Budget 0.9 * 10 USD / 0.01 USD/s = 900 s -> r0 = floor((900 - 96) / 0.272) = 2955.
+    # Per-arm cost in r0 units: seeds x budget = 2x1, 3x3, 5x9 = 2, 9, 45.
+    # Pod-s per r0 step: rung 0 2 * (10/1000 + 5/500) = 0.04; rung 1 9 * (4/1000 + 2/500) =
+    #   0.072; rung 2 45 * (2/1000 + 1/500) = 0.18; total 0.292.
+    # Overhead (4 s per job over 2 workers): rung 0 15 * 2 * 2 = 60; rung 1 6 * 3 * 2 = 36;
+    #   rung 2 3 * 5 * 2 = 30; total 126 s.
+    # Budget 0.9 * 10 USD / 0.01 USD/s = 900 s -> r0 = floor((900 - 126) / 0.292) = 2650.
     sizing = size_rungs(
         arms_per_rung=COUNTS,
         plan=PLAN,
@@ -221,16 +228,16 @@ def test_size_rungs_fits_the_whole_ladder_in_90_percent_of_remaining() -> None:
         min_r0_steps=1000,
     )
 
-    assert sizing.rungs == (2955, 8865, 26595)
-    # USD per rung: (2955 * 0.02 + 30) * 0.01, (2955 * 0.072 + 36) * 0.01, (2955 * 0.18 + 30) * 0.01
-    assert sizing.cost_usd == pytest.approx((0.891, 2.48760, 5.619))
+    assert sizing.rungs == (2650, 7950, 23850)
+    # USD per rung: (2650 * 0.04 + 60) * 0.01, (2650 * 0.072 + 36) * 0.01, (2650 * 0.18 + 30) * 0.01
+    assert sizing.cost_usd == pytest.approx((1.66, 2.268, 5.07))
     assert sum(sizing.cost_usd) <= 0.9 * 10.0
 
 
 # Smoke-patch item 2: full runs weight each job by its measured probe slowdown. "walk" on family
 # a runs 2x uniform, so 5 walk arms on a cost what 5 uniform arms on b (half a's speed) do in
-# COUNTS, and the hand-computed r0 = 2955 carries over. Ignoring the factor would give
-# r0 = floor((900 - 96) / (0.015 + 0.054 + 0.135)) = 3941.
+# COUNTS, and the hand-computed r0 = 2650 carries over. Ignoring the factor would give
+# r0 = floor((900 - 126) / (0.03 + 0.054 + 0.135)) = 3534.
 W = ("a", "walk")
 FACTOR_PLAN = dataclasses.replace(PLAN, method_factors={W: 2.0})
 COUNTS_W = ({A: 10.0, W: 5.0}, {A: 4.0, W: 2.0}, {A: 2.0, W: 1.0})
@@ -245,13 +252,13 @@ def test_size_rungs_applies_measured_method_factors_in_full_runs() -> None:
         min_r0_steps=1000,
     )
 
-    assert sizing.rungs == (2955, 8865, 26595)
-    assert sizing.cost_usd == pytest.approx((0.891, 2.48760, 5.619))
+    assert sizing.rungs == (2650, 7950, 23850)
+    assert sizing.cost_usd == pytest.approx((1.66, 2.268, 5.07))
 
 
 def test_size_rungs_counts_an_unprobed_method_as_uniform_in_full_runs() -> None:
     # "visited" has no probe: x1 in a full run (the loop's learned correction covers it), so
-    # this is COUNTS with b's uniform arms relabelled, and r0 stays 2955.
+    # this is COUNTS with b's uniform arms relabelled, and r0 stays 2650.
     v = ("b", "visited")
     counts = ({A: 10.0, v: 5.0}, {A: 4.0, v: 2.0}, {A: 2.0, v: 1.0})
 
@@ -263,7 +270,7 @@ def test_size_rungs_counts_an_unprobed_method_as_uniform_in_full_runs() -> None:
         min_r0_steps=1000,
     )
 
-    assert sizing.rungs[0] == 2955
+    assert sizing.rungs[0] == 2650
 
 
 def test_full_ladder_projection_sizes_the_full_ladder_at_the_hypothetical_cap() -> None:
@@ -278,9 +285,9 @@ def test_full_ladder_projection_sizes_the_full_ladder_at_the_hypothetical_cap() 
 
     assert proj.remaining_usd == pytest.approx(10.0)
     assert proj.arms_per_rung == pytest.approx((15.0, 6.0, 3.0))
-    assert proj.r0 == 2955
-    assert proj.cost_usd == pytest.approx((0.891, 2.48760, 5.619))
-    assert proj.would_exit_5 is True  # 2955 < 3000
+    assert proj.r0 == 2650
+    assert proj.cost_usd == pytest.approx((1.66, 2.268, 5.07))
+    assert proj.would_exit_5 is True  # 2650 < 3000
     ok = project_full_ladder(
         arms_per_rung=COUNTS_W,
         plan=FACTOR_PLAN,
@@ -378,7 +385,7 @@ def test_size_rungs_refuses_r0_below_the_minimum() -> None:
         )
     message = str(info.value)
     for needle in (
-        "2955",
+        "2650",
         "3000",
         "SWEEP_MIN_R0_STEPS",
         "fewer tasks",
@@ -470,11 +477,11 @@ SMOKE_COUNTS = {
 
 
 def test_smoke_sizing_spends_half_of_remaining_with_unprobed_jobs_at_3x() -> None:
-    # Pod-s per r0 step, full pool (2 workers, aggregate steps/s):
-    #   (1 + 2 + 3) / 1000 + 3 / 500 = 0.012; overhead 4 jobs * 4 s / 2 workers = 8 s.
+    # Pod-s per r0 step, full pool (2 workers, aggregate steps/s), 2 rung-0 seeds per arm:
+    #   2 * ((1 + 2 + 3) / 1000 + 3 / 500) = 0.024; overhead 8 jobs * 4 s / 2 workers = 16 s.
     # One job wall (the slowest): c/uniform 3 * 2 / 500 = 0.012 per step + 4 s.
     # Budget 0.5 * 10 USD / 0.01 USD/s = 500 s:
-    #   full pool (500 - 8) / 0.012 = 41000; wall (500 - 4) / 0.012 = 41333.3 -> r0 = 41000.
+    #   full pool (500 - 16) / 0.024 = 20166.7; wall (500 - 4) / 0.012 = 41333.3 -> 20166.
     sizing = size_smoke_rung(
         arms=SMOKE_COUNTS,
         plan=SMOKE_PLAN,
@@ -484,9 +491,9 @@ def test_smoke_sizing_spends_half_of_remaining_with_unprobed_jobs_at_3x() -> Non
         max_r0_steps=1_000_000,
     )
 
-    assert sizing.rungs == (41_000, 123_000, 369_000)
-    # max(41000 * 0.012 + 8, 41000 * 0.012 + 4) * 0.01 = 5.00 = half of 10 USD
-    assert sizing.cost_usd == pytest.approx((5.0,))
+    assert sizing.rungs == (20_166, 60_498, 181_494)
+    # max(20166 * 0.024 + 16, 20166 * 0.012 + 4) * 0.01 = 4.99984, just under half of 10 USD
+    assert sizing.cost_usd == pytest.approx((4.99984,))
 
 
 def test_smoke_sizing_caps_r0_at_the_maximum() -> None:
@@ -500,12 +507,12 @@ def test_smoke_sizing_caps_r0_at_the_maximum() -> None:
     )
 
     assert sizing.rungs[0] == 20_000
-    # max(20000 * 0.012 + 8, 20000 * 0.012 + 4) * 0.01 = 2.48
-    assert sizing.cost_usd == pytest.approx((2.48,))
+    # max(20000 * 0.024 + 16, 20000 * 0.012 + 4) * 0.01 = 4.96
+    assert sizing.cost_usd == pytest.approx((4.96,))
 
 
 def test_smoke_sizing_raises_r0_to_the_floor_instead_of_refusing() -> None:
-    # 0.5 * 0.5 / 0.01 = 25 s: wall (25 - 4) / 0.012 = 1750 < the 100k floor.
+    # 0.5 * 0.5 / 0.01 = 25 s: full pool (25 - 16) / 0.024 = 375 < the 100k floor.
     sizing = size_smoke_rung(
         arms=SMOKE_COUNTS,
         plan=SMOKE_PLAN,
@@ -516,7 +523,7 @@ def test_smoke_sizing_raises_r0_to_the_floor_instead_of_refusing() -> None:
     )
 
     assert sizing.rungs[0] == 100_000
-    assert sizing.cost_usd == pytest.approx(((100_000 * 0.012 + 8) * 0.01,))
+    assert sizing.cost_usd == pytest.approx(((100_000 * 0.024 + 16) * 0.01,))
 
 
 # --- the main loop -----------------------------------------------------------------------------
@@ -635,8 +642,10 @@ def test_smoke_mode_runs_uniform_and_visited_on_pendulum_and_uniform_on_maze_tra
         for s in world.submissions
         if s.job.rung < 0 and s.spec.task == "arm_sparse"
     }
-    assert sorted(s.job.arm.label() for s in sweep) == sorted(
-        [ARM_UNIFORM.label(), ARM_VISITED.label(), "maze_trap/uniform/-"]
+    assert sorted((s.job.arm.label(), s.job.seed) for s in sweep) == sorted(
+        (label, seed)
+        for label in (ARM_UNIFORM.label(), ARM_VISITED.label(), "maze_trap/uniform/-")
+        for seed in (0, 1)
     )
     assert {(s.job.rung, s.job.step_budget) for s in sweep} == {(0, r0)}
     assert (r1, r2) == (3 * r0, 9 * r0)
@@ -644,8 +653,9 @@ def test_smoke_mode_runs_uniform_and_visited_on_pendulum_and_uniform_on_maze_tra
     assert probes == {"visited", "buffer_scored"}
     assert sorted(len(g["arms"]) for g in report["groups"]) == [1, 2]
     assert "per_task" in sink.tables
-    # every smoke job finished ok under the automatic r0, and the sizing (not a cap) set r0
-    assert sorted(r["status"] for r in _results(state)) == ["ok", "ok", "ok"]
+    # every smoke job (3 arms x 2 rung-0 seeds) finished ok under the automatic r0, and the
+    # sizing (not a cap) set r0
+    assert [r["status"] for r in _results(state)] == ["ok"] * 6
     assert 100_000 <= r0 < 1_000_000
     assert _ledger(state)[-1]["spent"] <= 5.0 - 0.5 + 1e-9
 
@@ -1039,8 +1049,9 @@ def test_main_logs_live_sweep_metrics(
     first, last = live[0], live[-1]
     keys = {"spent_usd", "projected_usd", "remaining_usd", "jobs_running", "jobs_done"}
     assert keys <= set(first)
-    # all three smoke jobs finish (smoke-patch item 1: the maze_trap run no longer overruns)
-    assert (last["jobs_done"], last["jobs_running"]) == (3, 0)
+    # all six smoke jobs (3 arms x 2 rung-0 seeds) finish (smoke-patch item 1: the maze_trap
+    # runs no longer overrun)
+    assert (last["jobs_done"], last["jobs_running"]) == (6, 0)
     # after rung 0 both pendulum arms are promoted to rung 1 (uniform outside the quota,
     # visited inside), and so is maze_trap's protected uniform
     assert (
@@ -1105,9 +1116,8 @@ def test_main_finishes_when_the_live_sink_raises(
     ]
     assert code == 0
     assert (state / "report.md").exists()
-    assert (
-        live and live[-1]["jobs_done"] == 3
-    )  # all three smoke jobs (smoke-patch item 1)
+    # all six smoke jobs, 3 arms x 2 rung-0 seeds (smoke-patch item 1)
+    assert live and live[-1]["jobs_done"] == 6
     assert live[-1]["sink_errors"] >= 1
     assert errors and "network unreachable" in errors[0].getMessage()
 
@@ -1393,3 +1403,67 @@ def test_smoke_run_uses_the_50_cent_margin(
         )
         == 0
     )
+
+
+# --- the tie seed (spec 4.9, G2) ---------------------------------------------------------------
+
+
+def _saved_tie_seed(tmp_path: Path) -> Any:
+    state = json.loads((tmp_path / "sweep" / "scheduler.json").read_text())
+    return state["config"]["tie_seed"]
+
+
+def test_sweep_tie_seed_is_saved_in_the_scheduler_state(
+    tmp_path: Path, clock: Any, pool_factory: Any
+) -> None:
+    assert (
+        _run(_env(tmp_path, SWEEP_SMOKE="1", SWEEP_TIE_SEED="11"), clock, pool_factory)
+        == 0
+    )
+
+    assert _saved_tie_seed(tmp_path) == 11
+    assert _meta(tmp_path)["tie_seed"] == 11
+
+
+def test_without_sweep_tie_seed_one_is_drawn_and_kept_on_restart(
+    tmp_path: Path, clock: Any, pool_factory: Any
+) -> None:
+    assert _run(_env(tmp_path, SWEEP_SMOKE="1"), clock, pool_factory) == 0
+    drawn = _saved_tie_seed(tmp_path)
+
+    assert _run(_env(tmp_path, SWEEP_SMOKE="1"), clock, pool_factory) == 0
+
+    assert isinstance(drawn, int) and not isinstance(drawn, bool)
+    assert _saved_tie_seed(tmp_path) == drawn
+
+
+def test_a_bad_sweep_tie_seed_exits_2(
+    tmp_path: Path, clock: Any, pool_factory: Any
+) -> None:
+    assert _run(_env(tmp_path, SWEEP_TIE_SEED="x"), clock, pool_factory) == 2
+
+
+def test_a_changed_tie_seed_on_resume_is_refused(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:  # G2, review 1 worst case 8
+    _run(_env(tmp_path, SWEEP_SMOKE="1", SWEEP_TIE_SEED="11"), clock, pool_factory)
+    n_before = len(world.submissions)
+
+    code = _run(
+        _env(tmp_path, SWEEP_SMOKE="1", SWEEP_TIE_SEED="12"), clock, pool_factory
+    )
+
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert code == 2 and any(
+        "SWEEP_TIE_SEED=12" in m and "saved tie_seed 11" in m for m in errors
+    )
+    assert len(world.submissions) == n_before  # nothing was issued
+    assert _saved_tie_seed(tmp_path) == 11
+    assert (
+        _run(_env(tmp_path, SWEEP_SMOKE="1"), clock, pool_factory) == 0
+    )  # unset: the saved seed
+    assert _saved_tie_seed(tmp_path) == 11

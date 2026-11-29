@@ -164,10 +164,15 @@ def _write_state(d: Path) -> Path:
     from fixtures.payloads import LADDER
     from test_state_source import ARMS, _arm_id, _result  # pyright: ignore[reportPrivateUsage]
 
-    from resetsweep.sweep.scheduler import Scheduler
+    from resetsweep.sweep.scheduler import Scheduler, SchedulerConfig
 
     d.mkdir(parents=True)
-    s = Scheduler(arms=ARMS, rung_budgets=LADDER, state_dir=d, arm_id_of=_arm_id)
+    s = Scheduler(
+        arms=ARMS,
+        config=SchedulerConfig(rung_budgets=LADDER, tie_seed=7),
+        state_dir=d,
+        arm_id_of=_arm_id,
+    )
     for i, job in enumerate(s.next_jobs(100)):
         s.report(_result(job, auc=0.1 * i))
     s.save()

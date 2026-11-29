@@ -286,3 +286,11 @@ def arm_space(stage: Stage, *, survivors: Sequence[Arm] = ()) -> list[Arm]:
         )
     already_run = _rung0_set() | set(survivors)
     return [a for a in _unique(controls + added) if a not in already_run]
+
+
+def group_label(group: tuple[str, Kw]) -> str:
+    """A ranking group's name: the task, with its task_kw in brackets (`maze[lanes=5]`)."""
+    task, kw = group
+    if not kw:
+        return task
+    return task + "[" + ",".join(f"{k}={v}" for k, v in kw) + "]"

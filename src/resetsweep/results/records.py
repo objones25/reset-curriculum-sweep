@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from resetsweep.ppo.update import PPOConfig
 from resetsweep.sweep.arms import Arm, Kw
-from resetsweep.sweep.report import group_label as _group_label
+from resetsweep.sweep.arms import group_label as _group_label
 from resetsweep.train import auc as _auc
 
 RunKind = Literal["sweep", "tuning", "sweep_summary"]

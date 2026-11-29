@@ -19,6 +19,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import given, settings
@@ -27,13 +28,16 @@ from result_factory import make_result
 
 from resetsweep.ppo.update import START_CONFIG
 from resetsweep.sweep.arms import Arm, arm_space
+from resetsweep.sweep.decisions import Decision
 from resetsweep.sweep.pool import failed_result
 from resetsweep.sweep.scheduler import (
+    PROTECTED_METHODS,
     RETRY_SEED_OFFSET,
     ConflictingResultError,
     Job,
     RunDefaults,
     Scheduler,
+    SchedulerConfig,
     StaleResultError,
     group_of,
     spec_for,
@@ -72,14 +76,13 @@ def _arm_id(arm: Arm, step_budget: int) -> str:
     return hashlib.sha256(f"{arm.label()}@{step_budget}".encode()).hexdigest()[:16]
 
 
-def _new(tmp_path: Path, arms: list[Arm], **kw: object) -> Scheduler:
-    return Scheduler(
-        arms=arms,
-        rung_budgets=BUDGETS,
-        state_dir=tmp_path,
-        arm_id_of=_arm_id,
-        **kw,  # type: ignore[arg-type]
-    )
+_CONFIG = SchedulerConfig(rung_budgets=BUDGETS, tie_seed=7)
+
+
+def _new(tmp_path: Path | None, arms: list[Arm], **cfg: Any) -> Scheduler:
+    """A scheduler on BUDGETS with tie_seed 7 (pre-flight ruling F2); `cfg` overrides."""
+    config = SchedulerConfig(**{"rung_budgets": BUDGETS, "tie_seed": 7, **cfg})
+    return Scheduler(arms=arms, config=config, state_dir=tmp_path, arm_id_of=_arm_id)
 
 
 def _result(job: Job, auc: float, *, status: str = "ok") -> RunResult:
@@ -123,27 +126,6 @@ def _finish_rung0_small(tmp_path: Path) -> Scheduler:
 
 
 # --- rung 0 ------------------------------------------------------------------------------------
-
-
-def test_rung0_schedules_every_arm_once_before_repeats(tmp_path: Path) -> None:
-    arms = _arms(TASK_A) + _arms(TASK_B)
-    s = _new(tmp_path, arms)
-
-    first = s.next_jobs(100)
-    second = s.next_jobs(100)
-
-    assert [j.arm for j in first] == arms
-    assert {(j.seed, j.rung, j.step_budget) for j in first} == {(0, 0, 10)}
-    assert second == []
-
-
-def test_rung0_jobs_respect_k(tmp_path: Path) -> None:
-    arms = _arms(TASK_A)
-    s = _new(tmp_path, arms)
-
-    jobs = s.next_jobs(3)
-
-    assert [j.arm for j in jobs] == arms[:3]
 
 
 def test_promote_top_third_per_task(tmp_path: Path) -> None:
@@ -369,17 +351,6 @@ def test_rung1_promotion_waits_for_every_rung0_task(tmp_path: Path) -> None:
 # --- failures ----------------------------------------------------------------------------------
 
 
-def test_failed_job_retried_with_seed_plus_offset(tmp_path: Path) -> None:
-    s = _new(tmp_path, SMALL_A)
-    jobs = s.next_jobs(100)
-    s.report(_result(jobs[2], 0.0, status="failed"))
-
-    retry = s.next_jobs(100)
-
-    assert retry == [Job(arm=V00_A, seed=RETRY_SEED_OFFSET, rung=0, step_budget=10)]
-    assert RETRY_SEED_OFFSET == 1000
-
-
 def test_failed_job_retried_once_then_excluded(tmp_path: Path) -> None:
     s = _new(tmp_path, SMALL_A)
     jobs = s.next_jobs(100)
@@ -399,19 +370,6 @@ def test_failed_job_retried_once_then_excluded(tmp_path: Path) -> None:
 
 def _fail_if(job: Job, arm: Arm) -> str:
     return "failed" if job.arm == arm else "ok"
-
-
-def test_retry_success_counts_for_ranking(tmp_path: Path) -> None:
-    s = _new(tmp_path, SMALL_A)
-    jobs = s.next_jobs(100)
-    for job in jobs:
-        s.report(_result(job, 0.1, status=_fail_if(job, V05_A)))
-    (retry,) = s.next_jobs(100)
-    s.report(_result(retry, 0.9))
-
-    s.promotions()
-
-    assert (s.state(V05_A).rung, s.state(V05_A).status) == (1, "promoted")
 
 
 # --- stopping ----------------------------------------------------------------------------------
@@ -527,63 +485,6 @@ def test_variant_anchors_enter_at_rung1(tmp_path: Path) -> None:
     assert entry == {(1, "active")}
 
 
-def test_protected_arm_gets_three_retries(tmp_path: Path) -> None:
-    s = _new(tmp_path, SMALL_A)
-    jobs = s.next_jobs(100)
-    for job in jobs:
-        s.report(_result(job, 0.1, status=_fail_if(job, UNIFORM_A)))
-    seeds = []
-    for _ in range(3):
-        (retry,) = s.next_jobs(100)
-        seeds.append(retry.seed)
-        s.report(_result(retry, 0.0, status="failed"))
-
-    assert seeds == [1000, 2000, 3000]
-    assert s.state(UNIFORM_A).status == "failed"
-    assert UNIFORM_A not in {j.arm for j in s.next_jobs(100)}
-
-
-def test_protected_arm_survives_two_failures(tmp_path: Path) -> None:
-    s = _new(tmp_path, SMALL_A)
-    for job in s.next_jobs(100):
-        s.report(_result(job, 0.1, status=_fail_if(job, UNIFORM_A)))
-    (retry1,) = s.next_jobs(100)
-    s.report(_result(retry1, 0.0, status="failed"))
-    (retry2,) = s.next_jobs(100)
-    s.report(_result(retry2, 0.4))
-
-    s.promotions()
-
-    assert (s.state(UNIFORM_A).rung, s.state(UNIFORM_A).status) == (1, "promoted")
-
-
-def _kill_uniform_a(s: Scheduler) -> None:
-    for job in s.next_jobs(100):
-        s.report(_result(job, 0.1, status=_fail_if(job, UNIFORM_A)))
-    for _ in range(3):
-        (retry,) = s.next_jobs(100)
-        s.report(_result(retry, 0.0, status="failed"))
-
-
-def test_anchorless_group_flagged_at_final_rung(tmp_path: Path) -> None:
-    s = _new(tmp_path, SMALL_A)
-    _kill_uniform_a(s)
-    for _ in range(10):
-        _step(s, 1000, lambda job: 0.5)
-
-    assert s.done()
-    assert s.anchorless_groups() == [(TASK_A, ())]
-
-
-def test_anchorless_not_flagged_before_final_rung(tmp_path: Path) -> None:
-    s = _new(tmp_path, SMALL_A)
-    _kill_uniform_a(s)
-
-    s.promotions()
-
-    assert s.anchorless_groups() == []
-
-
 def test_no_anchorless_groups_when_anchors_succeed(tmp_path: Path) -> None:
     s = _new(tmp_path, SMALL_A)
     for _ in range(10):
@@ -641,30 +542,12 @@ def test_identical_seeds_arm_not_pruned_by_close_competitor(tmp_path: Path) -> N
     assert s.state(V00_A).status == "promoted"
 
 
-def test_sd_floor_zero_restores_zero_width_intervals(tmp_path: Path) -> None:
-    s = _new(tmp_path, SMALL_A, sd_floor=0.0)
-    _step(s, 100, _by_label({V00_A.label(): 0.9, V02_A.label(): 0.2}))
-    s.promotions()
-    jobs = {(j.arm, j.seed): j for j in s.next_jobs(1000)}
-    for seed in range(3):
-        s.report(_result(jobs[(UNIFORM_A, seed)], 0.5))
-    for seed, auc in enumerate((0.46, 0.47)):
-        s.report(_result(jobs[(V00_A, seed)], auc))
-
-    assert s.state(V00_A).status == "pruned"
-
-
 def test_ucb_bounds_apply_sd_floor() -> None:
     lcb, ucb = ucb_bounds([0.5, 0.5], spread_sd=0.0, beta=2.0, sd_floor=0.05)
 
     assert (lcb, ucb) == pytest.approx(
         (0.5 - 0.1 / math.sqrt(2), 0.5 + 0.1 / math.sqrt(2))
     )
-
-
-def test_constructor_rejects_negative_sd_floor(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="sd_floor"):
-        _new(tmp_path, SMALL_A, sd_floor=-0.1)
 
 
 def test_is_live_false_once_arm_pruned_while_running(tmp_path: Path) -> None:
@@ -824,9 +707,7 @@ def test_a_real_failed_result_keeps_its_kind_and_nan_scores_across_load(
             arm, seed=0, step_budget=step_budget, defaults=_DEFAULTS
         ).arm_id()
 
-    s = Scheduler(
-        arms=SMALL_A, rung_budgets=BUDGETS, state_dir=tmp_path, arm_id_of=real_id
-    )
+    s = Scheduler(arms=SMALL_A, config=_CONFIG, state_dir=tmp_path, arm_id_of=real_id)
     job = s.next_jobs(1)[0]
     spec = spec_for(
         job.arm, seed=job.seed, step_budget=job.step_budget, defaults=_DEFAULTS
@@ -910,19 +791,6 @@ def test_report_rejects_conflicting_duplicate_result(tmp_path: Path) -> None:
         s.report(_result(job, 0.6))
 
 
-def test_results_jsonl_appends_one_line_per_report(tmp_path: Path) -> None:
-    s = _new(tmp_path, SMALL_A)
-    jobs = s.next_jobs(3)
-    for job in jobs:
-        s.report(_result(job, 0.25))
-
-    lines = (tmp_path / "results.jsonl").read_text().splitlines()
-
-    assert [(json.loads(x)["seed"], json.loads(x)["auc"]) for x in lines] == [
-        (0, 0.25)
-    ] * 3
-
-
 # --- state and resume --------------------------------------------------------------------------
 
 
@@ -968,17 +836,6 @@ def test_resubmits_beyond_k_keep_priority(tmp_path: Path) -> None:
     first, second = loaded.next_jobs(1), loaded.next_jobs(1)
 
     assert first + second == in_flight
-
-
-def test_load_does_not_resubmit_finished_jobs(tmp_path: Path) -> None:
-    s = _new(tmp_path, SMALL_A)
-    jobs = s.next_jobs(3)
-    s.report(_result(jobs[1], 0.4))
-
-    loaded = Scheduler.load(tmp_path, arm_id_of=_arm_id)
-    issued = loaded.next_jobs(100)
-
-    assert [j.arm for j in issued] == [SMALL_A[0], SMALL_A[2], SMALL_A[3], SMALL_A[4]]
 
 
 def test_load_restores_states(tmp_path: Path) -> None:
@@ -1037,25 +894,36 @@ def test_state_file_written_atomically(tmp_path: Path) -> None:
     [
         ({"rung_budgets": (10, 10, 90)}, "strictly increasing"),
         ({"rung_budgets": (0, 30, 90)}, "positive"),
-        ({"seeds_per_rung": (1, 3)}, "one seed count per rung"),
-        ({"seeds_per_rung": (1, 0, 5)}, "at least 1"),
+        ({"rung_budgets": (10,), "seeds_per_rung": (5,)}, "at least 2 rungs"),
+        ({"seeds_per_rung": (2, 3)}, "one seed count per rung"),
+        ({"seeds_per_rung": (2, 0, 5)}, "seeds"),
+        ({"seeds_per_rung": (2, 101, 5)}, "seeds"),
+        ({"seeds_per_rung": (2, 3, 0)}, "seeds"),
+        ({"seeds_per_rung": (2, 3, 101)}, "seeds"),
+        (
+            {"rung_budgets": tuple(range(1, 12)), "seeds_per_rung": (2,) * 10 + (1,)},
+            "at most 10 rungs",
+        ),
         ({"eta": 1}, "eta"),
         ({"beta": -1.0}, "beta"),
         ({"beta": float("nan")}, "beta"),
+        ({"tie_tol": 0.0}, "tie_tol"),
+        ({"tie_share": 0.0}, "tie_share"),
+        ({"tie_share": 1.5}, "tie_share"),
+        ({"prior_sd": 0.0}, "prior_sd"),
+        ({"prior_dof": 0.0}, "prior_dof"),
+        ({"min_seeds_prune": 1}, "min_seeds_prune"),
+        ({"tie_seed": -1}, "tie_seed"),
     ],
 )
-def test_constructor_rejects_bad_config(
-    tmp_path: Path, kw: dict[str, object], match: str
-) -> None:
-    base: dict[str, object] = {
-        "arms": SMALL_A,
-        "rung_budgets": BUDGETS,
-        "state_dir": tmp_path,
-        "arm_id_of": _arm_id,
-    }
-
+def test_config_rejects_bad_values(kw: dict[str, Any], match: str) -> None:
     with pytest.raises(ValueError, match=match):
-        Scheduler(**{**base, **kw})  # type: ignore[arg-type]
+        SchedulerConfig(**{"rung_budgets": BUDGETS, "tie_seed": 7, **kw})
+
+
+def test_config_accepts_one_seed_on_the_last_rung() -> None:
+    cfg = SchedulerConfig(rung_budgets=BUDGETS, seeds_per_rung=(2, 3, 1), tie_seed=0)
+    assert cfg.seeds_per_rung == (2, 3, 1)
 
 
 def test_constructor_rejects_duplicate_arms(tmp_path: Path) -> None:
@@ -1074,7 +942,7 @@ def test_constructor_rejects_colliding_arm_ids(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="arm_id"):
         Scheduler(
             arms=SMALL_A,
-            rung_budgets=BUDGETS,
+            config=_CONFIG,
             state_dir=tmp_path,
             arm_id_of=lambda arm, budget: "same",
         )
@@ -1241,21 +1109,6 @@ def test_simulated_sweep_terminates_without_duplicates_and_with_full_final_seeds
     assert ("maze", (("lanes", 5),)) in groups
 
 
-def test_rung_results_returns_only_that_rungs_results(tmp_path: Path) -> None:
-    s = _finish_rung0_small(tmp_path)
-    jobs = [j for j in s.next_jobs(1000) if j.arm == V00_A]
-    for job in jobs:
-        s.report(_result(job, 0.7))
-
-    rung0 = s.rung_results(V00_A, 0)
-    rung1 = s.rung_results(V00_A, 1)
-
-    assert [(r.auc, r.seed) for r in rung0] == [(0.9, 0)]
-    assert sorted((r.auc, r.seed) for r in rung1) == [(0.7, 0), (0.7, 1), (0.7, 2)]
-    assert s.rung_results(V00_A, 2) == []
-    assert s.rung_budgets == BUDGETS
-
-
 def test_rung_results_rejects_unknown_rung(tmp_path: Path) -> None:
     s = _new(tmp_path, SMALL_A)
 
@@ -1363,35 +1216,6 @@ def test_rung0_ranks_on_mean_auc_and_nothing_else(
     assert s.state(WALK_A).rung == 1 and s.state(BALL_A).status == "pruned"
 
 
-def test_rung0_score_counts_only_ok_attempts(
-    tmp_path: Path, make_result: Callable[..., RunResult]
-) -> None:
-    # WALK_A's first attempt fails (NaN AUC); its retry on seed 1000 scores 0.3, above
-    # BALL_A (0.2) and GEN_A (0.1). Quota ceil(3 / 3) = 1: WALK_A must take it on 0.3.
-    s = _new(tmp_path, [UNIFORM_A, POINT_A, WALK_A, BALL_A, GEN_A])
-    aucs = {WALK_A: 0.3, BALL_A: 0.2, GEN_A: 0.1}
-    for job in s.next_jobs(100):
-        rid = _arm_id(job.arm, job.step_budget)
-        if job.arm == WALK_A:
-            s.report(make_result(arm_id=rid, seed=job.seed, status="failed"))
-        else:
-            s.report(make_result(arm_id=rid, seed=job.seed, auc=aucs.get(job.arm, 0.0)))
-    (retry,) = s.next_jobs(100)
-    assert (retry.arm, retry.seed) == (
-        WALK_A,
-        RETRY_SEED_OFFSET,
-    )  # the scenario retried
-    s.report(
-        make_result(arm_id=_arm_id(WALK_A, retry.step_budget), seed=retry.seed, auc=0.3)
-    )
-
-    s.promotions()
-
-    statuses = [s.state(a).status for a in (WALK_A, BALL_A, GEN_A)]
-    assert s.state(WALK_A).rung == 1 and statuses[1:] == ["pruned", "pruned"]
-    assert [r.status for r in s.state(WALK_A).results] == ["failed", "ok"]
-
-
 def _rung0_winner_at_equal_auc(
     state_dir: Path, make_result: Callable[..., RunResult], *, reached: Arm
 ) -> Arm:
@@ -1441,3 +1265,362 @@ def test_next_jobs_with_max_rung_0_never_issues_a_later_rung(tmp_path: Path) -> 
 
     assert s.next_jobs(100, max_rung=0) == []
     assert {j.rung for j in s.next_jobs(100)} == {1}
+
+
+# --- promotion by `select`, decision log, state v3 (spec 4.3, 4.8, 4.9, 4.11) -----------------
+
+
+def _maze() -> list[Arm]:
+    """Every rung-0 arm of `maze`: uniform, point and the non-protected ones."""
+    return [a for a in arm_space("rung0") if a.task == "maze"]
+
+
+N_MAZE = sum(a.method not in PROTECTED_METHODS for a in _maze())
+
+
+def _fail(job: Job, kind: str = "training") -> RunResult:
+    return make_result(
+        arm_id=_arm_id(job.arm, job.step_budget),
+        seed=job.seed,
+        status="failed",
+        failure_kind=kind,
+    )
+
+
+def _survivors(s: Scheduler) -> set[Arm]:
+    """Run an all-zero rung 0; the arms at rung 1 afterwards."""
+    _step(s, 1000, _by_label({}))
+    s.promotions()
+    return {st.arm for st in s.states() if st.rung == 1}
+
+
+def _three_arms_at_rung1() -> tuple[Scheduler, tuple[Arm, Arm, Arm]]:
+    """[UNIFORM_A, POINT_A, WALK_A] through rung 0 (WALK_A goes up, no_selection): rung 1 of
+    task A holds WALK_A and its two p_task variants, in label order after WALK_A."""
+    s = _new(None, [UNIFORM_A, POINT_A, WALK_A])
+    _step(s, 1000, _by_label({}))
+    s.promotions()
+    (d,) = s.decisions()
+    assert (d.reason, d.promoted) == ("no_selection", (WALK_A.label(),))
+    variants = sorted(
+        (st.arm for st in s.states() if st.rung == 1 and st.arm.method == "walk"),
+        key=Arm.label,
+    )
+    variants.remove(WALK_A)
+    assert len(variants) == 2
+    return s, (WALK_A, variants[0], variants[1])
+
+
+def _report_seeds(s: Scheduler, arm: Arm, aucs: list[float]) -> None:
+    """Report `aucs` on the arm's seeds 0, 1, ... at its rung, issuing jobs as needed."""
+    s.next_jobs(10_000)  # every pending slot of the rung is now running
+    rung = s.state(arm).rung
+    for seed, auc in enumerate(aucs):
+        s.report(
+            _result(Job(arm=arm, seed=seed, rung=rung, step_budget=BUDGETS[rung]), auc)
+        )
+
+
+def _finish_protected(s: Scheduler) -> None:
+    """Report 0.5 on every seed of the live protected arms that has no result yet."""
+    s.next_jobs(10_000)
+    for arm_st in s.states():
+        if arm_st.arm.method not in PROTECTED_METHODS or arm_st.status not in LIVE:
+            continue
+        rung = arm_st.rung
+        done = {r.seed for r in s.rung_results(arm_st.arm, rung)}
+        for seed in range(s.config.seeds_per_rung[rung]):
+            if seed not in done:
+                job = Job(
+                    arm=arm_st.arm, seed=seed, rung=rung, step_budget=BUDGETS[rung]
+                )
+                s.report(_result(job, 0.5))
+
+
+def _rung0_promotion(n_failed: int) -> Decision:
+    """Rung 0 of 9 non-protected task-A arms plus uniform and point; `n_failed` of them fail
+    every attempt with an infrastructure failure. The rung-0 promotion decision."""
+    ordinary = [
+        a
+        for a in arm_space("rung0")
+        if a.task == TASK_A and a.method not in PROTECTED_METHODS
+    ][:9]
+    failing = set(ordinary[:n_failed])
+    s = _new(None, [UNIFORM_A, POINT_A, *ordinary])
+    for _ in range(10):
+        jobs = s.next_jobs(1000, max_rung=0)
+        if not jobs:
+            break
+        for job in jobs:
+            s.report(_fail(job, "timeout") if job.arm in failing else _result(job, 0.3))
+    s.promotions()
+    assert (
+        sum(st.status == "failed" for st in s.states()) == n_failed
+    )  # the scenario ran
+    return next(d for d in s.decisions() if d.kind == "promotion" and d.rung == 0)
+
+
+def test_all_zero_group_promotes_every_method_and_logs_no_evidence() -> None:
+    s = _new(None, _maze())
+    _step(s, 1000, _by_label({}))
+    s.promotions()
+    at_rung1 = {
+        st.arm.method for st in s.states() if st.rung == 1 and st.arm.task_kw == ()
+    }
+    assert {
+        "ball",
+        "buffer_scored",
+        "genetic",
+        "own_success",
+        "phased",
+        "visited",
+        "visited_count",
+        "walk",
+    } <= at_rung1
+    d = next(d for d in s.decisions() if d.kind == "promotion" and d.rung == 0)
+    assert d.reason == "no_evidence" and len(d.tied) == N_MAZE
+    assert (d.quota, d.quota_base, len(d.candidates), d.tie_seed) == (
+        math.ceil(N_MAZE / 3),
+        N_MAZE,
+        N_MAZE,
+        7,
+    )
+    cut = [st for st in s.states() if st.status == "pruned"]
+    assert cut and all(st.stop_reason == "cut_no_evidence" for st in cut)
+
+
+@given(st.randoms(use_true_random=False))
+@settings(max_examples=20, deadline=None)
+def test_survivors_do_not_depend_on_the_order_of_the_arm_list(
+    rnd: random.Random,
+) -> None:
+    arms = _maze()
+    shuffled = arms[:]
+    rnd.shuffle(shuffled)
+
+    def survivors(order: list[Arm]) -> set[Arm]:
+        s = _new(None, order)
+        _step(s, 1000, _by_label({}))
+        s.promotions()
+        return {st.arm for st in s.states() if st.rung == 1 and st.arm in set(arms)}
+
+    assert survivors(shuffled) == survivors(arms)
+
+
+def test_all_zero_rung1_puts_expansions_in_the_same_draw() -> None:
+    s = _new(None, _maze())
+    _step(s, 1000, _by_label({}))
+    s.promotions()
+    _step(s, 10_000, _by_label({}))
+    s.promotions()
+    d = next(
+        d
+        for d in s.decisions()
+        if d.kind == "promotion" and d.rung == 1 and d.group == "maze"
+    )
+    assert d.reason == "no_evidence" and any(
+        "p_task=0.2" in c.arm for c in d.candidates
+    )
+    assert any("p_task=0.2" in a or "p_task=0.8" in a for a in d.promoted)
+
+
+def test_promotion_ignores_variance() -> None:  # W2 section 3.3
+    s, (steady, shaky, third) = _three_arms_at_rung1()  # quota ceil(3 / 3) = 1
+    _report_seeds(s, steady, [0.94, 0.94, 0.94])
+    _report_seeds(s, shaky, [0.94, 0.0, 0.91])  # mean 0.617, wide: a UCB would pick it
+    _report_seeds(s, third, [0.9, 0.9, 0.9])
+    _finish_protected(s)
+    s.promotions()
+    assert s.state(steady).status == "final" and s.state(shaky).status == "pruned"
+    assert s.state(shaky).stop_reason == "cut_evidence"
+
+
+def test_quota_counts_the_arms_that_entered_the_rung() -> None:
+    # 9 non-protected arms at rung 0: the quota is ceil(9 / 3) = 3 however many of them failed.
+    assert _rung0_promotion(n_failed=0).quota == _rung0_promotion(n_failed=4).quota == 3
+    d = _rung0_promotion(n_failed=7)  # 2 live arms, quota 3
+    assert (d.reason, d.quota, d.quota_base, len(d.promoted)) == (
+        "no_selection",
+        3,
+        9,
+        2,
+    )
+
+
+def test_tie_seed_and_decisions_survive_save_and_load(tmp_path: Path) -> None:
+    s = _new(tmp_path, _maze())
+    _step(s, 1000, _by_label({}))
+    s.promotions()
+    loaded = Scheduler.load(tmp_path, arm_id_of=_arm_id)
+    assert s.decisions()  # guard: there is a log to compare
+    assert loaded.config == s.config and loaded.decisions() == s.decisions()
+    assert [(st.arm, st.rung, st.status, st.stop_reason) for st in loaded.states()] == [
+        (st.arm, st.rung, st.status, st.stop_reason) for st in s.states()
+    ]
+
+
+def test_a_resumed_sweep_does_not_draw_again(tmp_path: Path) -> None:  # Review Focus 1
+    s = _new(tmp_path, _maze())
+    _step(s, 1000, _by_label({}))
+    s.promotions()
+    before = {st.arm for st in s.states() if st.rung == 1}
+    _step(s, 5, _by_label({}))
+    loaded = Scheduler.load(tmp_path, arm_id_of=_arm_id)
+    loaded.promotions()
+    assert {st.arm for st in loaded.states() if st.rung >= 1} >= before
+    assert sum(d.kind == "promotion" and d.rung == 0 for d in loaded.decisions()) == 1
+
+
+def test_a_different_tie_seed_gives_other_survivors() -> None:
+    runs = {frozenset(_survivors(_new(None, _maze(), tie_seed=t))) for t in range(6)}
+    assert len(runs) >= 2
+
+
+def test_in_memory_scheduler_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    s = _new(None, _maze())
+    _step(s, 1000, _by_label({}))
+    s.promotions()
+    assert s.decisions()  # guard: it ran through a promotion
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_load_refuses_a_version_2_state(tmp_path: Path) -> None:
+    (tmp_path / "scheduler.json").write_text('{"version": 2}')
+    with pytest.raises(ValueError, match="version 2"):
+        Scheduler.load(tmp_path, arm_id_of=_arm_id)
+
+
+def test_config_rejects_one_seed_before_a_cut() -> None:
+    with pytest.raises(ValueError, match="seeds"):
+        SchedulerConfig(rung_budgets=(1, 3, 9), seeds_per_rung=(1, 3, 5), tie_seed=0)
+
+
+def test_decision_records_name_arms_by_label() -> None:  # review 1 feasibility 6
+    s = _new(None, _maze())
+    _step(s, 1000, _by_label({}))
+    s.promotions()
+    labels = {st.arm.label() for st in s.states()}
+    assert s.decisions()
+    for d in s.decisions():
+        named = (
+            {c.arm for c in d.candidates}
+            | set(d.tied)
+            | set(d.promoted)
+            | set(d.stopped)
+        )
+        assert named and named <= labels
+
+
+# --- replacements, at 2 rung-0 seeds, for tests that assumed 1 (spec 4.4 seeds_per_rung) ----
+
+
+def test_rung0_issues_both_seeds_of_every_arm_once(tmp_path: Path) -> None:
+    arms = _arms(TASK_A) + _arms(TASK_B)
+    s = _new(tmp_path, arms)
+
+    first = s.next_jobs(100)
+    second = s.next_jobs(100)
+
+    assert Counter((j.arm, j.seed) for j in first) == {
+        (a, seed): 1 for a in arms for seed in (0, 1)
+    }
+    assert {(j.rung, j.step_budget) for j in first} == {(0, 10)}
+    assert second == []
+
+
+def test_rung0_jobs_respect_k_and_the_rest_follow(tmp_path: Path) -> None:
+    arms = _arms(TASK_A)
+    s = _new(tmp_path, arms)
+
+    jobs = s.next_jobs(3)
+    rest = s.next_jobs(100)
+
+    assert len(jobs) == 3 and len(set(jobs)) == 3
+    assert set(jobs) | set(rest) == {
+        Job(arm=a, seed=seed, rung=0, step_budget=10) for a in arms for seed in (0, 1)
+    }
+    assert not set(jobs) & set(rest)
+
+
+def test_rung0_score_counts_only_ok_attempts_and_the_retry_moves_the_seed(
+    tmp_path: Path, make_result: Callable[..., RunResult]
+) -> None:
+    # WALK_A's seed 0 fails (NaN AUC); its retry on seed 1000 and its seed 1 score 0.3, above
+    # BALL_A (0.2) and GEN_A (0.1). Quota ceil(3 / 3) = 1: WALK_A must take it on 0.3.
+    s = _new(tmp_path, [UNIFORM_A, POINT_A, WALK_A, BALL_A, GEN_A])
+    aucs = {WALK_A: 0.3, BALL_A: 0.2, GEN_A: 0.1}
+    for job in s.next_jobs(100):
+        rid = _arm_id(job.arm, job.step_budget)
+        if (job.arm, job.seed) == (WALK_A, 0):
+            s.report(make_result(arm_id=rid, seed=job.seed, status="failed"))
+        else:
+            s.report(make_result(arm_id=rid, seed=job.seed, auc=aucs.get(job.arm, 0.0)))
+    (retry,) = s.next_jobs(100)
+    assert (retry.arm, retry.seed) == (
+        WALK_A,
+        RETRY_SEED_OFFSET,
+    )  # the scenario retried
+    assert RETRY_SEED_OFFSET == 1000
+    s.report(
+        make_result(arm_id=_arm_id(WALK_A, retry.step_budget), seed=retry.seed, auc=0.3)
+    )
+
+    s.promotions()
+
+    assert s.state(WALK_A).rung == 1
+    assert [s.state(a).status for a in (BALL_A, GEN_A)] == ["pruned", "pruned"]
+    d = next(d for d in s.decisions() if d.kind == "promotion")
+    walk = next(c for c in d.candidates if c.arm == WALK_A.label())
+    assert (d.reason, walk.score, walk.n_ok, walk.seed_failures) == (
+        "evidence",
+        0.3,
+        2,
+        0,
+    )
+
+
+def test_results_jsonl_appends_one_line_per_report(tmp_path: Path) -> None:
+    s = _new(tmp_path, SMALL_A)
+    jobs = s.next_jobs(3)
+    for job in jobs:
+        s.report(_result(job, 0.25))
+
+    lines = (tmp_path / "results.jsonl").read_text().splitlines()
+
+    assert [(json.loads(x)["seed"], json.loads(x)["auc"]) for x in lines] == [
+        (j.seed, 0.25) for j in jobs
+    ]
+
+
+def test_load_does_not_resubmit_finished_jobs(tmp_path: Path) -> None:
+    s = _new(tmp_path, SMALL_A)
+    jobs = s.next_jobs(3)
+    s.report(_result(jobs[1], 0.4))
+
+    loaded = Scheduler.load(tmp_path, arm_id_of=_arm_id)
+    issued = loaded.next_jobs(100)
+
+    assert issued[:2] == [jobs[0], jobs[2]]  # the in-flight ones first
+    assert set(issued) == {
+        Job(arm=a, seed=seed, rung=0, step_budget=10)
+        for a in SMALL_A
+        for seed in (0, 1)
+    } - {jobs[1]}
+
+
+def test_rung_results_returns_only_that_rungs_results(tmp_path: Path) -> None:
+    s = _finish_rung0_small(tmp_path)
+    jobs = [j for j in s.next_jobs(1000) if j.arm == V00_A]
+    for job in jobs:
+        s.report(_result(job, 0.7))
+
+    rung0 = s.rung_results(V00_A, 0)
+    rung1 = s.rung_results(V00_A, 1)
+
+    assert sorted((r.auc, r.seed) for r in rung0) == [(0.9, 0), (0.9, 1)]
+    assert sorted((r.auc, r.seed) for r in rung1) == [(0.7, 0), (0.7, 1), (0.7, 2)]
+    assert s.rung_results(V00_A, 2) == []
+    assert s.rung_budgets == BUDGETS

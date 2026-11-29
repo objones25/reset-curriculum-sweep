@@ -48,7 +48,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from resetsweep.metrics import JsonlSink, WandbMode
-from resetsweep.sweep.arms import Arm
+from resetsweep.sweep.arms import Arm, group_label
 from resetsweep.sweep.scheduler import (
     ANCHOR_METHOD,
     LIVE_STATUSES,
@@ -252,13 +252,6 @@ class WandbReportSink:
 def _config_of(arm: Arm) -> str:
     """The arm label without its task: the same method x score across tasks."""
     return arm.label().split("/", 1)[1]
-
-
-def group_label(group: GroupKey) -> str:
-    task, kw = group
-    if not kw:
-        return task
-    return task + "[" + ",".join(f"{k}={v}" for k, v in kw) + "]"
 
 
 def _group_json(group: GroupKey) -> dict[str, Any]:

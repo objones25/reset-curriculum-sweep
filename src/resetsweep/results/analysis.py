@@ -35,7 +35,8 @@ from resetsweep.results.inference import (
     rejects,
 )
 from resetsweep.results.records import RunRecord
-from resetsweep.sweep.report import MIN_COMMON_SEEDS, group_label
+from resetsweep.sweep.arms import group_label
+from resetsweep.sweep.report import MIN_COMMON_SEEDS
 from resetsweep.sweep.scheduler import ANCHOR_METHOD, LIVE_STATUSES
 from resetsweep.sweep.stats import bootstrap_ci, iqm, normalise
 
