@@ -169,11 +169,18 @@ class BaseScore:
     def probs(self, ic_ids: Tensor) -> Tensor:
         """PLR rank weighting: p_i ~ rank_i^(-1/beta), rank 1 the largest lp.
 
-        Tied lp share the average of their ranks, so they get the same probability
-        exactly (equal ranks give equal floats). Trust is not read here: `values` has
-        already filled untrusted entries.
+        Source: papers/text/2010.03934_prioritized-level-replay.txt L204-214 (definition)
+        and L299, L848 (beta = 0.1 for Procgen). The default departs from it per spec 5.1:
+        beta = 1.0, because 0.1 puts about 0.999 of the draw on one slot of 1024. Ties also
+        depart from it: tied lp share the average of their ranks, so they get the same
+        probability exactly (equal ranks give equal floats). Trust is not read here:
+        `values` has already filled untrusted entries. Raises ValueError on a non-finite lp.
         """
         lp, _ = self.values(ic_ids)
+        if not bool(torch.isfinite(lp).all()):
+            raise ValueError(
+                f"non-finite lp from {type(self).__name__}.values: cannot rank it"
+            )
         weight = _average_ranks_desc(lp) ** (-1.0 / self.beta)
         return weight / weight.sum()
 

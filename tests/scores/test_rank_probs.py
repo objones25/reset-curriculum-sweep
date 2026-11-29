@@ -46,3 +46,9 @@ def test_every_score_defaults_to_beta_one() -> None:
     assert RANK_BETA_DEFAULT == 1.0
     for name in SCORES.names():
         assert inspect.signature(SCORES.get(name)).parameters["beta"].default == 1.0
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_scores_are_rejected(bad: float) -> None:
+    with pytest.raises(ValueError, match="non-finite"):
+        _Fixed(torch.tensor([0.5, bad, 0.1])).probs(torch.arange(3))

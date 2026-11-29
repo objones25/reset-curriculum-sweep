@@ -111,6 +111,14 @@ def test_pq_probs_fall_back_to_plr_rank_rule(make_outcomes: MakeOutcomes) -> Non
     assert probs.tolist() == pytest.approx([2 / 11, 6 / 11, 3 / 11])
 
 
+def test_tied_untrusted_scores_get_equal_probability_in_any_id_order() -> None:
+    score = SuccessBand(capacity=3, device="cpu", form="pq")
+    # No data: every IC is untrusted with the same filled lp (0), so all tie.
+    probs = score.probs(_ids(2, 0, 1))
+    assert probs.tolist() == pytest.approx([1 / 3] * 3)
+    assert probs.tolist() == score.probs(_ids(2, 0, 1)).tolist()
+
+
 def test_forget_and_values_reject_ids_outside_capacity() -> None:
     score = SuccessBand(capacity=3, device="cpu")
     for bad in (_ids(3), _ids(-1)):
