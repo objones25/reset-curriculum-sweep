@@ -19,7 +19,9 @@ worker (tested on CPU). After each job the worker runs `gc.collect()`, empties t
 and checks that no W&B sink is still open; a leaked one ends the worker, which is respawned.
 
 Outcomes, all of which end as exactly one `RunResult` from `poll` (except `kill`):
-- the runner returns: its result, checked to belong to the submitted spec;
+- the runner returns: its result, checked to belong to the submitted spec. A result for
+  another (arm_id, seed) is a bug in the runner, not an outcome of the run: `poll` raises
+  `WrongResultError`, naming both pairs;
 - the runner raises: ``RunResult(status="failed", error=repr(exc))`` of kind `training`, or
   of kind `non_finite` for a `NonFiniteError`, whose error is ``str(exc)`` (the guard's
   diagnosis). On CPU the worker stays up for the next job. On CUDA (`recycle_on_error`,
@@ -263,10 +265,11 @@ def _worker_main(conn: Connection, warm_up: Callable[[], None]) -> None:
         _between_jobs()
 
 
-_RAISED_KINDS: Final[dict[object, FailureKind]] = {
-    "training": "training",
-    "non_finite": "non_finite",
-}
+_RAISED_KINDS: Final[tuple[FailureKind, ...]] = ("training", "non_finite")
+
+
+class WrongResultError(RuntimeError):
+    """The runner returned a result for another (arm_id, seed) than the job it was given."""
 
 
 def _raised(exc: Exception) -> tuple[str, FailureKind]:
@@ -274,6 +277,16 @@ def _raised(exc: Exception) -> tuple[str, FailureKind]:
     if isinstance(exc, NonFiniteError):
         return str(exc), "non_finite"
     return repr(exc), "training"
+
+
+def _raised_failure(payload: tuple[object, ...]) -> tuple[str, FailureKind]:
+    """The (text, kind) of an ("err", ...) message; any other shape is a protocol bug."""
+    if len(payload) != 2:
+        raise AssertionError(f"worker sent a malformed err payload {payload!r}")
+    text, sent = payload
+    if not isinstance(text, str) or sent not in _RAISED_KINDS:
+        raise AssertionError(f"worker sent a malformed err payload {payload!r}")
+    return text, sent
 
 
 def _exit_text(exitcode: int | None) -> str:
@@ -703,29 +716,31 @@ class WorkerPool:
         self, r: _Running, kind: object, payload: tuple[object, ...], elapsed: float
     ) -> RunResult:
         if kind == "err":
-            text, sent = payload
-            failure = _RAISED_KINDS.get(sent)
-            if failure is None:
-                raise AssertionError(f"worker sent failure kind {sent!r}")
-            return failed_result(r.spec, str(text), kind=failure, wall_s=elapsed)
+            text, failure = _raised_failure(payload)
+            return failed_result(r.spec, text, kind=failure, wall_s=elapsed)
         result = payload[0] if len(payload) == 1 else None
         if kind != "ok" or not isinstance(result, RunResult):
             # The worker broke the pipe protocol: a worker fault, not the run's.
+            sent = (
+                type(result).__name__ if len(payload) == 1 else f"{len(payload)} items"
+            )
+            _log.warning(
+                "job %s seed %d: worker sent an unknown message %r (%s); recorded as worker_died",
+                r.arm_id,
+                r.spec.seed,
+                kind,
+                sent,
+            )
             return failed_result(
                 r.spec,
-                f"worker sent an unknown message {kind!r}",
+                f"worker sent an unknown message {kind!r} ({sent})",
                 kind="worker_died",
                 wall_s=elapsed,
             )
-        if (result.arm_id, result.seed) != (r.arm_id, r.spec.seed):
-            # The run's own code returned a result for another spec: deterministic, so the
-            # same seed would fail again; it counts as the run's failure.
-            return failed_result(
-                r.spec,
-                f"runner returned a result for arm_id {result.arm_id} seed {result.seed}, "
-                f"expected {r.arm_id} seed {r.spec.seed}",
-                kind="training",
-                wall_s=elapsed,
+        got, expected = (result.arm_id, result.seed), (r.arm_id, r.spec.seed)
+        if got != expected:
+            raise WrongResultError(
+                f"runner returned a result for (arm_id, seed) {got!r}, expected {expected!r}"
             )
         return result
 
@@ -773,6 +788,7 @@ __all__ = [
     "Runner",
     "RunnerConfig",
     "WorkerPool",
+    "WrongResultError",
     "default_pool_factory",
     "failed_result",
     "heartbeat_path",

@@ -6,9 +6,11 @@ child can unpickle them; only the determinism tests train (a tiny CPU config).
 """
 
 import dataclasses
+import logging
 import math
 import multiprocessing
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -27,6 +29,8 @@ from resetsweep.sweep.arms import arm_space
 from resetsweep.sweep.pool import (
     RunnerConfig,
     WorkerPool,
+    WrongResultError,
+    _raised_failure,
     failed_result,
     run_log_path,
 )
@@ -122,6 +126,11 @@ def grandchild_runner(spec: RunSpec) -> RunResult:
     raise AssertionError("not killed")
 
 
+def not_a_result_runner(spec: RunSpec) -> RunResult:
+    del spec
+    return 42  # type: ignore[return-value] # a worker sending something that is not a RunResult
+
+
 def wrong_id_runner(spec: RunSpec) -> RunResult:
     return dataclasses.replace(_ok_result(spec), arm_id="0" * 16)
 
@@ -209,16 +218,46 @@ def test_kill_stops_worker_without_a_result() -> None:
         assert (pool.running(), later, pool.free_slots()) == ([], [], 1)
 
 
-def test_result_for_another_spec_is_failed() -> None:
-    with WorkerPool(n_workers=1, device="cpu", runner=wrong_id_runner) as pool:
-        pool.submit(_job(), _spec(), timeout_s=POLL_LIMIT_S)
+def test_a_result_for_another_spec_raises_naming_both() -> None:
+    spec = _spec()
+    with (
+        WorkerPool(n_workers=1, device="cpu", runner=wrong_id_runner) as pool,
+        pytest.raises(WrongResultError) as e,
+    ):
+        pool.submit(_job(), spec, timeout_s=POLL_LIMIT_S)
+        _poll_until(pool, 1)
+
+    message = str(e.value)
+    assert "('0000000000000000', 0)" in message
+    assert f"({spec.arm_id()!r}, 0)" in message
+
+
+def test_an_unknown_worker_message_is_worker_died_with_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="resetsweep.sweep.pool")
+    spec = _spec(seed=5)
+    with WorkerPool(n_workers=1, device="cpu", runner=not_a_result_runner) as pool:
+        pool.submit(_job(seed=5), spec, timeout_s=POLL_LIMIT_S)
         (result,) = _poll_until(pool, 1)
 
-    assert result.status == "failed"
-    assert result.error is not None and result.error.startswith(
-        "runner returned a result for arm_id 0000000000000000 seed 0"
-    )
-    assert result.failure_kind == "training"
+    assert (result.status, result.failure_kind) == ("failed", "worker_died")
+    (record,) = [r for r in caplog.records if "unknown message" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert spec.arm_id() in record.getMessage() and "seed 5" in record.getMessage()
+    assert "'ok'" in record.getMessage() and "int" in record.getMessage()
+
+
+@pytest.mark.parametrize(
+    "payload", [("only text",), ("text", "oom"), ("text", "training", "extra")]
+)
+def test_a_malformed_err_payload_raises_naming_it(payload: tuple[object, ...]) -> None:
+    with pytest.raises(AssertionError, match=re.escape(repr(payload))):
+        _raised_failure(payload)
+
+
+def test_a_well_formed_err_payload_gives_its_text_and_kind() -> None:
+    assert _raised_failure(("boom", "non_finite")) == ("boom", "non_finite")
 
 
 def test_submit_rejects_when_full() -> None:

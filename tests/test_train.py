@@ -609,6 +609,11 @@ def test_ok_result_must_have_no_failure_kind(make_result: Callable[..., Any]) ->
         make_result(status="failed", failure_kind=None, error="x")
 
 
+def test_an_unknown_failure_kind_is_rejected(make_result: Callable[..., Any]) -> None:
+    with pytest.raises(ValueError, match="'oom'"):
+        make_result(status="failed", failure_kind="oom")
+
+
 def test_a_failed_result_with_a_kind_is_accepted(
     make_result: Callable[..., Any],
 ) -> None:

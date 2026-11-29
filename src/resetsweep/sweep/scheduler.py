@@ -86,7 +86,7 @@ Decisions (all binding rulings unless marked "ours"):
   writes), then hands the in-flight jobs back first from `next_jobs`. A last line that does
   not parse and is beyond what the state applied is a torn append: it is truncated with a
   warning and its job is resubmitted; any other bad line raises. A row whose fields are not
-  those of the current `RunResult` (one written before run result v3) raises
+  those of the current `RunResult` (an older or a newer run result version) raises
   `StaleResultError`, wherever it is, and is never truncated. After each `os.replace`
   the directory is fsynced so the rename itself survives a power loss.
 - Bounds. `promotions` runs at most `_MAX_PROMOTION_PASSES` (1000) passes and raises
@@ -147,7 +147,8 @@ _RESULT_FIELDS: Final = frozenset(f.name for f in dataclasses.fields(RunResult))
 
 
 class StaleResultError(ValueError):
-    """A results.jsonl row whose fields are not those of the current `RunResult`."""
+    """A results.jsonl row whose fields are not those of the current `RunResult` (older or
+    newer)."""
 
 
 class ConflictingResultError(ValueError):
@@ -934,16 +935,17 @@ def _result_to_json(result: RunResult) -> dict[str, Any]:
 
 
 def _result_from_json(row: object) -> RunResult:
-    """A results.jsonl row as a RunResult. A row with other fields, such as one written
-    before run result v3 (`reached_reward`, `ever_succeeded_share`, no `failure_kind`), is
-    refused with `StaleResultError`, never read as something else."""
+    """A results.jsonl row as a RunResult. A row with other fields, older (one written
+    before run result v3: `reached_reward`, `ever_succeeded_share`, no `failure_kind`) or
+    newer (fields a later version adds), is refused with `StaleResultError`, naming the
+    missing and extra fields, never read as something else."""
     if not isinstance(row, dict):
         raise TypeError(f"result row is a {type(row).__name__}, not an object")
     if row.keys() != _RESULT_FIELDS:
         raise StaleResultError(
-            f"result row does not match run result v3: missing "
-            f"{sorted(_RESULT_FIELDS - row.keys())}, unknown {sorted(row.keys() - _RESULT_FIELDS)}; "
-            "results written before run result v3 cannot be resumed"
+            "result row is from another run result version than this code (v3): missing "
+            f"{sorted(_RESULT_FIELDS - row.keys())}, extra {sorted(row.keys() - _RESULT_FIELDS)}; "
+            "a sweep is resumed only by the code version that wrote it"
         )
     fields = dict(row)
     for name in _FLOAT_RESULT_FIELDS:

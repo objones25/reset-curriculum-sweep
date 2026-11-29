@@ -5,6 +5,7 @@ which run in spawned workers, can build results too. `tests/conftest.py` exposes
 `make_result` fixture. Tasks that add a `RunResult` field add its default here.
 """
 
+import math
 from typing import Any
 
 from resetsweep.train import RunResult
@@ -13,24 +14,26 @@ from resetsweep.train import RunResult
 def make_result(
     arm_id: str = "a",
     seed: int = 0,
-    auc: float = 0.0,
+    auc: float | None = None,
     status: str = "ok",
     **overrides: Any,
 ) -> RunResult:
-    """An ok result by default; `status="failed"` defaults to a training failure."""
+    """An ok result by default (scores 0.0). `status="failed"` defaults to a training failure
+    with NaN scores, as `pool.failed_result` writes them."""
     failed = status == "failed"
+    score = math.nan if failed else 0.0
     fields: dict[str, Any] = {
         "arm_id": arm_id,
         "seed": seed,
         "status": status,
         "failure_kind": "training" if failed else None,
         "error": "failed" if failed else None,
-        "auc": auc,
-        "final_success": 0.0,
+        "auc": score if auc is None else auc,
+        "final_success": score,
         "reached_success": False,
         "steps_to_first_success": None,
-        "success_at_start": 0.0,
-        "best_success": 0.0,
+        "success_at_start": score,
+        "best_success": score,
         "env_steps_train": 0,
         "env_steps_extra": {},
         "wall_s": 0.0,

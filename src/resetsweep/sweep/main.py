@@ -827,10 +827,11 @@ class SweepLoop:
         self.guard.heartbeat()  # a slow scheduler save must not starve the ledger
         log = _log.info if result.status == "ok" else _log.warning
         log(
-            "result %s seed %d: %s auc=%.3f wall=%.0fs%s",
+            "result %s seed %d: %s kind=%s auc=%.3f wall=%.0fs%s",
             result.arm_id,
             result.seed,
             result.status,
+            result.failure_kind or "-",
             result.auc,
             result.wall_s,
             f" error={result.error}" if result.error else "",

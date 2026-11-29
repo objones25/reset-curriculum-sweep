@@ -16,7 +16,7 @@ def _seed_everything() -> None:
 
 @pytest.fixture
 def make_result() -> Callable[..., RunResult]:
-    """`make_result(arm_id="a", seed=0, auc=0.0, status="ok", **overrides)`: see
+    """`make_result(arm_id="a", seed=0, auc=0.0 (NaN when failed), status="ok", **overrides)`: see
     `tests/result_factory.py`."""
     return _make_result
 

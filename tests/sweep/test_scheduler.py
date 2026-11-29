@@ -27,6 +27,7 @@ from result_factory import make_result
 
 from resetsweep.ppo.update import START_CONFIG
 from resetsweep.sweep.arms import Arm, arm_space
+from resetsweep.sweep.pool import failed_result
 from resetsweep.sweep.scheduler import (
     RETRY_SEED_OFFSET,
     ConflictingResultError,
@@ -784,6 +785,70 @@ def test_a_last_row_written_before_v3_is_refused_not_truncated_as_torn(
     assert log.read_text() == old
 
 
+def test_a_stale_row_names_its_line(tmp_path: Path) -> None:
+    s = _new(tmp_path, SMALL_A)
+    for job in s.next_jobs(2):
+        s.report(_result(job, 0.4))
+    log = tmp_path / "results.jsonl"
+    first, second = log.read_text().splitlines(keepends=True)
+    log.write_text(first + _as_v2_row(second))
+
+    with pytest.raises(StaleResultError, match=r"results\.jsonl line 2: ") as e:
+        Scheduler.load(tmp_path, arm_id_of=_arm_id)
+    assert "missing ['best_success', 'failure_kind', " in str(e.value)
+    assert "extra ['ever_succeeded_share', 'reached_reward', " in str(e.value)
+
+
+def test_a_row_from_a_newer_run_result_is_refused_naming_the_extra_field(
+    tmp_path: Path,
+) -> None:
+    s = _new(tmp_path, SMALL_A)
+    s.report(_result(s.next_jobs(1)[0], 0.4))
+    log = tmp_path / "results.jsonl"
+    row = json.loads(log.read_text())
+    row["train_wall_s"] = 1.0
+    log.write_text(json.dumps(row) + "\n")
+
+    with pytest.raises(
+        StaleResultError, match=r"line 1: .*extra \['train_wall_s'\]"
+    ) as e:
+        Scheduler.load(tmp_path, arm_id_of=_arm_id)
+    assert "missing []" in str(e.value)
+
+
+def test_a_real_failed_result_keeps_its_kind_and_nan_scores_across_load(
+    tmp_path: Path,
+) -> None:
+    def real_id(arm: Arm, step_budget: int) -> str:
+        return spec_for(
+            arm, seed=0, step_budget=step_budget, defaults=_DEFAULTS
+        ).arm_id()
+
+    s = Scheduler(
+        arms=SMALL_A, rung_budgets=BUDGETS, state_dir=tmp_path, arm_id_of=real_id
+    )
+    job = s.next_jobs(1)[0]
+    spec = spec_for(
+        job.arm, seed=job.seed, step_budget=job.step_budget, defaults=_DEFAULTS
+    )
+    s.report(failed_result(spec, "timed out after 5 s", kind="timeout", wall_s=5.0))
+
+    (back,) = Scheduler.load(tmp_path, arm_id_of=real_id).state(job.arm).results
+
+    assert (back.status, back.failure_kind, back.error) == (
+        "failed",
+        "timeout",
+        "timed out after 5 s",
+    )
+    nan_fields = ("auc", "final_success", "success_at_start", "best_success")
+    assert all(math.isnan(getattr(back, name)) for name in nan_fields)
+    assert (back.reached_success, back.steps_to_first_success, back.wall_s) == (
+        False,
+        None,
+        5.0,
+    )
+
+
 def test_save_fsyncs_the_state_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1296,6 +1361,35 @@ def test_rung0_ranks_on_mean_auc_and_nothing_else(
         )
     s.promotions()
     assert s.state(WALK_A).rung == 1 and s.state(BALL_A).status == "pruned"
+
+
+def test_rung0_score_counts_only_ok_attempts(
+    tmp_path: Path, make_result: Callable[..., RunResult]
+) -> None:
+    # WALK_A's first attempt fails (NaN AUC); its retry on seed 1000 scores 0.3, above
+    # BALL_A (0.2) and GEN_A (0.1). Quota ceil(3 / 3) = 1: WALK_A must take it on 0.3.
+    s = _new(tmp_path, [UNIFORM_A, POINT_A, WALK_A, BALL_A, GEN_A])
+    aucs = {WALK_A: 0.3, BALL_A: 0.2, GEN_A: 0.1}
+    for job in s.next_jobs(100):
+        rid = _arm_id(job.arm, job.step_budget)
+        if job.arm == WALK_A:
+            s.report(make_result(arm_id=rid, seed=job.seed, status="failed"))
+        else:
+            s.report(make_result(arm_id=rid, seed=job.seed, auc=aucs.get(job.arm, 0.0)))
+    (retry,) = s.next_jobs(100)
+    assert (retry.arm, retry.seed) == (
+        WALK_A,
+        RETRY_SEED_OFFSET,
+    )  # the scenario retried
+    s.report(
+        make_result(arm_id=_arm_id(WALK_A, retry.step_budget), seed=retry.seed, auc=0.3)
+    )
+
+    s.promotions()
+
+    statuses = [s.state(a).status for a in (WALK_A, BALL_A, GEN_A)]
+    assert s.state(WALK_A).rung == 1 and statuses[1:] == ["pruned", "pruned"]
+    assert [r.status for r in s.state(WALK_A).results] == ["failed", "ok"]
 
 
 def _rung0_winner_at_equal_auc(

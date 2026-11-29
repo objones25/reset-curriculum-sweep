@@ -30,7 +30,7 @@ import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Final, Literal, Protocol, get_args
 
 import torch
 from torch import Tensor
@@ -144,6 +144,9 @@ def _plain(value: object, path: str) -> object:
     )
 
 
+_FAILURE_KINDS: Final = get_args(FailureKind)
+
+
 @dataclass(frozen=True)
 class RunResult:
     """Outcome of one run (run result v3; spec sections 4.5 and 6).
@@ -172,6 +175,10 @@ class RunResult:
     wall_s: float
 
     def __post_init__(self) -> None:
+        if self.failure_kind is not None and self.failure_kind not in _FAILURE_KINDS:
+            raise ValueError(
+                f"failure_kind {self.failure_kind!r} is not one of {_FAILURE_KINDS}"
+            )
         if (self.status == "ok") != (self.failure_kind is None):
             raise ValueError(
                 f"status {self.status!r} with failure_kind {self.failure_kind!r}: an ok "

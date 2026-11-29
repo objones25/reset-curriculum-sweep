@@ -7,6 +7,7 @@ nothing sleeps. Prices give 0.01 USD per pod-second (GPU 36 USD/h; the 20 GB vol
 
 import dataclasses
 import json
+import logging
 import math
 from collections.abc import Callable
 from pathlib import Path
@@ -792,6 +793,20 @@ def test_a_job_killed_because_its_arm_is_not_live_is_reported_as_killed(
 
     (result,) = sched.reports
     assert (result.status, result.failure_kind) == ("failed", "killed")
+
+
+def test_the_result_log_line_names_the_failure_kind(
+    tmp_path: Path, clock: Any, pool_factory: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="resetsweep.sweep.main")
+    sched = StubScheduler(_jobs(1), live=lambda job: False)
+
+    _loop(tmp_path, sched, pool_factory, clock).run()
+
+    lines = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("result ")
+    ]
+    assert len(lines) == 1 and " kind=killed " in lines[0]
 
 
 def test_loop_keeps_going_after_conflicting_duplicate(

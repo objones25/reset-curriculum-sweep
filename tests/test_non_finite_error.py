@@ -1,3 +1,5 @@
+import pickle
+
 import pytest
 
 from resetsweep.types import NonFiniteError
@@ -41,3 +43,14 @@ def test_rejects_the_brief_example_with_only_what() -> None:
 
 def test_is_a_runtime_error() -> None:
     assert issubclass(NonFiniteError, RuntimeError)
+
+
+def test_survives_a_pickle_round_trip() -> None:
+    e = NonFiniteError(
+        {"what": "value", "iteration": 3, "env_steps": 192, "obs_dim": 1}
+    )
+
+    back = pickle.loads(pickle.dumps(e))
+
+    assert type(back) is NonFiniteError
+    assert (dict(back.diagnosis), str(back)) == (dict(e.diagnosis), str(e))
