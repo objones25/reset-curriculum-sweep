@@ -114,6 +114,10 @@ def _advance(ctx: MethodContext, episodes: float) -> None:
     ctx.counter.add_train(int(episodes * ctx.task.max_steps) * ctx.num_envs)
 
 
+def _advance_vsteps(ctx: MethodContext, vsteps: int) -> None:
+    ctx.counter.add_train(vsteps * ctx.num_envs)
+
+
 def _measure(
     method: BufferScored,
     slots: Iterable[int],
@@ -461,11 +465,26 @@ def test_rejects_ic_capacity_above_ring_capacity(make_ctx: MakeCtx) -> None:
 _K = 16
 
 
-def _filled(make_ctx: MakeCtx, fixed_score: MakeScore, seed: int = 0) -> BufferScored:
-    """A method whose 16-slot table was filled at update 0 from a 32-state ring, on a
-    `FixedScore` that trusts every slot (lp 0) until a test sets it."""
+def _filled(
+    make_ctx: MakeCtx,
+    fixed_score: MakeScore,
+    seed: int = 0,
+    *,
+    fill_vsteps: int = 0,
+    promote_every_episodes: float = 2.0,
+) -> BufferScored:
+    """A method whose 16-slot table was filled at update 0, at vector step `fill_vsteps`,
+    from a 32-state ring, on a `FixedScore` that trusts every slot (lp 0) until a test
+    sets it."""
     ctx = make_ctx(num_envs=_K, p_task=0.0, score=fixed_score(_K), seed=seed)
-    method = BufferScored(ctx, capacity=32, ic_capacity=_K, promote_frac=0.25)
+    method = BufferScored(
+        ctx,
+        capacity=32,
+        ic_capacity=_K,
+        promote_frac=0.25,
+        promote_every_episodes=promote_every_episodes,
+    )
+    _advance_vsteps(ctx, fill_vsteps)
     _offer(method, [0.01 * i for i in range(1, 33)])
     method.update(0, _stats(_K))
     assert method.diagnostics()["buffer_size"] == _K
@@ -527,6 +546,70 @@ def test_no_promotion_before_two_episode_lengths(
     _advance(m.ctx, 0.2)
     m.update(2, _stats(_K))
     assert (m.ic_versions() != v).sum() == 4
+
+
+@pytest.mark.parametrize(
+    ("episodes", "vsteps"), [(0.1, 10), (0.2, 20), (1.1, 110), (2.2, 220)]
+)
+def test_the_interval_is_the_decimal_episode_count_in_vector_steps(
+    make_ctx: MakeCtx, fixed_score: MakeScore, episodes: float, vsteps: int
+) -> None:
+    # pendulum max_steps = 100; the binary float 0.1 is above 1/10, so an exact
+    # Fraction(0.1) * 100 would round up to 11.
+    m = _filled(make_ctx, fixed_score, promote_every_episodes=episodes)
+    _trust_all(m, lp=torch.arange(16.0))
+    _measure(m, slots=range(16), n=3)
+    v = m.ic_versions().clone()
+
+    _advance_vsteps(m.ctx, vsteps - 1)
+    m.update(1, _stats(_K))
+    early = _changed(m, v)
+    _advance_vsteps(m.ctx, 1)
+    m.update(2, _stats(_K))
+
+    assert early == []
+    assert _changed(m, v) == [0, 1, 2, 3]
+
+
+def test_a_due_promotion_with_nothing_eligible_does_not_restart_the_interval(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    # Ruling (fix round 1): the interval mark moves only when a promotion changes the table.
+    m = _filled(make_ctx, fixed_score, fill_vsteps=37)
+    _trust_all(m, lp=torch.arange(16.0))
+    _advance(m.ctx, 2.0)
+    v = m.ic_versions().clone()
+    m.update(1, _stats(_K))  # due, but no slot has an outcome yet
+    dry = _changed(m, v)
+    _measure(m, slots=range(16), n=3)
+
+    m.update(2, _stats(_K))  # no time passed: still due
+    first = _changed(m, v)
+    v = m.ic_versions().clone()
+    _advance(m.ctx, 1.9)
+    m.update(3, _stats(_K))
+    within = _changed(m, v)
+    _advance(m.ctx, 0.2)
+    m.update(4, _stats(_K))
+
+    assert dry == []
+    assert first == [0, 1, 2, 3]
+    assert within == []
+    assert len(_changed(m, v)) == 4
+
+
+def test_the_first_replacement_waits_a_full_interval_after_the_fill(
+    make_ctx: MakeCtx, fixed_score: MakeScore
+) -> None:
+    m = _filled(make_ctx, fixed_score, fill_vsteps=150)
+    _trust_all(m, lp=torch.arange(16.0))
+    _measure(m, slots=range(16), n=3)
+
+    within = _promote_after(m, 1.9)
+    after = _promote_after(m, 0.2, it=2)
+
+    assert within == []
+    assert after == [0, 1, 2, 3]
 
 
 def test_only_slots_with_three_fresh_outcomes_are_replaced_lowest_score_first(
@@ -602,9 +685,7 @@ def test_a_score_below_the_spread_threshold_replaces_at_random(
     assert len(replaced) >= 2
 
 
-def test_make_ctx_seed_gives_different_generators(
-    make_ctx: MakeCtx, fixed_score: MakeScore
-) -> None:
+def test_make_ctx_seed_gives_different_generators(make_ctx: MakeCtx) -> None:
     # review 1 weak test 4
     draws = {float(torch.rand(1, generator=make_ctx(seed=s).gen)) for s in range(4)}
     default = float(torch.rand(1, generator=make_ctx().gen))

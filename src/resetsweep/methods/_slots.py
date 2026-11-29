@@ -125,9 +125,12 @@ class SlotBuffer(Visited):
       same treatment in `reset`. Then promotion runs if it is due.
     - Interval (spec 5.2): promotion is due once `promote_every_episodes * task.max_steps`
       vector steps (`vector_steps`, read from the step counter) have passed since the last
-      promotion that changed the table. The interval is rounded up to whole vector steps, exactly (`Fraction`), so
-      2.0 episodes of a 100-step task is 200 vector steps with no float drift. The first fill
-      is not delayed: while the table has empty slots, every `update` fills them.
+      promotion that changed the table (a fill or a replacement; a due promotion that finds
+      no eligible slot leaves the mark, so the next `update` tries again). The episode count
+      is read as the decimal it prints as (`Fraction(str(x))`), then the product is rounded
+      up to whole vector steps: 0.1 episodes of a 100-step task is 10 vector steps, where
+      the binary float 0.1 (just above 1/10) would give 11. The first fill is not delayed:
+      while the table has empty slots, every `update` fills them.
     - Promotion: empty slots are filled first, all at once, from distinct ring states drawn
       uniformly (ours: an empty slot holds nothing to lose). Once full, up to
       `ceil(promote_frac * ic_capacity)` slots are replaced by uniform ring draws, chosen
@@ -181,7 +184,7 @@ class SlotBuffer(Visited):
         self._score: Score = ctx.score
         self._ic_capacity = ic_capacity
         self._replace_max = math.ceil(promote_frac * ic_capacity)
-        interval = Fraction(promote_every_episodes) * ctx.task.max_steps
+        interval = Fraction(str(promote_every_episodes)) * ctx.task.max_steps
         self._interval_vsteps = max(1, math.ceil(interval))
         self._last_promotion_vsteps = 0
         self._ic_size = 0  # filled slots are the prefix [0, _ic_size)
@@ -338,6 +341,8 @@ class SlotBuffer(Visited):
         permutation (`ctx.gen`), stable-sorted by `_replace_priority` when it is given."""
         size = self._ic_size
         eligible = self._eligible(size).nonzero(as_tuple=True)[0]
+        if eligible.numel() == 0:  # a dry spell: no score computation, no spread sync
+            return eligible
         perm = torch.randperm(
             eligible.numel(), generator=self.ctx.gen, device=self.ctx.device
         )
