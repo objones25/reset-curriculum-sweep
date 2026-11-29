@@ -32,7 +32,8 @@ Contract (train.py relies on it):
     each target gets `_explore(parent)`: the subclass's own proposal at its widest setting.
     Targets are chosen by outcome count, never by trust, so a flat and an untrusted score
     behave alike. With fewer than 2 such slots the plan is skipped.
-  Each attempt is counted once, by kind and cause (`diagnostics`).
+  Each executed plan is counted by kind and cause, and a skip at most once per interval of
+  waiting (`diagnostics`).
 - Children go through `_children`: a candidate is kept only when it is finite, inside
   `task.start_box` and accepted by `task.is_valid`, and (when `screen_seconds > 0`) passes
   a zero-action hold screen with `speed_max` = the largest |qvel| bound of `start_box`.
@@ -70,8 +71,8 @@ SPREAD_THRESHOLD_DEFAULT: Final = 0.1
 PLAN_EVERY_EPISODES_DEFAULT: Final = 2.0
 EXPLORE_FRAC: Final = 0.1
 
-# Plan counters (spec 5.3; W4 section 11, instrument 3), one per (kind, cause). Each plan
-# attempt adds 1 to exactly one; `plans_explore` and `plans_skipped` are their causes' sums.
+# Plan counters (spec 5.3; W4 section 11, instrument 3), one per (kind, cause). Each counted
+# plan adds 1 to exactly one; `plans_explore` and `plans_skipped` are their causes' sums.
 PlanReason = Literal[
     "score",
     "explore_untrusted",
@@ -147,6 +148,7 @@ class PopulationMixin(MethodBase):
             plan_every_episodes, ctx.task.max_steps, name="plan_every_episodes"
         )
         self._last_plan_vsteps = 0
+        self._last_skip_count_vsteps: int | None = None  # when a skip was last counted
         self._spread_threshold = spread_threshold
         self._tries = tries
         self._screen_seconds = screen_seconds
@@ -208,14 +210,24 @@ class PopulationMixin(MethodBase):
         now = vector_steps(self.ctx)
         if now - self._last_plan_vsteps >= self._interval_vsteps:
             reason, plan = self._due_plan()
-            self._plans[reason] += 1
             if plan is not None:
+                self._plans[reason] += 1
                 targets, propose = plan
                 self._write(targets, self._children(targets.numel(), propose))
                 # The interval runs from the last plan that changed the population: a
                 # skipped one does not push the next back a whole interval.
                 self._last_plan_vsteps = now
+            elif self._skip_countable(now):
+                self._plans[reason] += 1
+                self._last_skip_count_vsteps = now
         return {}
+
+    def _skip_countable(self, now: int) -> bool:
+        """A skipped plan retries at every `update`, but counts at most once per interval of
+        waiting (ruling, fix round 1): once none has been counted, or an interval has passed
+        since the last counted skip."""
+        last = self._last_skip_count_vsteps
+        return last is None or now - last >= self._interval_vsteps
 
     def episode_versions(self) -> Tensor:
         """`(num_envs,)` version of each env's current episode-start IC (-1: task start)."""
@@ -230,10 +242,14 @@ class PopulationMixin(MethodBase):
         success since they entered the population. `stale_outcome_share`: cumulative share
         of IC-started outcomes dropped because the IC was replaced. `replaced_total`:
         slots replaced so far (children and `replace` calls); `fallback_total`: children
-        that fell back to a task start after `tries` rejected proposals. Plan attempts so
-        far, each in exactly one counter: `plans_score`; `plans_explore_untrusted` (fewer
-        than 2 trusted slots) and `plans_explore_flat` (the spread test failed), summed in
-        `plans_explore`; `plans_skipped_too_few_measured` (exploring, but fewer than 2
+        that fell back to a task start after `tries` rejected proposals.
+
+        Plan counts so far, each counted plan in exactly one counter. Executed plans count
+        one each: `plans_score`; `plans_explore_untrusted` (fewer than 2 trusted slots) and
+        `plans_explore_flat` (the spread test failed), summed in `plans_explore`. Skipped
+        plans count in *intervals of waiting*: a due plan that is skipped retries at every
+        `update`, but adds at most 1 per `plan_every_episodes` episode lengths since the
+        last counted skip: `plans_skipped_too_few_measured` (exploring, but fewer than 2
         slots with a fresh outcome) and `plans_skipped_score_plan_empty` (informative, but
         `_plan` returned None), summed in `plans_skipped`."""
         p_task = self.ctx.p_task
@@ -289,18 +305,18 @@ class PopulationMixin(MethodBase):
 
     # Plan choice (spec 5.3) --------------------------------------------------------------
 
-    def _informative(self) -> bool:
-        """At least 2 trusted slots and the spread test (`spread_ok`) passes."""
-        lp, trusted = self._score.values(torch.arange(self._k, device=self.ctx.device))
+    def _informative(self, lp: Tensor, trusted: Tensor) -> bool:
+        """At least 2 trusted slots and the spread test (`spread_ok`) passes, on the score
+        values of all K slots."""
         return spread_ok(lp, trusted, self._spread_threshold)
 
     def _due_plan(self) -> tuple[PlanReason, tuple[Tensor, ProposeFn] | None]:
         """The plan for a due interval and its counter (`PLAN_REASONS`); one path for every
-        subclass."""
-        if self._informative():
+        subclass. The score values are read once for the whole decision."""
+        lp, trusted = self._score.values(torch.arange(self._k, device=self.ctx.device))
+        if self._informative(lp, trusted):
             plan = self._plan()
             return ("score" if plan is not None else "skipped_score_plan_empty"), plan
-        _, trusted = self._score.values(torch.arange(self._k, device=self.ctx.device))
         cause: PlanReason = (
             "explore_untrusted" if int(trusted.sum()) < 2 else "explore_flat"
         )

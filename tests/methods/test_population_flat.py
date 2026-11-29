@@ -1,6 +1,7 @@
 """Spec 5.3: one behaviour for every population method (`ball`, `genetic`, `walk`) when the
 score is flat or untrusted, plans on an episode interval, and plan counts by reason."""
 
+import dataclasses
 import math
 from collections.abc import Callable, Iterable
 from typing import Any
@@ -389,7 +390,7 @@ def test_update_every_is_no_longer_accepted(method: str, make_ctx: MakeCtx) -> N
         _make(method, make_ctx, update_every=1)
 
 
-# Plan counts: every attempt lands in exactly one bucket ------------------------------------
+# Plan counts: every counted plan lands in exactly one bucket ------------------------------
 
 
 def test_plan_counts_over_a_run_with_every_reason(
@@ -636,3 +637,123 @@ def test_resets_through_a_real_ledger_are_each_noted_once(
     assert counts["plans_explore_flat"] >= 1 and counts["plans_score"] >= 1
     if invalid_children:
         assert m.diagnostics()["fallback_total"] > 0
+
+
+# Fix round 1 --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("threshold", "counter"), [(None, "plans_explore_flat"), (0.01, "plans_score")]
+)
+def test_each_method_passes_its_spread_threshold_to_the_plan_choice(
+    method: str, make_ctx: MakeCtx, threshold: float | None, counter: str
+) -> None:
+    # Near-flat score: spread 0.03 over median 1.0, so relative spread 0.03. The default
+    # threshold 0.1 calls it flat; 0.01 calls it informative.
+    m = (
+        _make(method, make_ctx)
+        if threshold is None
+        else _make(method, make_ctx, spread_threshold=threshold)
+    )
+    m._score.lp[:] = 0.985 + 0.03 * torch.arange(20.0) / 19
+    _measure(m, range(_K))
+    _advance(m.ctx, 2.0)
+    m.update(1, _stats(m))
+
+    counts = _plan_counts(m)
+    assert counts[counter] == 1
+    assert counts["plans_score"] + counts["plans_explore"] == 1
+
+
+@pytest.mark.parametrize("reason", ["too_few_measured", "score_plan_empty"])
+def test_a_skip_is_counted_once_per_interval_of_waiting(
+    method: str, make_ctx: MakeCtx, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    # Ruling (fix round 1): a skipped plan retries at every update, but counts at most once
+    # per interval of waiting; a new interval of waiting counts again.
+    m = _make(method, make_ctx)
+    if reason == "too_few_measured":
+        m._score.lp[:] = 0.3  # flat, nothing measured
+    else:
+        m._score.lp[:] = torch.arange(20.0)
+        _measure(m, range(_K))
+        monkeypatch.setattr(m, "_plan", lambda: None)
+    _advance(m.ctx, 2.0)
+    for it in range(1, 11):  # ten retries within one interval (1.9 episodes in all)
+        m.update(it, _stats(m))
+        _advance(m.ctx, 0.19)
+    once = _plan_counts(m)[f"plans_skipped_{reason}"]
+    _advance(m.ctx, 0.1)  # 2.0 episode lengths since the counted skip
+    m.update(11, _stats(m))
+
+    assert once == 1
+    assert _plan_counts(m)[f"plans_skipped_{reason}"] == 2
+    assert _plan_counts(m)["plans_skipped"] == 2
+
+
+def test_a_retried_skip_still_executes_as_soon_as_it_can(
+    method: str, make_ctx: MakeCtx
+) -> None:
+    # Counting a skip once must not slow the retry: the plan runs at the first update after
+    # the slots are measured, and counts as executed.
+    m = _make(method, make_ctx)
+    m._score.lp[:] = 0.3
+    _advance(m.ctx, 2.0)
+    m.update(1, _stats(m))
+    _advance(m.ctx, 0.1)
+    m.update(2, _stats(m))
+    _measure(m, range(_K))
+    v = m._versions.slot.clone()
+    _advance(m.ctx, 0.1)
+    m.update(3, _stats(m))
+
+    assert len(_changed(m, v)) == 2
+    assert (
+        _plan_counts(m)["plans_skipped_too_few_measured"],
+        _plan_counts(m)["plans_explore_flat"],
+    ) == (1, 1)
+
+
+def test_an_exploratory_parent_is_never_a_target(
+    method: str, make_ctx: MakeCtx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for seed in range(10):
+        m = _make(method, make_ctx, seed=seed)
+        parents_seen: list[Tensor] = []
+        real = m._explore
+
+        def spy(
+            parents: Tensor, real: Any = real, seen: list[Tensor] = parents_seen
+        ) -> StartStates:
+            seen.append(parents.clone())
+            return real(parents)
+
+        monkeypatch.setattr(m, "_explore", spy)
+        m._score.lp[:] = 0.3
+        _measure(m, range(_K))
+        _advance(m.ctx, 2.0)
+        v = m._versions.slot.clone()
+        m.update(1, _stats(m))
+
+        targets = set(_changed(m, v))
+        parents = set(torch.cat(parents_seen).tolist())
+        assert len(targets) == 2 and parents and not (parents & targets), seed
+
+
+def test_a_non_full_outcome_does_not_make_a_slot_measured(
+    method: str, make_ctx: MakeCtx
+) -> None:
+    m = _make(method, make_ctx)
+    m._score.lp[:] = 0.3
+    ids = torch.arange(_K)
+    envs = ids * _R
+    m._versions.start(envs, ids)
+    partial = dataclasses.replace(
+        _outcomes(envs, ids), full=torch.zeros(_K, dtype=torch.bool)
+    )
+    m.reset(envs, partial)
+    _advance(m.ctx, 2.0)
+    m.update(1, _stats(m))
+
+    assert _plan_counts(m)["plans_skipped_too_few_measured"] == 1
+    assert m.diagnostics()["replaced_total"] == 0
