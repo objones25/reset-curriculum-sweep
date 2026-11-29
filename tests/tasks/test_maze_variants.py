@@ -48,22 +48,32 @@ def _one_start(task: Task, xy: list[float]) -> StartStates:
     )
 
 
-def _push_for(
-    task: Task, xy: list[float], direction: list[float], steps: int
+def _push_all(
+    task: Task, starts: list[list[float]], directions: list[list[float]], steps: int
 ) -> Tensor:
-    """Final `(x, y)` after pushing at full force in `direction` for `steps` control steps."""
+    """Final `(x, y)` of env `i` after pushing at full force in `directions[i]` from `starts[i]`
+    for `steps` control steps. One batched VecEnv: its worlds are independent, so each row is
+    what a one-env run gives, at about the cost of one."""
+    n = len(starts)
+    assert len(directions) == n
     gen = torch.Generator().manual_seed(0)
     env = VecEnv(
         task,
-        num_envs=1,
+        num_envs=n,
         device="cpu",
-        counter=StepCounter(budget=10 * steps),
+        counter=StepCounter(budget=10 * steps * n),
         gen=gen,
     )
-    env.bind(_FixedStartMethod(task, gen, _one_start(task, xy)))
+    env.bind(
+        _RowsMethod(
+            StartStates(
+                torch.tensor(starts), torch.zeros(n, 2), torch.zeros(n, task.extra_dim)
+            )
+        )
+    )
     env.reset_all()
     env.ep_step.zero_()
-    action = torch.tensor([direction])
+    action = torch.tensor(directions)
     for _ in range(steps):
         env.step(action)
     return env.sim.qpos.clone()
@@ -89,26 +99,55 @@ def _pit_start(task: Task, direction: list[float], *, at_lip: bool) -> list[floa
     ]
 
 
+PitKey = tuple[str, tuple[float, ...], bool]
+
+
+@pytest.fixture(scope="module")
+def traps() -> dict[str, Task]:
+    """One instance of each trap task, shared read-only (building a maze costs ~0.1 s)."""
+    return {name: _task(name) for name in TRAPS}
+
+
+@pytest.fixture(scope="module")
+def pit_pushes(traps: dict[str, Task]) -> dict[PitKey, Tensor]:
+    """Final `(x, y)` of every (trap, exit direction, at_lip) push, one batched run per trap.
+    Read-only: each test reads its own row."""
+    out: dict[PitKey, Tensor] = {}
+    cases = [(d, at_lip) for d in EXITS for at_lip in (False, True)]
+    for name, task in traps.items():
+        starts = [_pit_start(task, d, at_lip=at_lip) for d, at_lip in cases]
+        qpos = _push_all(task, starts, [d for d, _ in cases], steps=PIT_STEPS)
+        for i, (d, at_lip) in enumerate(cases):
+            out[(name, tuple(d), at_lip)] = qpos[i : i + 1]
+    return out
+
+
 @pytest.mark.parametrize("at_lip", [False, True])
 @pytest.mark.parametrize("direction", EXITS)
 def test_trap_cannot_be_escaped_at_full_force(
-    direction: list[float], at_lip: bool
+    direction: list[float],
+    at_lip: bool,
+    traps: dict[str, Task],
+    pit_pushes: dict[PitKey, Tensor],
 ) -> None:
-    task = _task("maze_trap")
-    start = _pit_start(task, direction, at_lip=at_lip)
+    task = traps["maze_trap"]
 
-    qpos = _push_for(task, start, direction, steps=PIT_STEPS)
+    qpos = pit_pushes[("maze_trap", tuple(direction), at_lip)]
 
     assert _region(task, qpos).tolist() == [True]
 
 
 @pytest.mark.parametrize("at_lip", [False, True])
 @pytest.mark.parametrize("direction", EXITS)
-def test_twin_trap_can_be_escaped(direction: list[float], at_lip: bool) -> None:
-    task = _task("maze_trap_twin")
-    start = _pit_start(task, direction, at_lip=at_lip)
+def test_twin_trap_can_be_escaped(
+    direction: list[float],
+    at_lip: bool,
+    traps: dict[str, Task],
+    pit_pushes: dict[PitKey, Tensor],
+) -> None:
+    task = traps["maze_trap_twin"]
 
-    qpos = _push_for(task, start, direction, steps=PIT_STEPS)
+    qpos = pit_pushes[("maze_trap_twin", tuple(direction), at_lip)]
 
     assert _region(task, qpos).tolist() == [False]
 
@@ -195,12 +234,19 @@ RANDOM_WALK_ENVS = 256
 BANG_BANG_PERIODS = (4, 6, 8, 10, 12, 16, 20, 24)
 
 
-def _escaped_fraction(
-    task: Task, policy: Callable[[VecEnv, int, torch.Generator], Tensor], num_envs: int
-) -> float:
-    """Fraction of envs that leave the pit at any point, all starting at rest at its centre."""
+AdversaryPolicy = Callable[[Tensor, int, torch.Generator], Tensor]
+"""(qpos of the policy's own envs, control step, generator) -> actions for those envs."""
+
+
+def _escaped_fractions(
+    task: Task, blocks: dict[str, tuple[AdversaryPolicy, int]]
+) -> dict[str, float]:
+    """Per named policy, the fraction of its envs that leave the pit at any point, all starting
+    at rest at its centre. Each policy drives its own block of envs in one VecEnv: the worlds
+    are independent, so a block moves as it would alone, at about the cost of one run."""
     gen = torch.Generator().manual_seed(1)
     centre = _rect_centre(_grid(task), task.pit_rect)  # pyright: ignore[reportAttributeAccessIssue] # trap tasks expose their pit
+    num_envs = sum(n for _, n in blocks.values())
     env = VecEnv(
         task,
         num_envs=num_envs,
@@ -211,20 +257,35 @@ def _escaped_fraction(
     env.bind(_FixedStartMethod(task, gen, _one_start(task, centre)))
     env.reset_all()
     env.ep_step.zero_()
+    ends = torch.tensor([n for _, n in blocks.values()]).cumsum(0).tolist()
+    spans = list(zip([0, *ends[:-1]], ends, strict=True))
     left = torch.zeros(num_envs, dtype=torch.bool)
     for t in range(ADVERSARY_STEPS):
-        env.step(policy(env, t, gen))
+        qpos = env.sim.qpos
+        env.step(
+            torch.cat(
+                [
+                    policy(qpos[lo:hi], t, gen)
+                    for (policy, _), (lo, hi) in zip(
+                        blocks.values(), spans, strict=True
+                    )
+                ]
+            )
+        )
         left |= ~_region(task, env.sim.qpos)
-    return float(left.float().mean())
+    return {
+        name: float(left[lo:hi].float().mean())
+        for name, (lo, hi) in zip(blocks, spans, strict=True)
+    }
 
 
-def _orbit(centre: list[float], outward: float) -> Callable[..., Tensor]:
+def _orbit(centre: list[float], outward: float) -> AdversaryPolicy:
     """Full force tangent to the circle around `centre` (plus `outward` along the radius): the
     way to pump a conservative well."""
     centre_t = torch.tensor(centre)
 
-    def policy(env: VecEnv, _t: int, _gen: torch.Generator) -> Tensor:
-        off = env.sim.qpos - centre_t
+    def policy(qpos: Tensor, _t: int, _gen: torch.Generator) -> Tensor:
+        off = qpos - centre_t
         dist = off.norm(dim=1, keepdim=True)
         radial = torch.where(
             dist > 1e-3, off / dist.clamp(min=1e-3), torch.tensor([1.0, 0.0])
@@ -236,10 +297,10 @@ def _orbit(centre: list[float], outward: float) -> Callable[..., Tensor]:
     return policy
 
 
-def _bang_bang(env: VecEnv, t: int, _gen: torch.Generator) -> Tensor:
+def _bang_bang(qpos: Tensor, t: int, _gen: torch.Generator) -> Tensor:
     """Env i flips the sign of a full push every `BANG_BANG_PERIODS[i // 4]` steps, along one of
     four directions: resonance with whatever oscillation the well supports."""
-    n = env.num_envs
+    n = qpos.shape[0]
     period = torch.tensor(BANG_BANG_PERIODS).repeat_interleave(
         n // len(BANG_BANG_PERIODS)
     )
@@ -248,22 +309,30 @@ def _bang_bang(env: VecEnv, t: int, _gen: torch.Generator) -> Tensor:
     return sign * direction
 
 
-def _random_sign_walk(env: VecEnv, t: int, gen: torch.Generator) -> Tensor:
+def _random_sign_walk() -> AdversaryPolicy:
     """Random sign actions, each held for 4 steps."""
-    if t % 4 == 0:
-        env.held = torch.sign(torch.randn(env.num_envs, 2, generator=gen))  # pyright: ignore[reportAttributeAccessIssue] # scratch attribute on the test's env
-    return env.held  # pyright: ignore[reportAttributeAccessIssue]
+    held: list[Tensor] = []
+
+    def policy(qpos: Tensor, t: int, gen: torch.Generator) -> Tensor:
+        if t % 4 == 0:
+            held[:] = [torch.sign(torch.randn(qpos.shape[0], 2, generator=gen))]
+        return held[0]
+
+    return policy
 
 
 def _adversary_runs(task: Task) -> dict[str, float]:
     centre = _rect_centre(_grid(task), task.pit_rect)  # pyright: ignore[reportAttributeAccessIssue] # trap tasks expose their pit
+    deterministic: dict[str, tuple[AdversaryPolicy, int]] = {
+        "orbit": (_orbit(centre, 0.0), 1),
+        "orbit_spiralling_out": (_orbit(centre, 0.5), 1),
+        "bang_bang": (_bang_bang, 8 * len(BANG_BANG_PERIODS)),
+    }
+    # The random walk keeps a run of its own, so its draws are the generator's whole stream.
+    random_walk = {"random_sign_walk": (_random_sign_walk(), RANDOM_WALK_ENVS)}
     return {
-        "orbit": _escaped_fraction(task, _orbit(centre, 0.0), 1),
-        "orbit_spiralling_out": _escaped_fraction(task, _orbit(centre, 0.5), 1),
-        "bang_bang": _escaped_fraction(task, _bang_bang, 8 * len(BANG_BANG_PERIODS)),
-        "random_sign_walk": _escaped_fraction(
-            task, _random_sign_walk, RANDOM_WALK_ENVS
-        ),
+        **_escaped_fractions(task, deterministic),
+        **_escaped_fractions(task, random_walk),
     }
 
 
@@ -378,9 +447,9 @@ def test_infeasible_pocket_is_sealed_in_the_physics() -> None:
     in_pocket = _region(task, starts.qpos)
     xy = starts.qpos[in_pocket][0].tolist()
 
-    for direction in DIRECTIONS:
-        qpos = _push_for(task, xy, direction, steps=100)
+    pushed = _push_all(task, [xy] * len(DIRECTIONS), DIRECTIONS, steps=100)
 
+    for qpos in pushed.split(1):
         assert bool(_region(task, qpos).all())
         assert (
             grid.cell_index(qpos).tolist()
