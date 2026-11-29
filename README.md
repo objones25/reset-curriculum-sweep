@@ -122,12 +122,14 @@ SHA is recorded in the ledger.
    the same way.
 
 4. **Full sweep (costs money, not run for this README),** on the pilot's volume, so that
-   `sweep-run` finds the gate file at its default `SWEEP_LEARNABILITY_FILE`. It refuses a
-   gate file that is stale (another `pilots/learnability.toml`, budget, env count or PPO
-   setting), and leaves out each task that failed.
+   `sweep-run` finds the gate file at its default `SWEEP_LEARNABILITY_FILE`. It checks the
+   gate before calibrating and refuses one that is stale (another `pilots/learnability.toml`,
+   or settings this sweep cannot run), runs each family at the gate's env count and learning
+   rate, refuses a gate whose budget exceeds the rung-1 budget (set `--r0-steps` so that 3 x
+   r0 reaches it), and leaves out each task that failed.
 
    ```bash
-   uv run sweep-launch --volume-id <the pilot's volume id>
+   uv run sweep-launch --volume-id <the pilot's volume id> --r0-steps 8071729
    ```
 
 The launcher prints the pod id, the hourly cost, `max_hours`, the W&B project, the resume command
@@ -145,7 +147,8 @@ and the volume delete command.
 | `--repo-url URL` | Repo the pod clones. Default: `git remote get-url origin`. |
 | `--dry-run` | Print the request bodies, create nothing. |
 | `--smoke` | Short GPU smoke run (`SWEEP_SMOKE=1`). Uses state dir `/workspace/sweep-smoke`. |
-| `--pilot PATH` | Run the pilot spec at `PATH` (e.g. `pilots/learnability.toml`) instead of the sweep: `SWEEP_PILOT=PATH`, state dir `/workspace/pilot-<spec name>`. The spec is checked before any request (exit 2 if bad). Not with `--smoke`. |
+| `--pilot PATH` | Run the pilot spec at `PATH` (repo-relative, e.g. `pilots/learnability.toml`, committed in the commit the pod checks out, unchanged on disk) instead of the sweep: `SWEEP_PILOT=PATH`, state dir `/workspace/pilot-<spec name>`. Checked before any RunPod request (exit 2 if bad). Not with `--smoke`. |
+| `--r0-steps N` | Rung-0 env steps per run (`SWEEP_R0_STEPS`, a positive integer), in place of the in-pod sizing; rung 1 runs 3 N. |
 
 ## Where results land
 

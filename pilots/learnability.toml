@@ -8,8 +8,14 @@
 # review of task 10, on the old sweep's data): at 8,071,729 steps arm_sparse, maze and
 # maze_infeasible read no_learning; at 24,215,187 they pass, and the gate then excludes
 # exactly the audit's six dead groups. I6 may raise it from r0_budget.toml's
-# steps_to_first_success; the sweep refuses a gate measured at a longer budget than its first
-# rung, and any edit here makes the gate file stale until this pilot is run again.
+# steps_to_first_success; any edit here makes the gate file stale until this pilot is run
+# again.
+# Owner decision D1 (task 11, fix round 1): the gate's budget may reach the sweep's SECOND
+# rung (rung 1) per-run budget; the sweep refuses it only past that. A slow group whose rung-0
+# arms show no success yet is promoted by the no-evidence rule (one per method, then per
+# uncovered score family, then a seeded draw), so evidence-based selection for it starts at
+# rung 1. At r0 = 8,071,729
+# (sweep-launch --r0-steps 8071729), rung 1 is 24,215,187, this budget.
 # Seeds: 3, because at the lower budget one lucky run decides cartpole_swingup_sparse and
 # maze_coinflip. Pilot seeds lie in [10000, 11000), apart from every sweep seed (task 10).
 # Groups: the 11 sparse tasks and the 3 task variants, the groups a sweep gates on.

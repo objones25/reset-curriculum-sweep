@@ -39,7 +39,11 @@ class FakeGit:
     """Stands in for `git` (I7): `rev-parse HEAD` and `ls-remote <url>`. Records every call."""
 
     def __init__(
-        self, refs: dict[str, str] | None = None, *, head: str = HEAD_SHA
+        self,
+        refs: dict[str, str] | None = None,
+        *,
+        head: str = HEAD_SHA,
+        files: dict[str, str] | None = None,
     ) -> None:
         self.refs = (
             {"refs/heads/feat/sweep": SHA, "refs/heads/main": HEAD_SHA}
@@ -47,6 +51,7 @@ class FakeGit:
             else refs
         )
         self.head = head
+        self.files = {} if files is None else files  # "<sha>:<path>" -> committed text
         self.calls: list[tuple[str, ...]] = []
         self.fail_ls_remote = False
 
@@ -58,6 +63,10 @@ class FakeGit:
             if self.fail_ls_remote:
                 raise GitError("git ls-remote failed (repository not found)")
             return "\n".join(f"{sha}\t{ref}" for ref, sha in self.refs.items())
+        if args[0] == "show" and len(args) == 2:
+            if args[1] not in self.files:
+                raise GitError(f"git show {args[1]} failed (path not in commit)")
+            return self.files[args[1]].strip()  # _git strips its output
         raise AssertionError(f"unexpected git call {args}")
 
 
@@ -1473,15 +1482,25 @@ def test_failed_price_rewrite_deletes_the_pod_and_refuses(
 # --- task 11: --pilot (spec 9.3) -------------------------------------------------------------
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _committed(*paths: str, root: Path = REPO_ROOT) -> FakeGit:
+    """A FakeGit whose commit SHA (what --ref feat/sweep resolves to) holds `paths` as they
+    are on disk under `root`."""
+    return FakeGit(files={f"{SHA}:{p}": (root / p).read_text() for p in paths})
+
+
 def _dry_run_pod_env(
     fake: FakeRunPod,
     env_path: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     *args: str,
+    git: FakeGit | None = None,
 ) -> dict[str, str]:
     """The pod env a dry run prints (with secrets redacted); asserts nothing was created."""
-    code = _run(fake, env_path, tmp_path, "--dry-run", *args)
+    code = _run(fake, env_path, tmp_path, "--dry-run", *args, git=git)
     out = capsys.readouterr().out
     assert code == 0, out
     assert {r.method for r in fake.requests} == {"GET"}
@@ -1500,10 +1519,16 @@ def test_pilot_flag_sets_the_pods_environment(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.chdir(Path(__file__).resolve().parents[2])
+    monkeypatch.chdir(REPO_ROOT)
 
     env = _dry_run_pod_env(
-        fake_runpod, env_file, tmp_path, capsys, "--pilot", "pilots/learnability.toml"
+        fake_runpod,
+        env_file,
+        tmp_path,
+        capsys,
+        "--pilot",
+        "pilots/learnability.toml",
+        git=_committed("pilots/learnability.toml"),
     )
 
     assert env["SWEEP_PILOT"] == "pilots/learnability.toml"
@@ -1550,15 +1575,130 @@ def test_a_bad_pilot_spec_is_refused_before_any_request(
     env_file: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    spec = tmp_path / "bad.toml"
-    spec.write_text(
+    (tmp_path / "pilots").mkdir()
+    (tmp_path / "pilots" / "bad.toml").write_text(
         'name = "bad"\nbudget_steps = 1000\nseeds = [0]\ngate = false\n'
         '[[groups]]\ntask = "maze"\n'
     )
+    monkeypatch.chdir(tmp_path)
 
-    code = _run(fake_runpod, env_file, tmp_path, "--pilot", str(spec), "--dry-run")
+    code = _run(
+        fake_runpod,
+        env_file,
+        tmp_path,
+        "--pilot",
+        "pilots/bad.toml",
+        "--dry-run",
+        git=_committed("pilots/bad.toml", root=tmp_path),
+    )
 
     assert code == 2
     assert "pilot seed 0" in capsys.readouterr().err
+    assert fake_runpod.requests == []
+
+
+# --- fix round 1: --pilot takes a committed repo file (M-f); --r0-steps (M-c) ------------------
+
+
+@pytest.mark.parametrize(
+    ("path", "words"),
+    [
+        (str(REPO_ROOT / "pilots" / "learnability.toml"), ["repo-relative"]),
+        ("pilots/../pilots/learnability.toml", ["repo-relative", ".."]),
+        ("pilots/learnability.toml", ["not in commit", SHA]),  # FakeGit holds no file
+    ],
+    ids=["absolute", "dotdot", "not committed"],
+)
+def test_pilot_must_be_a_committed_repo_relative_file(
+    fake_runpod: FakeRunPod,
+    env_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    words: list[str],
+) -> None:
+    monkeypatch.chdir(REPO_ROOT)
+
+    code = _run(fake_runpod, env_file, tmp_path, "--pilot", path, "--dry-run")
+
+    err = capsys.readouterr().err
+    assert code == 2
+    assert all(w in err for w in words), err
+    assert fake_runpod.requests == []
+
+
+def test_a_pilot_with_uncommitted_changes_is_refused(
+    fake_runpod: FakeRunPod,
+    env_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "pilots").mkdir()
+    spec = tmp_path / "pilots" / "p.toml"
+    spec.write_text(
+        'name = "p"\nbudget_steps = 1000\nseeds = [10000]\ngate = false\n'
+        '[[groups]]\ntask = "maze"\n'
+    )
+    git = _committed("pilots/p.toml", root=tmp_path)
+    spec.write_text(
+        spec.read_text().replace("budget_steps = 1000", "budget_steps = 2000")
+    )  # edited after the commit
+    monkeypatch.chdir(tmp_path)
+
+    code = _run(
+        fake_runpod,
+        env_file,
+        tmp_path,
+        "--pilot",
+        "pilots/p.toml",
+        "--dry-run",
+        git=git,
+    )
+
+    assert code == 2
+    assert "differs from" in capsys.readouterr().err
+    assert fake_runpod.requests == []
+
+
+def test_r0_steps_flag_sets_the_pods_environment(
+    fake_runpod: FakeRunPod,
+    env_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = _dry_run_pod_env(
+        fake_runpod, env_file, tmp_path, capsys, "--r0-steps", "8071729"
+    )
+
+    assert env["SWEEP_R0_STEPS"] == "8071729"
+
+
+def test_without_r0_steps_the_pod_sizes_r0_itself(
+    fake_runpod: FakeRunPod,
+    env_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert "SWEEP_R0_STEPS" not in _dry_run_pod_env(
+        fake_runpod, env_file, tmp_path, capsys
+    )
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "1.5", "abc", "1e6"])
+def test_r0_steps_must_be_a_positive_int(
+    fake_runpod: FakeRunPod,
+    env_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    value: str,
+) -> None:
+    with pytest.raises(SystemExit) as e:
+        _run(fake_runpod, env_file, tmp_path, f"--r0-steps={value}", "--dry-run")
+
+    assert e.value.code == 2
+    assert "argument --r0-steps: must be a positive integer" in capsys.readouterr().err
     assert fake_runpod.requests == []

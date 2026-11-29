@@ -45,7 +45,8 @@ decision. A verdict is therefore reproducible from the stored pilot results alon
 
 **The file** (`GateRecord.save` / `GateRecord.load`) is JSON with `format` `GATE_FORMAT` (1),
 the pilot spec's name and the sha256 of its canonical content (`PilotSpec.digest`), the
-budget, the settings per task family (env count and PPO config) the verdicts were measured at,
+budget, the settings per task family (env count, rollout length and PPO config) the verdicts
+were measured at,
 and one verdict per group in group order, each with its reason, statistic, thresholds, storm
 thresholds, counts and per-arm numbers. It is written with sorted keys, so one record is
 always the same bytes. The loader is strict, as `decisions.py` is: a format that is not the
@@ -54,7 +55,11 @@ non-finite number, a statistic, threshold or storm threshold other than this cod
 `passed` that disagrees with its reason, or a `learned` verdict with no arm with a passing
 run is refused (ValueError or TypeError).
 
-**`check_gate`** (spec 9.2) compares a record against the sweep about to start.
+**`check_gate`** (spec 9.2) compares a record against the sweep about to start: verdicts,
+the budget against the sweep's rung-1 budget (owner decision D1, `gate_budget_problem`) and,
+optionally, settings by equality. A full sweep adopts the record's per-family `num_envs` and
+`ppo.lr` instead (ruling D2-A) and checks only what calibration does not decide
+(`gate_settings_problems`).
 """
 
 import json
@@ -66,8 +71,9 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Final, Literal, get_args
 
+from resetsweep.ppo.update import START_CONFIG, PPOConfig
 from resetsweep.sweep.arms import group_label
-from resetsweep.sweep.calibration import family_of
+from resetsweep.sweep.calibration import LR_GRID, family_of, minibatch_for
 from resetsweep.sweep.scheduler import (
     EVIDENCE_KINDS,
     RETRY_SEED_OFFSET,
@@ -335,16 +341,29 @@ def gate_verdict(
 
 
 def gate_budget_problem(
-    record: GateRecord, *, r0_steps: int, groups: Sequence[GroupKey]
+    record: GateRecord,
+    *,
+    rung1_steps: int,
+    r0_steps: int,
+    groups: Sequence[GroupKey],
 ) -> str | None:
-    """The problem when `record` was measured at a longer budget than the sweep's first rung
-    (spec 9.2: stale), naming `groups`; else None."""
-    if record.budget_steps <= r0_steps:
+    """The problem when `record` was measured at a longer budget than the sweep's rung-1
+    per-run budget (stale), naming `groups` and the fix; else None.
+
+    Owner decision D1 (fix round 1 of task 11): the gate's budget may reach the SECOND rung's
+    budget, not only the first. A slow group whose rung-0 arms show no success yet is promoted
+    by the no-evidence rule (one per method, then per uncovered score family, then a seeded
+    draw), so evidence-based selection for it starts at rung 1: a gate that proves learning
+    within rung 1's budget is enough."""
+    if record.budget_steps <= rung1_steps:
         return None
     labels = ", ".join(sorted(group_label(g) for g in set(groups)))
     return (
-        f"stale gate file: measured at budget_steps {record.budget_steps}, longer than "
-        f"the sweep's first rung ({r0_steps}); tasks {labels}"
+        f"stale gate file: measured at budget_steps {record.budget_steps}, longer than the "
+        f"sweep's rung-1 budget ({rung1_steps} steps per run; r0 {r0_steps}). Set "
+        f"SWEEP_R0_STEPS (sweep-launch --r0-steps) so that rung 1 reaches at least "
+        f"{record.budget_steps}, or lower the learnability spec's budget_steps and rerun the "
+        f"pilot. Tasks {labels}"
     )
 
 
@@ -352,16 +371,19 @@ def check_gate(
     record: GateRecord,
     *,
     groups: Sequence[GroupKey],
-    r0_steps: int | None,
-    settings: Mapping[str, Mapping[str, Any]],
+    rung1_steps: int | None,
+    r0_steps: int | None = None,
+    settings: Mapping[str, Mapping[str, Any]] | None,
 ) -> tuple[list[GroupKey], list[str]]:
     """(the groups admitted, in label order; the problems). Any problem means the sweep must not
     start. A group with no verdict is a problem; a failed verdict drops its group (not a
-    problem); a record measured at a longer budget than the first rung's is one problem
-    (`gate_budget_problem`; skipped for `r0_steps=None`, for a caller that sizes the rungs
-    on the admitted groups and checks it after); a task family whose settings in the record
-    differ from the sweep's (or are missing from either) is one problem naming every task of
-    that family among `groups` with a verdict."""
+    problem); a record measured at a longer budget than the rung-1 budget is one problem
+    (`gate_budget_problem`; skipped for `rung1_steps=None`, for a caller that sizes the rungs
+    on the admitted groups and checks it after); with `settings`, a task family whose settings
+    in the record differ from those (or are missing from either) is one problem naming every
+    task of that family among `groups` with a verdict. `settings=None` skips that comparison,
+    for a caller that adopts the record's settings and checks them with
+    `gate_settings_problems` (ruling D2-A)."""
     verdicts = {v.group: v for v in record.verdicts}
     ordered = sorted(set(groups), key=group_label)
     problems: list[str] = []
@@ -372,34 +394,128 @@ def check_gate(
         else:
             problems.append(
                 f"{group_label(g)}: no learnability verdict in the gate file "
-                f"(spec {record.spec_name})"
+                f"(spec {record.spec_name}); add the group to the learnability spec and "
+                "rerun the pilot"
             )
     budget = (
         None
-        if r0_steps is None
-        else gate_budget_problem(record, r0_steps=r0_steps, groups=judged)
+        if rung1_steps is None
+        else gate_budget_problem(
+            record,
+            rung1_steps=rung1_steps,
+            r0_steps=rung1_steps if r0_steps is None else r0_steps,
+            groups=judged,
+        )
     )
     if budget is not None:
         problems.append(budget)
-    tasks_of: dict[str, list[str]] = {}
-    for g in judged:
-        tasks_of.setdefault(family_of(g[0]), []).append(group_label(g))
-    for family, tasks in sorted(tasks_of.items()):
-        measured, sweep = record.settings.get(family), settings.get(family)
-        if measured == sweep:
-            continue
-        differ = sorted(
-            k
-            for k in {*(measured or {}), *(sweep or {})}
-            if (measured or {}).get(k) != (sweep or {}).get(k)
-        )
-        what = "no settings" if measured is None or sweep is None else ", ".join(differ)
-        problems.append(
-            f"stale gate file: family {family} differs from the sweep's ({what}): "
-            f"measured {measured}, the sweep runs {sweep}; tasks {', '.join(tasks)}"
-        )
+    if settings is not None:
+        for family, tasks in sorted(_tasks_by_family(judged).items()):
+            measured, sweep = record.settings.get(family), settings.get(family)
+            if measured == sweep:
+                continue
+            differ = sorted(
+                k
+                for k in {*(measured or {}), *(sweep or {})}
+                if (measured or {}).get(k) != (sweep or {}).get(k)
+            )
+            what = (
+                "no settings"
+                if measured is None or sweep is None
+                else ", ".join(differ)
+            )
+            problems.append(
+                f"stale gate file: family {family} differs from the sweep's ({what}): "
+                f"measured {measured}, the sweep runs {sweep}; tasks {', '.join(tasks)}"
+            )
     admitted = [g for g in judged if verdicts[group_label(g)].passed]
     return admitted, problems
+
+
+def _tasks_by_family(groups: Sequence[GroupKey]) -> dict[str, list[str]]:
+    tasks_of: dict[str, list[str]] = {}
+    for g in sorted(set(groups), key=group_label):
+        tasks_of.setdefault(family_of(g[0]), []).append(group_label(g))
+    return tasks_of
+
+
+# The PPO fields a gate must hold at START_CONFIG's value: every field but the two the plan
+# sets per family (lr from calibration, the minibatch from the env count).
+_PER_FAMILY_PPO: Final = frozenset({"lr", "minibatch_size"})
+_PPO_FIELDS: Final = frozenset(f.name for f in fields(PPOConfig))
+
+
+def gate_settings_problems(
+    record: GateRecord,
+    *,
+    groups: Sequence[GroupKey],
+    rollout_len: int,
+    num_envs_grid: Sequence[int],
+) -> list[str]:
+    """Ruling D2-A: the sweep adopts the record's per-family `num_envs` and `ppo.lr`, so only
+    what does not depend on calibration is checked here, per family of `groups`: the record
+    has settings for it; `rollout_len` is the sweep's; `num_envs` is in the sweep's env grid;
+    the PPO fields are exactly `PPOConfig`'s, `lr` is in `LR_GRID`, `minibatch_size` is
+    `minibatch_for(num_envs, rollout_len)` and every other field is START_CONFIG's. One
+    problem per family, naming each field that differs, the family's tasks and the fix."""
+    problems: list[str] = []
+    for family, tasks in sorted(_tasks_by_family(groups).items()):
+        row = record.settings.get(family)
+        named = f"family {family} (tasks {', '.join(tasks)})"
+        if row is None:
+            problems.append(
+                f"stale gate file: no settings for {named}; rerun the pilot with these "
+                "tasks in its spec"
+            )
+            continue
+        differ = _settings_differences(
+            row, rollout_len=rollout_len, num_envs_grid=num_envs_grid
+        )
+        if differ:
+            problems.append(
+                f"stale gate file: {named} was measured at settings this sweep cannot run: "
+                f"{'; '.join(differ)}. Run the sweep with the pilot's settings, or rerun the "
+                "pilot on this code"
+            )
+    return problems
+
+
+def _settings_differences(
+    row: Mapping[str, Any], *, rollout_len: int, num_envs_grid: Sequence[int]
+) -> list[str]:
+    out: list[str] = []
+    num_envs, ppo = row["num_envs"], row["ppo"]
+    if row["rollout_len"] != rollout_len:
+        out.append(
+            f"rollout_len {row['rollout_len']}, the sweep runs {rollout_len} "
+            "(SWEEP_ROLLOUT_LEN)"
+        )
+    if num_envs not in num_envs_grid:
+        out.append(
+            f"num_envs {num_envs}, not in the sweep's env grid {tuple(num_envs_grid)} "
+            "(SWEEP_NUM_ENVS_GRID)"
+        )
+    keys = set(ppo)
+    if keys != _PPO_FIELDS:
+        out.append(
+            f"ppo fields differ from PPOConfig's: missing {sorted(_PPO_FIELDS - keys)}, "
+            f"extra {sorted(keys - _PPO_FIELDS)}"
+        )
+        return out
+    if ppo["lr"] not in LR_GRID:
+        out.append(f"ppo.lr {ppo['lr']}, not in LR_GRID {LR_GRID}")
+    want = minibatch_for(num_envs, row["rollout_len"])
+    if ppo["minibatch_size"] != want:
+        out.append(
+            f"ppo.minibatch_size {ppo['minibatch_size']}, not "
+            f"minibatch_for({num_envs}, {row['rollout_len']}) = {want}"
+        )
+    for name in sorted(_PPO_FIELDS - _PER_FAMILY_PPO):
+        if ppo[name] != getattr(START_CONFIG, name):
+            out.append(
+                f"ppo.{name} {ppo[name]}, this code's is {getattr(START_CONFIG, name)}"
+            )
+    return out
 
 
 # --- the strict loader ------------------------------------------------------------------------
@@ -409,7 +525,7 @@ _TOP_FIELDS: Final = frozenset(
 )
 _VERDICT_FIELDS: Final = frozenset(f.name for f in fields(GateVerdict))
 _ARM_FIELDS: Final = frozenset(f.name for f in fields(ArmNumbers))
-_SETTING_FIELDS: Final = frozenset({"num_envs", "ppo"})
+_SETTING_FIELDS: Final = frozenset({"num_envs", "rollout_len", "ppo"})
 _HEX: Final = frozenset("0123456789abcdef")
 
 
@@ -547,7 +663,11 @@ def _settings_from_json(value: object) -> dict[str, dict[str, Any]]:
         ppo = r["ppo"]
         if not isinstance(ppo, dict):
             raise TypeError(f"settings of {family}: ppo must be an object, got {ppo!r}")
-        out[str(family)] = {"num_envs": _int(r, "num_envs", low=1), "ppo": ppo}  # pyright: ignore[reportUnknownArgumentType] # JSON object
+        out[str(family)] = {
+            "num_envs": _int(r, "num_envs", low=1),
+            "rollout_len": _int(r, "rollout_len", low=1),
+            "ppo": ppo,
+        }  # pyright: ignore[reportUnknownArgumentType] # JSON object
     return out
 
 

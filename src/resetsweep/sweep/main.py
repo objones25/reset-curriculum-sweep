@@ -51,16 +51,28 @@ Steps:
 
 The learnability gate (spec 9.2; `_read_gate`). A full sweep reads the gate file
 `SWEEP_LEARNABILITY_FILE` (default `LEARNABILITY_FILE_DEFAULT`, where
-`sweep-launch --pilot pilots/learnability.toml` leaves it) and does not start (`EXIT_GATE`,
-one error line per problem, naming the variable and that command) when:
+`sweep-launch --pilot pilots/learnability.toml` leaves it) BEFORE calibrating, so a bad gate
+costs nothing, and does not start (`EXIT_GATE`, one error line per problem, each saying how
+to fix it) when:
 - the file is missing, or the strict loader (`GateRecord.load`) refuses it: another format,
   another statistic or thresholds (storm thresholds included) than this code's;
 - it is stale: its spec name or `spec_sha256` is not that of `SWEEP_LEARNABILITY_SPEC`
-  (default `pilots/learnability.toml`, relative to the checkout) as it loads now, its
-  `budget_steps` is not that spec's, a task family's env count or PPO config is not this
-  plan's (`gate_settings`, built the same way by the pilot that wrote the file, compared by
-  equality), or its budget is longer than the sweep's first rung;
-- a sparse task has no verdict.
+  (default `pilots/learnability.toml`, relative to the checkout) as it loads now, or its
+  `budget_steps` is not that spec's;
+- its settings cannot be run here (`learnability.gate_settings_problems`, ruling D2-A): a
+  family of the gated tasks without settings, a `rollout_len` other than
+  `SWEEP_ROLLOUT_LEN`, a `num_envs` outside `SWEEP_NUM_ENVS_GRID`, an `lr` outside
+  `LR_GRID`, a `minibatch_size` other than `minibatch_for(num_envs, rollout_len)`, or any
+  other PPO field other than START_CONFIG's;
+- a sparse task has no verdict, or no sparse task passed.
+The sweep ADOPTS the gate's per-family `num_envs` and `ppo.lr` (ruling D2-A; `sweep_plan`
+with `fixed`): its own calibration gives only throughput at those env counts, the worker
+count and overhead, so two pods that calibrate differently agree. A calibration with no
+throughput measurement at the gate's env count for some family at any worker count refuses
+(`calibration.UnmeasuredSettingsError`, `EXIT_GATE`) rather than measuring it. After sizing,
+a gate whose budget exceeds the sweep's rung-1 budget (`rungs[1]`, owner decision D1) is
+stale too; the message names that budget, `SWEEP_R0_STEPS` (`sweep-launch --r0-steps`) and
+the spec's `budget_steps`.
 A task that failed is left out with a warning line; arms are filtered to the admitted tasks
 BEFORE the rungs are sized (ruling F11), so sizing and budget count admitted groups only. A
 task variant is expanded only if its group passed (`SchedulerConfig.allowed_variants`; one
@@ -72,7 +84,8 @@ Pilot mode (spec 9.3; `SWEEP_PILOT=<spec file>`, not with `SWEEP_SMOKE=1`; `_run
 The pilot spec (`pilot.load_pilot_spec`) is run as a fixed job list (`pilot.PilotScheduler`)
 through the same calibration, pool, budget guard, deadline, hang guard and ledger as a
 sweep. A gate spec (``gate = true``) calibrates the sweep's families and plans with
-`sweep_plan`, so its gate file is measured at the sweep's settings; any other pilot
+`sweep_plan` (unfixed: its env counts are chosen under the sweep's weights, and the sweep
+adopts them); any other pilot
 calibrates its own groups' families and plans on its own arms. The pilot writes
 `pilot_report.json` (`PILOT_REPORT_FILE`: `pilot.pilot_report` plus `complete`, the stop
 reason and the spend) and, for a gate spec whose every job finished, `learnability.json`
@@ -191,13 +204,19 @@ from resetsweep.sweep.calibration import (
     CalibrationRecord,
     CalibrationSettings,
     Plan,
+    UnmeasuredSettingsError,
     calibrate,
     choose_plan,
     family_of,
     sparse_families,
 )
 from resetsweep.sweep.ladder import project_ladder
-from resetsweep.sweep.learnability import GateRecord, check_gate, gate_budget_problem
+from resetsweep.sweep.learnability import (
+    GateRecord,
+    check_gate,
+    gate_budget_problem,
+    gate_settings_problems,
+)
 from resetsweep.sweep.pilot import (
     PILOT_RESULTS_FILE,
     PilotJob,
@@ -1223,23 +1242,35 @@ def _calibration_settings(
     )
 
 
-def sweep_plan(record: CalibrationRecord, settings: Settings, *, device: str) -> Plan:
-    """The plan a full sweep runs from `record`, every rung-0 arm's family weighing in. The
-    learnability pilot plans with it too, so its gate file is measured at the sweep's env
-    counts and PPO settings (spec 9.2). `choose_plan` reads only the grids and the rollout
-    length of the calibration settings, so the cap passed here does not matter."""
+def sweep_plan(
+    record: CalibrationRecord,
+    settings: Settings,
+    *,
+    device: str,
+    fixed: Mapping[str, tuple[int, float]] | None = None,
+) -> Plan:
+    """The plan a full sweep runs from `record`, every rung-0 arm's family weighing in. A
+    sweep passes the gate's per-family (num_envs, lr) as `fixed` (ruling D2-A), so its own
+    calibration gives only throughput, the worker count and overhead; the learnability pilot
+    plans with it unfixed, so its env counts are chosen under the sweep's weights.
+    `choose_plan` reads only the grids and the rollout length of the calibration settings, so
+    the cap passed here does not matter."""
     calib = _calibration_settings(settings, device, CALIBRATION_CAP_USD)
     arms_per_family = Counter(family_of(a.task) for a in arm_space("rung0"))
-    return choose_plan(record, arms_per_family=arms_per_family, settings=calib)
+    return choose_plan(
+        record, arms_per_family=arms_per_family, settings=calib, fixed=fixed
+    )
 
 
 def gate_settings(plan: Plan, families: Iterable[str]) -> dict[str, dict[str, Any]]:
-    """Per task family, the env count and PPO config `plan` runs it at, in the form a gate file
-    holds them (a JSON round trip): the pilot writes this and the sweep compares against it,
-    by equality (`learnability.check_gate`), so both sides build it here."""
+    """Per task family, the env count, rollout length and PPO config `plan` runs it at, in
+    the form a gate file holds them (a JSON round trip). The pilot writes this; the sweep
+    checks its deterministic parts (`learnability.gate_settings_problems`) and adopts its
+    `num_envs` and `ppo.lr` (ruling D2-A)."""
     out = {
         f: {
             "num_envs": plan.for_family(f).num_envs,
+            "rollout_len": plan.for_family(f).rollout_len,
             "ppo": dataclasses.asdict(plan.for_family(f).ppo),
         }
         for f in sorted(set(families))
@@ -1312,8 +1343,12 @@ def _check_state(
         for name in (STATE_FILE, CALIBRATION_FILE, "results.jsonl", PILOT_RESULTS_FILE)
     ):
         return f"{state} holds sweep state but no {META_FILE}; refusing to guess what it is"
-    if (state / STATE_FILE).exists() and not (state / CALIBRATION_FILE).exists():
-        return f"{state / STATE_FILE} exists but {CALIBRATION_FILE} is missing: arm ids cannot be rebuilt"
+    for name in (STATE_FILE, PILOT_RESULTS_FILE):
+        if (state / name).exists() and not (state / CALIBRATION_FILE).exists():
+            return (
+                f"{state / name} exists but {CALIBRATION_FILE} is missing: arm ids cannot "
+                "be rebuilt; restore it, or use another SWEEP_STATE_DIR"
+            )
     if not path.exists():
         path.write_text(
             json.dumps({**meta, "repo_ref": repo_ref}) + "\n", encoding="utf-8"
@@ -1578,9 +1613,10 @@ def _calibrated_plan(
     probe_families: Sequence[str] | None,
     resuming: bool,
     plan_of: Callable[[CalibrationRecord, CalibrationSettings], Plan],
-) -> tuple[CalibrationRecord, Plan] | None:
-    """Calibrate (or load the saved calibration when `resuming`) and plan; None (logged) when
-    calibration gave nothing to plan from."""
+) -> tuple[CalibrationRecord, Plan] | int:
+    """Calibrate (or load the saved calibration when `resuming`) and plan; else the exit code
+    (logged): `EXIT_GATE` when calibration did not measure the gate's env counts,
+    `EXIT_NOTHING_TO_SPEND` when it gave nothing to plan from."""
     settings, guard = ctx.settings, ctx.guard
     calib_path = settings.state_dir / CALIBRATION_FILE
     prior_calib = (
@@ -1603,9 +1639,11 @@ def _calibrated_plan(
                 probe_families=probe_families,
             )
         plan = plan_of(record, calib_settings)
+    except UnmeasuredSettingsError as e:
+        return _refuse_gate([str(e)])
     except CalibrationError:
         _log.exception("calibration gave nothing to size the sweep from")
-        return None
+        return EXIT_NOTHING_TO_SPEND
     ctx.sink.log(
         guard.elapsed_s(),
         {"calibration_usd": record.spent_usd, "spent_usd": guard.spent()},
@@ -1678,6 +1716,9 @@ class _Gate:
     tasks: tuple[str, ...]  # the sparse tasks admitted
     allowed_variants: tuple[GroupKey, ...]  # the task variants admitted, in label order
     groups: tuple[GroupKey, ...]  # every group judged, for messages
+    # family -> (num_envs, lr) the sweep adopts from the record (ruling D2-A)
+    fixed: Mapping[str, tuple[int, float]]
+    spec_path: Path  # SWEEP_LEARNABILITY_SPEC, for messages
 
 
 def _record_sha256(record: GateRecord) -> str:
@@ -1685,12 +1726,14 @@ def _record_sha256(record: GateRecord) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
-def _read_gate(settings: Settings, plan: Plan) -> tuple[_Gate | None, list[str]]:
-    """The gate a full sweep runs under, or the problems that stop it (spec 9.2): a missing or
+def _read_gate(settings: Settings) -> tuple[_Gate | None, list[str]]:
+    """The gate a full sweep runs under, or the problems that stop it (spec 9.2), all checked
+    before calibration, so a bad gate costs nothing (fix round 1, M-d): a missing or
     unreadable file (the loader refuses another format or other thresholds), a record from
     another spec than `SWEEP_LEARNABILITY_SPEC` as it loads now (name, `spec_sha256`,
-    budget), settings other than `plan`'s, or a sparse task without a verdict. A task variant
-    without a verdict is not a problem: it is not expanded."""
+    budget), settings this sweep cannot run (`gate_settings_problems`, ruling D2-A), a sparse
+    task without a verdict, or no sparse task admitted. A task variant without a verdict is
+    not a problem: it is not expanded. Every message says how to fix it."""
     path, spec_path = settings.learnability_file, settings.learnability_spec
     if not path.exists():
         missing = (
@@ -1710,9 +1753,12 @@ def _read_gate(settings: Settings, plan: Plan) -> tuple[_Gate | None, list[str]]
     try:
         spec = load_pilot_spec(spec_path)
     except (ValueError, OSError) as e:
-        return None, [
-            f"the learnability spec {spec_path} (SWEEP_LEARNABILITY_SPEC) cannot be read: {e}"
-        ]
+        unreadable = (
+            f"the learnability spec {spec_path} (SWEEP_LEARNABILITY_SPEC) cannot be read: "
+            f"{e}. Fix the file, or point SWEEP_LEARNABILITY_SPEC at the spec the gate was "
+            "made from"
+        )
+        return None, [unreadable]
     judged = {v.group for v in record.verdicts}
     groups = tuple(
         [(t, ()) for t in SPARSE_TASKS]
@@ -1729,13 +1775,25 @@ def _read_gate(settings: Settings, plan: Plan) -> tuple[_Gate | None, list[str]]
     if record.budget_steps != spec.budget_steps:
         problems.append(
             f"stale gate file {path}: measured at budget_steps {record.budget_steps}, but "
-            f"{spec_path} runs {spec.budget_steps}; tasks {tasks}"
+            f"{spec_path} runs {spec.budget_steps}; rerun the pilot ({PILOT_COMMAND}). "
+            f"Tasks {tasks}"
         )
-    families = {family_of(t) for t, _ in groups}
-    admitted, found = check_gate(
-        record, groups=groups, r0_steps=None, settings=gate_settings(plan, families)
-    )
+    admitted, found = check_gate(record, groups=groups, rung1_steps=None, settings=None)
     problems += found
+    problems += [
+        f"{p}. Pilot: {PILOT_COMMAND}"
+        for p in gate_settings_problems(
+            record,
+            groups=groups,
+            rollout_len=settings.rollout_len,
+            num_envs_grid=settings.num_envs_grid,
+        )
+    ]
+    if not problems and not any(not kw for _, kw in admitted):
+        problems.append(
+            "the gate admits no sparse task: nothing to sweep. Redesign or replace the "
+            "failed tasks, then rerun the pilot"
+        )
     if problems:
         return None, problems
     for v in record.verdicts:
@@ -1748,6 +1806,12 @@ def _read_gate(settings: Settings, plan: Plan) -> tuple[_Gate | None, list[str]]
         tasks=tuple(sorted(t for t, kw in admitted if not kw)),
         allowed_variants=tuple(g for g in admitted if g in variants),
         groups=groups,
+        fixed={
+            f: (row["num_envs"], row["ppo"]["lr"])
+            for f, row in record.settings.items()
+            if f in {family_of(t) for t, _ in groups}
+        },
+        spec_path=spec_path,
     ), []
 
 
@@ -1787,11 +1851,18 @@ def _run_sweep(ctx: _Context, *, arms: list[Arm]) -> int:
     state = settings.state_dir
     resuming = (state / STATE_FILE).exists()
     arms_per_family = Counter(family_of(a.task) for a in arms)
+    gate: _Gate | None = None
+    if not settings.smoke:
+        # Before calibration: a bad gate costs nothing (M-d).
+        gate, problems = _read_gate(settings)
+        if gate is None:
+            return _refuse_gate(problems)
+    fixed = None if gate is None else gate.fixed
 
     def plan_of(record: CalibrationRecord, calib: CalibrationSettings) -> Plan:
         if settings.smoke:
             return choose_plan(record, arms_per_family=arms_per_family, settings=calib)
-        return sweep_plan(record, settings, device=device)
+        return sweep_plan(record, settings, device=device, fixed=fixed)
 
     planned = _calibrated_plan(
         ctx,
@@ -1800,14 +1871,9 @@ def _run_sweep(ctx: _Context, *, arms: list[Arm]) -> int:
         resuming=resuming,
         plan_of=plan_of,
     )
-    if planned is None:
-        return EXIT_NOTHING_TO_SPEND
+    if isinstance(planned, int):
+        return planned
     record, plan = planned
-    gate: _Gate | None = None
-    if not settings.smoke:
-        gate, problems = _read_gate(settings, plan)
-        if gate is None:
-            return _refuse_gate(problems)
 
     projection: dict[str, float | str] = {}
     if settings.smoke:
@@ -1847,15 +1913,10 @@ def _run_sweep(ctx: _Context, *, arms: list[Arm]) -> int:
                 saved_seed,
             )
             return EXIT_SETTINGS
-        if gate is not None:
-            budget = gate_budget_problem(
-                gate.record, r0_steps=scheduler.rung_budgets[0], groups=gate.groups
-            )
-            problems = _gate_on_resume(gate, scheduler.config) + (
-                [] if budget is None else [budget]
-            )
-            if problems:
-                return _refuse_gate(problems)
+        # No budget check here: the saved gate_sha256 equals this gate's, so its budget_steps
+        # is the one checked against these saved rungs when the sweep started.
+        if gate is not None and (problems := _gate_on_resume(gate, scheduler.config)):
+            return _refuse_gate(problems)
         _log.info(
             "resumed scheduler with rung budgets %s, tie seed %d",
             scheduler.rung_budgets,
@@ -1865,20 +1926,18 @@ def _run_sweep(ctx: _Context, *, arms: list[Arm]) -> int:
         if gate is not None:
             # Spec 9.2, ruling F11(b): only the admitted groups are sized and scheduled.
             arms = arm_space("rung0", tasks=gate.tasks)
-            if not arms:
-                return _refuse_gate(
-                    ["the gate admits no sparse task: nothing to sweep"]
-                )
         variants = None if gate is None else gate.allowed_variants
         rungs = _plan_rungs(settings, arms, plan, guard, variants=variants)
         if rungs is None:
             return EXIT_R0_TOO_SMALL
         if gate is not None:
+            # Owner decision D1: the gate's budget may reach the rung-1 budget (rungs[1]),
+            # not only r0; see learnability.gate_budget_problem.
             budget = gate_budget_problem(
-                gate.record, r0_steps=rungs[0], groups=gate.groups
+                gate.record, rung1_steps=rungs[1], r0_steps=rungs[0], groups=gate.groups
             )
             if budget is not None:
-                return _refuse_gate([budget])
+                return _refuse_gate([f"{budget} (learnability spec: {gate.spec_path})"])
         tie_seed = (
             secrets.randbits(32) if settings.tie_seed is None else settings.tie_seed
         )
@@ -1955,8 +2014,8 @@ def _run_pilot(ctx: _Context, spec: PilotSpec) -> int:
         resuming=(state / PILOT_RESULTS_FILE).exists(),
         plan_of=plan_of,
     )
-    if planned is None:
-        return EXIT_NOTHING_TO_SPEND
+    if isinstance(planned, int):
+        return planned
     record, plan = planned
 
     def make_spec(job: Job) -> RunSpec:

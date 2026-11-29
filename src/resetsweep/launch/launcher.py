@@ -66,11 +66,17 @@ bootstrap then replaces the shell (`exec`) and installs its own.
 Smoke and full runs get different `SWEEP_STATE_DIR`s, because `sweep-run` refuses (exit 4) a
 state dir made by the other mode.
 
-Pilots (spec 9.3): `--pilot PATH` (a pilot spec, relative to the repo, e.g.
-`pilots/learnability.toml`; not with `--smoke`) runs that pilot instead of the sweep. The
-spec is loaded here first, so a bad spec is refused (exit 2) before any request; the pod gets
-`SWEEP_PILOT=PATH` and `SWEEP_STATE_DIR=/workspace/pilot-<spec name>`. Nothing else changes:
-the same cap, ledger, budget check and dry run.
+Pilots (spec 9.3): `--pilot PATH` (a pilot spec, relative to the repo root, which is the
+working directory, e.g. `pilots/learnability.toml`; not with `--smoke`) runs that pilot
+instead of the sweep. PATH must be repo-relative without `..`, be in the commit the pod
+checks out (`git show <ref>:PATH`) with the same content as on disk, and load; otherwise it
+is refused (exit 2) before any RunPod request. The pod gets `SWEEP_PILOT=PATH` and
+`SWEEP_STATE_DIR=/workspace/pilot-<spec name>`. Nothing else changes: the same cap, ledger,
+budget check and dry run.
+
+`--r0-steps N` (a positive integer) passes `SWEEP_R0_STEPS=N` to the pod: rung 0 runs N env
+steps per run and rung 1 3 N, in place of the in-pod sizing. A full sweep refuses a
+learnability gate whose budget exceeds the rung-1 budget (owner decision D1).
 
 Exit codes: 0 launched (or dry run done), 1 bad config, ledger, volume or RunPod API error,
 2 no pod could be created (or no data center fits), a non-https repo URL, a commit the
@@ -219,14 +225,10 @@ def main(
 ) -> int:
     """`sweep-launch`. See the module docstring for the steps and exit codes."""
     args = _parser().parse_args(argv)
-    if args.pilot is not None:
-        try:
-            args.pilot_name = _pilot_name(args.pilot)
-        except (ValueError, OSError) as e:
-            _err(f"sweep-launch: bad --pilot spec: {e}")
-            return 2
-    else:
-        args.pilot_name = None
+    args.pilot_name = None
+    if args.pilot is not None and (bad := _pilot_path_problem(args.pilot)):
+        _err(f"sweep-launch: bad --pilot: {bad}")
+        return 2
     clock = now or (lambda: datetime.now(UTC))
     run_git = git or _git
     try:
@@ -250,6 +252,12 @@ def main(
     except RefNotPushed as e:
         _err(f"sweep-launch: refused: {e}; push your branch first")
         return 2
+    if args.pilot is not None:
+        try:
+            args.pilot_name = _committed_pilot_name(run_git, args.pilot, ref)
+        except (ValueError, OSError, GitError) as e:
+            _err(f"sweep-launch: bad --pilot: {e}")
+            return 2
     client = RunPodClient(
         secrets.runpod_api_key,
         transport=transport,
@@ -378,6 +386,7 @@ def _launch(
         smoke=args.smoke,
         pilot=args.pilot,
         pilot_name=args.pilot_name,
+        r0_steps=args.r0_steps,
         volume_gb=volume.size_gb,
         margin=margin,
     )
@@ -720,6 +729,7 @@ class _PodArgs:
     smoke: bool
     pilot: str | None  # SWEEP_PILOT: the pilot spec's path in the repo, or None
     pilot_name: str | None  # its spec name, which names the pilot's state dir
+    r0_steps: int | None  # SWEEP_R0_STEPS, or None: the pod sizes r0 itself
     volume_gb: int
     margin: float
 
@@ -727,13 +737,39 @@ class _PodArgs:
         return f"_PodArgs(name={self.name!r}, secrets=***)"
 
 
-def _pilot_name(path: str) -> str:
-    """The name of the pilot spec at `path`, which is loaded (and so checked) here, before any
-    request: a bad spec is refused before a pod could bill for it."""
+def _pilot_path_problem(path: str) -> str | None:
+    """Why `path` cannot be a --pilot spec, before anything else runs: the pod finds the spec
+    in its own checkout, so the path must be relative to the repo root, without `..`."""
+    p = Path(path)
+    if p.is_absolute() or ".." in p.parts:
+        return (
+            f"{path} must be a repo-relative path inside the repo, without '..' (e.g. "
+            "pilots/learnability.toml): the pod reads it from its checkout"
+        )
+    return None
+
+
+def _committed_pilot_name(run_git: GitRunner, path: str, ref: str) -> str:
+    """The name of the pilot spec at `path` (relative to the repo root, the working directory),
+    which must be in commit `ref` (the one the pod checks out) with the same content as on
+    disk, and load (so a bad spec is refused before any request; ValueError/GitError)."""
     from resetsweep.sweep.pilot import (
         load_pilot_spec,
     )  # heavy (tasks, torch): only for --pilot
 
+    try:
+        committed = run_git("show", f"{ref}:{path}")
+    except GitError as e:
+        raise GitError(
+            f"{path} is not in commit {ref}, which the pod checks out ({e}); commit and push "
+            "it, or pass --ref"
+        ) from e
+    local = Path(path).read_text(encoding="utf-8")
+    if committed.strip() != local.strip():
+        raise ValueError(
+            f"{path} differs from the version in commit {ref}, which the pod would run; "
+            "commit and push the change"
+        )
     return load_pilot_spec(Path(path)).name
 
 
@@ -766,6 +802,8 @@ def _pod_body(
         env["SWEEP_SMOKE"] = "1"
     if a.pilot is not None:
         env["SWEEP_PILOT"] = a.pilot
+    if a.r0_steps is not None:
+        env["SWEEP_R0_STEPS"] = str(a.r0_steps)
     if "RUNPOD_API_KEY" in env:
         raise AssertionError(
             "RUNPOD_API_KEY is RunPod's own pod variable; send ours as " + POD_KEY_ENV
@@ -1032,6 +1070,12 @@ def _git(*args: str) -> str:
     return out
 
 
+def _positive_int(text: str) -> int:
+    if not (text.isascii() and text.isdigit()) or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {text!r}")
+    return int(text)
+
+
 def _cap(text: str) -> float:
     try:
         value = float(text)
@@ -1097,6 +1141,14 @@ def _parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="print the request bodies, create nothing",
+    )
+    p.add_argument(
+        "--r0-steps",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="rung-0 env steps per run (SWEEP_R0_STEPS), overriding the in-pod sizing; "
+        "rung 1 runs 3 N. A full sweep refuses a learnability gate measured past rung 1",
     )
     mode = p.add_mutually_exclusive_group()
     mode.add_argument(

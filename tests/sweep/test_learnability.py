@@ -15,6 +15,7 @@ from resetsweep.sweep.learnability import (
     GATE_MIN_SUCCESS,
     GateRecord,
     check_gate,
+    gate_settings_problems,
     gate_verdict,
 )
 from resetsweep.train import RunResult
@@ -350,8 +351,16 @@ def test_per_arm_numbers_carry_seed_counts(make_result: MakeResult) -> None:
 # --- the gate file ----------------------------------------------------------------------------
 
 SETTINGS: dict[str, dict[str, Any]] = {
-    "maze_dense": {"num_envs": 4096, "ppo": {"lr": 0.001, "target_kl": None}},
-    "pendulum_dense": {"num_envs": 2048, "ppo": {"lr": 0.0003, "target_kl": 0.01}},
+    "maze_dense": {
+        "num_envs": 4096,
+        "rollout_len": 24,
+        "ppo": {"lr": 0.001, "target_kl": None},
+    },
+    "pendulum_dense": {
+        "num_envs": 2048,
+        "rollout_len": 24,
+        "ppo": {"lr": 0.0003, "target_kl": 0.01},
+    },
 }
 
 
@@ -495,6 +504,7 @@ def test_loader_refuses_a_missing_field(
         (("verdicts", 0, "storm_seed"), "0"),
         (("verdicts", 0, "arms"), {}),
         (("settings", "maze_dense", "num_envs"), 0),
+        (("settings", "maze_dense", "rollout_len"), 0),
         (("settings", "maze_dense", "ppo"), []),
     ],
 )
@@ -538,7 +548,7 @@ def test_check_gate_admits_passes_and_drops_failures(record: GateRecord) -> None
     admitted, problems = check_gate(
         record,
         groups=[("maze", ()), ("maze_trap", ())],
-        r0_steps=record.budget_steps,
+        rung1_steps=record.budget_steps,
         settings=record.settings,
     )
     assert (admitted, problems) == ([("maze", ())], [])
@@ -548,7 +558,10 @@ def test_check_gate_admits_in_label_order(record: GateRecord) -> None:
     groups = [("pendulum_sparse", ()), ("maze", ())]
     for order in (groups, groups[::-1]):
         admitted, _ = check_gate(
-            record, groups=order, r0_steps=record.budget_steps, settings=record.settings
+            record,
+            groups=order,
+            rung1_steps=record.budget_steps,
+            settings=record.settings,
         )
         assert admitted == [("maze", ()), ("pendulum_sparse", ())]
 
@@ -557,7 +570,7 @@ def test_check_gate_reports_a_group_with_no_verdict(record: GateRecord) -> None:
     _, problems = check_gate(
         record,
         groups=[("cartpole_swingup_sparse", ())],
-        r0_steps=record.budget_steps,
+        rung1_steps=record.budget_steps,
         settings=record.settings,
     )
     assert len(problems) == 1 and "cartpole_swingup_sparse" in problems[0]
@@ -567,14 +580,14 @@ def test_check_gate_reports_a_longer_budget_once(record: GateRecord) -> None:
     _, problems = check_gate(
         record,
         groups=[("maze", ()), ("pendulum_sparse", ())],
-        r0_steps=record.budget_steps - 1,
+        rung1_steps=record.budget_steps - 1,
         settings=record.settings,
     )
     assert len(problems) == 1 and "budget" in problems[0] and "stale" in problems[0]
     _, none = check_gate(
         record,
         groups=[("maze", ())],
-        r0_steps=record.budget_steps + 1,
+        rung1_steps=record.budget_steps + 1,
         settings=record.settings,
     )
     assert none == []
@@ -594,7 +607,7 @@ def test_check_gate_names_every_task_of_a_family_whose_settings_differ(
     _, problems = check_gate(
         record,
         groups=[("maze", ()), ("maze_trap", ()), ("pendulum_sparse", ())],
-        r0_steps=record.budget_steps,
+        rung1_steps=record.budget_steps,
         settings=settings,
     )
     assert len(problems) == 1
@@ -615,7 +628,7 @@ def test_check_gate_reports_a_family_the_file_does_not_hold(record: GateRecord) 
             verdicts=record.verdicts,
         ),
         groups=[("pendulum_sparse", ())],
-        r0_steps=record.budget_steps,
+        rung1_steps=record.budget_steps,
         settings=sweep,
     )
     assert len(problems) == 1 and "pendulum_sparse" in problems[0]
@@ -634,5 +647,96 @@ def test_check_gate_reads_variant_groups_by_label(make_result: MakeResult) -> No
         ),
     )
     group = ("maze_trap", (("trap_scale", 0.5),))
-    admitted, problems = check_gate(rec, groups=[group], r0_steps=10, settings=SETTINGS)
+    admitted, problems = check_gate(
+        rec, groups=[group], rung1_steps=10, settings=SETTINGS
+    )
     assert (admitted, problems) == ([group], [])
+
+
+# --- fix round 1: the deterministic settings check (ruling D2-A) -------------------------------
+
+
+def _sweep_settings(num_envs: int = 4096, lr: float = 1e-3) -> dict[str, Any]:
+    from dataclasses import asdict
+
+    from resetsweep.sweep.calibration import ppo_for
+
+    return {
+        "num_envs": num_envs,
+        "rollout_len": 24,
+        "ppo": asdict(ppo_for(lr, num_envs, 24)),
+    }
+
+
+def _with_settings(record: GateRecord, settings: dict[str, Any]) -> GateRecord:
+    return GateRecord(
+        spec_name=record.spec_name,
+        spec_sha256=record.spec_sha256,
+        budget_steps=record.budget_steps,
+        settings=settings,
+        verdicts=record.verdicts,
+    )
+
+
+def _problems(record: GateRecord, **families: dict[str, Any]) -> list[str]:
+    return gate_settings_problems(
+        _with_settings(record, families),
+        groups=[("maze", ()), ("maze_trap", ()), ("pendulum_sparse", ())],
+        rollout_len=24,
+        num_envs_grid=(2048, 4096, 8192),
+    )
+
+
+def test_settings_the_sweep_can_run_have_no_problem(record: GateRecord) -> None:
+    assert (
+        _problems(
+            record,
+            maze_dense=_sweep_settings(4096, 1e-3),
+            pendulum_dense=_sweep_settings(2048, 3e-4),
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("edit", "words"),
+    [
+        (lambda r: r.update(num_envs=3), ["num_envs 3", "SWEEP_NUM_ENVS_GRID"]),
+        (lambda r: r.update(rollout_len=8), ["rollout_len 8", "SWEEP_ROLLOUT_LEN"]),
+        (lambda r: r["ppo"].update(lr=0.5), ["ppo.lr 0.5", "LR_GRID"]),
+        (lambda r: r["ppo"].update(clip=0.3), ["ppo.clip 0.3", "0.2"]),
+        (lambda r: r["ppo"].update(minibatch_size=7), ["ppo.minibatch_size 7"]),
+        (lambda r: r["ppo"].pop("gamma"), ["ppo fields", "gamma"]),
+    ],
+)
+def test_each_settings_field_that_differs_is_named_with_its_family_and_tasks(
+    record: GateRecord, edit: Callable[[dict[str, Any]], object], words: list[str]
+) -> None:
+    maze = _sweep_settings()
+    edit(maze)
+
+    problems = _problems(record, maze_dense=maze, pendulum_dense=_sweep_settings(2048))
+
+    assert len(problems) == 1
+    for w in [*words, "stale", "maze_dense", "maze", "maze_trap", "rerun"]:
+        assert w in problems[0], (w, problems[0])
+    assert "pendulum_sparse" not in problems[0]
+
+
+def test_a_family_without_settings_is_a_problem(record: GateRecord) -> None:
+    problems = _problems(record, maze_dense=_sweep_settings())
+
+    assert len(problems) == 1
+    assert "pendulum_dense" in problems[0] and "pendulum_sparse" in problems[0]
+
+
+def test_check_gate_without_sweep_settings_does_not_compare_them(
+    record: GateRecord,
+) -> None:
+    admitted, problems = check_gate(
+        _with_settings(record, {}),
+        groups=[("maze", ())],
+        rung1_steps=None,
+        settings=None,
+    )
+    assert problems == [] and admitted == [("maze", ())]

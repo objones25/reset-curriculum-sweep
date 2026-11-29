@@ -7,7 +7,8 @@ Fake world (every number here is ours, picked so hand-computed values stay simpl
 - per-job steps/s = min(num_envs, saturate_envs) * 100 / sqrt(n_workers), so the aggregate over
   n concurrent jobs grows like sqrt(n) and stops growing past `saturate_envs`;
 - each job also pays `overhead_s` (spawn, compile, evals);
-- final eval return 100 at lr 3e-4 and 50 at lr 1e-3; kl_stopped 0.6 at lr 1e-3, 0.1 at 3e-4;
+- final eval return 100 at `good_lr` (default 3e-4) and 50 at any other lr; kl_stopped 0.1 at
+  `good_lr` and 0.6 at any other lr, so calibration picks `good_lr`;
 - AUC of a sweep job is a hash of its arm id in [0, 1).
 """
 
@@ -49,6 +50,7 @@ class Submission:
 class FakeWorld:
     clock: FakeClock
     saturate_envs: int = 10**9
+    good_lr: float = 3e-4  # the lr calibration's config batch picks (final return 100)
     overhead_s: float = 2.0
     fails: Callable[[RunSpec], bool] = lambda spec: False
     slowdown: Callable[[RunSpec], float] = lambda spec: (
@@ -93,7 +95,7 @@ class FakeWorld:
     def _write_log(self, spec: RunSpec, n_workers: int, cfg: RunnerConfig) -> None:
         batch = spec.num_envs * spec.rollout_len
         iters = max(1, math.ceil(spec.step_budget / batch))
-        slow_lr = math.isclose(spec.ppo.lr, 1e-3)
+        slow_lr = not math.isclose(spec.ppo.lr, self.good_lr)
         lines = [{"type": "log", "step": 0, "eval/return": 0.0, "eval/success": 0.0}]
         for i in range(iters):
             lines.append(
@@ -210,24 +212,5 @@ def world(clock: FakeClock) -> FakeWorld:
 def pool_factory(world: FakeWorld) -> Callable[[int, str, RunnerConfig], FakePool]:
     def make(n_workers: int, device: str, cfg: RunnerConfig) -> FakePool:
         return FakePool(world, n_workers, device, cfg)
-
-    return make
-
-
-@pytest.fixture(scope="session")
-def fresh_world() -> Callable[
-    [], tuple[FakeClock, Callable[[int, str, RunnerConfig], FakePool]]
-]:
-    """A maker of a new fake world (clock and pool factory) of its own, for module- or
-    session-scoped fixtures, which cannot share a test's `world`."""
-
-    def make() -> tuple[FakeClock, Callable[[int, str, RunnerConfig], FakePool]]:
-        clock = FakeClock(t=1000.0)
-        world = FakeWorld(clock=clock)
-
-        def pools(n_workers: int, device: str, cfg: RunnerConfig) -> FakePool:
-            return FakePool(world, n_workers, device, cfg)
-
-        return clock, pools
 
     return make

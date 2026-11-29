@@ -19,19 +19,24 @@ from resetsweep.ppo.update import START_CONFIG
 from resetsweep.sweep import main as sweep_main
 from resetsweep.sweep.arms import SPARSE_TASKS, arm_space, group_label, variant_groups
 from resetsweep.sweep.budget import BudgetGuard
-from resetsweep.sweep.calibration import CalibrationRecord, FamilyPlan, Plan, family_of
+from resetsweep.sweep.calibration import (
+    CalibrationRecord,
+    FamilyPlan,
+    Plan,
+    chosen_lr,
+    family_of,
+    ppo_for,
+)
 from resetsweep.sweep.learnability import ArmNumbers, GateRecord, GateVerdict
 from resetsweep.sweep.main import (
     BudgetTooSmallError,
     SettingsError,
     SweepLoop,
-    gate_settings,
     load_settings,
     main,
     project_full_ladder,
     size_rungs,
     size_smoke_rung,
-    sweep_plan,
 )
 from resetsweep.sweep.pilot import load_pilot_spec
 from resetsweep.sweep.pool import RunnerConfig
@@ -78,9 +83,21 @@ ALL_SPARSE = frozenset(SPARSE_TASKS)
 VARIANTS = frozenset(group_label(g) for g in variant_groups())
 ALL_GROUPS = ALL_SPARSE | VARIANTS
 GATE_BUDGET = 512  # at or below every r0 these tests run (SWEEP_MIN_R0_STEPS)
-# The per-family settings the fake world's plan runs at: set once per module by
-# `_fake_plan_settings`, read by `_write_gate`.
-_PLAN_SETTINGS: dict[str, Any] = {}
+# The gate's per-family settings (ruling D2-A: the sweep adopts them). N = 256 and lr = 3e-4
+# are in this file's SWEEP_NUM_ENVS_GRID and LR_GRID; rollout_len 8 is SWEEP_ROLLOUT_LEN.
+GATE_NUM_ENVS = 256
+GATE_LR = 3e-4
+ROLLOUT_LEN = 8
+
+
+def _family_settings(
+    num_envs: int = GATE_NUM_ENVS, lr: float = GATE_LR, rollout_len: int = ROLLOUT_LEN
+) -> dict[str, Any]:
+    return {
+        "num_envs": num_envs,
+        "rollout_len": rollout_len,
+        "ppo": dataclasses.asdict(ppo_for(lr, num_envs, rollout_len)),
+    }
 
 
 def _spec_path(tmp_path: Path) -> Path:
@@ -89,7 +106,9 @@ def _spec_path(tmp_path: Path) -> Path:
     return path if path.exists() else _gate_spec(tmp_path)
 
 
-def _gate_spec(tmp_path: Path, *, seeds: str = "[10000]") -> Path:
+def _gate_spec(
+    tmp_path: Path, *, seeds: str = "[10000]", budget_steps: int = GATE_BUDGET
+) -> Path:
     """The tests' `pilots/learnability.toml`: every gated group, a budget below every r0."""
     tables = [f'[[groups]]\ntask = "{t}"' for t in sorted(ALL_SPARSE)]
     for task, kw in variant_groups():
@@ -99,7 +118,7 @@ def _gate_spec(tmp_path: Path, *, seeds: str = "[10000]") -> Path:
     path = tmp_path / "gate" / "learnability.toml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        f'name = "learnability"\nbudget_steps = {GATE_BUDGET}\nseeds = {seeds}\n'
+        f'name = "learnability"\nbudget_steps = {budget_steps}\nseeds = {seeds}\n'
         f"gate = true\n{groups}\n",
         encoding="utf-8",
     )
@@ -142,19 +161,22 @@ def _write_gate(
     passed: frozenset[str] | set[str],
     failed: frozenset[str] | set[str] = frozenset(),
     budget_steps: int = GATE_BUDGET,
-    num_envs: int | None = None,
-    lr: float | None = None,
+    num_envs: int = GATE_NUM_ENVS,
+    lr: float = GATE_LR,
+    rollout_len: int = ROLLOUT_LEN,
+    ppo: dict[str, Any] | None = None,
+    minibatch_size: int | None = None,
     spec_sha256: str | None = None,
     best_success: float = 0.5,
 ) -> Path:
-    """A gate file for the tests' spec, measured at the fake world's plan unless changed."""
-    assert _PLAN_SETTINGS, "the module fixture _fake_plan_settings has not run"
-    settings = json.loads(json.dumps(_PLAN_SETTINGS))
-    for row in settings.values():
-        if num_envs is not None:
-            row["num_envs"] = num_envs
-        if lr is not None:
-            row["ppo"]["lr"] = lr
+    """A gate file for the tests' spec. `ppo` overrides PPO fields after the rest is built."""
+    settings = {}
+    for family in sorted({family_of(t) for t in ALL_SPARSE}):
+        row = _family_settings(num_envs, lr, rollout_len)
+        row["ppo"].update(ppo or {})
+        if minibatch_size is not None:
+            row["ppo"]["minibatch_size"] = minibatch_size
+        settings[family] = row
     verdicts = [
         dataclasses.replace(_verdict(g, passed=True), best_success=best_success)
         for g in sorted(passed)
@@ -170,31 +192,6 @@ def _write_gate(
     path = tmp_path / "gate" / "learnability.json"
     record.save(path)
     return path
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _fake_plan_settings(
-    tmp_path_factory: pytest.TempPathFactory, fresh_world: Any
-) -> None:
-    """Fill `_PLAN_SETTINGS` from the plan a full sweep chooses in a fake world of its own: one
-    run of main to calibrate, then the sweep's own `sweep_plan` and `gate_settings`."""
-    if _PLAN_SETTINGS:
-        return
-    root = tmp_path_factory.mktemp("plan")
-    clock, pools = fresh_world()
-    env = _env(root, SWEEP_LEARNABILITY_FILE=str(root / "no-gate.json"))
-    main(
-        [],
-        environ=env,
-        clock=clock,
-        pool_factory=pools,
-        report_sink_factory=lambda project, group, mode: RecordingSink(),
-        device="cpu",
-    )
-    record = CalibrationRecord.load(root / "sweep" / "calibration.json")
-    plan = sweep_plan(record, load_settings(env), device="cpu")
-    families = {family_of(t) for t in ALL_SPARSE}
-    _PLAN_SETTINGS.update(gate_settings(plan, families))
 
 
 class RecordingSink:
@@ -1835,8 +1832,11 @@ def test_a_failed_group_contributes_no_arms_and_no_budget(
     ("change", "word"),
     [
         ({"budget_steps": 10**12}, "budget_steps"),
-        ({"num_envs": 3}, "num_envs"),
-        ({"lr": 0.5}, "ppo"),
+        ({"num_envs": 3}, "num_envs"),  # not in SWEEP_NUM_ENVS_GRID
+        ({"lr": 0.5}, "ppo.lr"),  # not in LR_GRID
+        ({"rollout_len": 16}, "rollout_len"),  # not SWEEP_ROLLOUT_LEN
+        ({"ppo": {"clip": 0.3}}, "ppo.clip"),  # a constant PPO field
+        ({"minibatch_size": 7}, "ppo.minibatch_size"),  # not minibatch_for(N, T)
         ({"spec_sha256": "ab" * 32}, "spec_sha256"),
     ],
 )
@@ -1856,8 +1856,9 @@ def test_a_stale_gate_file_stops_the_sweep_and_names_the_task(
     errors = _errors(caplog)
     assert code == sweep_main.EXIT_GATE
     assert word in errors and "stale" in errors and "pendulum_sparse" in errors
+    assert "uv run sweep-launch --pilot pilots/learnability.toml" in errors  # the fix
     assert not (tmp_path / "sweep" / "scheduler.json").exists()
-    assert _sweep_jobs(world) == []
+    assert world.submissions == []  # refused before calibration (M-d): it cost nothing
 
 
 def test_a_gate_made_from_another_spec_is_stale(
@@ -1878,21 +1879,38 @@ def test_a_gate_made_from_another_spec_is_stale(
     assert _sweep_jobs(world) == []
 
 
-def test_a_gate_measured_past_the_first_rung_is_stale(
+def test_a_gate_measured_past_the_second_rung_is_stale(
     tmp_path: Path,
     clock: Any,
     pool_factory: Any,
     world: Any,
     caplog: pytest.LogCaptureFixture,
-) -> None:  # spec 9.2: "a longer budget than the sweep's first rung"
-    _write_gate(tmp_path, passed=ALL_GROUPS)
+) -> None:  # owner decision D1: stale only past the rung-1 budget
+    _write_gate(tmp_path, passed=ALL_GROUPS)  # budget_steps 512
 
-    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="511"), clock, pool_factory)
+    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="170"), clock, pool_factory)
 
     errors = _errors(caplog)
     assert code == sweep_main.EXIT_GATE
-    assert "stale" in errors and "first rung (511)" in errors
+    assert "stale" in errors and "rung-1 budget (510 steps per run; r0 170)" in errors
+    # the fix: a longer ladder, or a shorter pilot
+    assert "SWEEP_R0_STEPS" in errors and "--r0-steps" in errors
+    assert "budget_steps" in errors and str(_spec_path(tmp_path)) in errors
     assert _sweep_jobs(world) == []
+
+
+def test_a_gate_measured_at_the_second_rung_budget_starts(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:  # owner decision D1: 24.2M steps is the rung-1 budget of r0 = 8.07M
+    _gate_spec(tmp_path, budget_steps=24_215_187)
+    _write_gate(tmp_path, passed=ALL_GROUPS, budget_steps=24_215_187)
+
+    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="8071729"), clock, pool_factory)
+
+    config = _saved_config(tmp_path)
+    assert code == 0
+    assert config["rung_budgets"][:2] == [8_071_729, 24_215_187]
+    assert _sweep_jobs(world)
 
 
 def test_a_gate_that_does_not_cover_a_task_stops_the_sweep(
@@ -2147,3 +2165,146 @@ def test_a_bad_pilot_spec_is_bad_settings(
 
     assert code == sweep_main.EXIT_SETTINGS
     assert "pilot seed 0" in _errors(caplog)
+
+
+# --- fix round 1: the sweep adopts the gate's settings (ruling D2-A) ---------------------------
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "format", "spec_sha256", "coverage", "settings"]
+)
+def test_a_bad_gate_is_refused_before_calibration(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+) -> None:  # M-d: a bad gate costs nothing
+    gate = tmp_path / "gate" / "learnability.json"
+    if case == "missing":
+        gate = tmp_path / "none.json"
+    elif case == "format":
+        path = _write_gate(tmp_path, passed=ALL_GROUPS)
+        path.write_text(json.dumps({**json.loads(path.read_text()), "format": 2}))
+    elif case == "spec_sha256":
+        _write_gate(tmp_path, passed=ALL_GROUPS, spec_sha256="cd" * 32)
+    elif case == "coverage":
+        _write_gate(tmp_path, passed=ALL_GROUPS - {"maze"})
+    else:
+        _write_gate(tmp_path, passed=ALL_GROUPS, ppo={"epochs": 9})
+
+    code = _run(_env(tmp_path, SWEEP_LEARNABILITY_FILE=str(gate)), clock, pool_factory)
+
+    assert code == sweep_main.EXIT_GATE
+    assert world.submissions == []
+    assert not (tmp_path / "sweep" / "calibration.json").exists()
+    assert _errors(caplog)
+
+
+def test_the_sweep_runs_at_the_gates_settings_on_another_calibration(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:
+    """Ruling D2-A. The pilot's pod and the sweep's pod calibrate differently: here other
+    throughput (saturating at 64 envs, so the sweep alone would choose N = 64) and the other
+    lr winner. The sweep still starts, at the gate's N and lr."""
+    spec = _gate_spec(tmp_path)
+    pilot_state = tmp_path / "pilot"
+    pilot_env = _env(tmp_path, SWEEP_PILOT=str(spec), SWEEP_STATE_DIR=str(pilot_state))
+    assert _run(pilot_env, clock, pool_factory) == 0
+    gate = GateRecord.load(pilot_state / sweep_main.LEARNABILITY_FILE)
+    measured = {(r["num_envs"], r["ppo"]["lr"]) for r in gate.settings.values()}
+    assert measured == {(256, 3e-4)}
+    n_pilot = len(world.submissions)
+    world.saturate_envs, world.good_lr = 64, 1e-3
+
+    code = _run(
+        _env(
+            tmp_path,
+            SWEEP_LEARNABILITY_FILE=str(pilot_state / sweep_main.LEARNABILITY_FILE),
+            SWEEP_R0_STEPS="1000000",
+        ),
+        clock,
+        pool_factory,
+    )
+
+    sweep = [s for s in world.submissions[n_pilot:] if s.job.rung >= 0]
+    own = CalibrationRecord.load(tmp_path / "sweep" / "calibration.json")
+    assert code == 0 and sweep
+    # guard: the sweep's own calibration picked the other lr
+    assert {chosen_lr(own, family_of(t)) for t in ALL_SPARSE} == {1e-3}
+    assert {(s.spec.num_envs, s.spec.ppo.lr) for s in sweep} == {(256, 3e-4)}
+    assert {s.spec.ppo.minibatch_size for s in sweep} == {
+        ppo_for(3e-4, 256, ROLLOUT_LEN).minibatch_size
+    }
+
+
+def test_the_sweep_adopts_a_gate_at_other_valid_settings(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:
+    _write_gate(tmp_path, passed=ALL_GROUPS, num_envs=128, lr=1e-3)
+
+    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="1000000"), clock, pool_factory)
+
+    sweep = _sweep_jobs(world)
+    assert code == 0 and sweep
+    assert {(s.spec.num_envs, s.spec.ppo.lr) for s in sweep} == {(128, 1e-3)}
+
+
+def test_a_gate_env_count_this_calibration_did_not_measure_is_refused(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _write_gate(tmp_path, passed=ALL_GROUPS, num_envs=128)
+    world.fails = lambda spec: (
+        spec.num_envs == 128
+    )  # every N = 128 throughput batch fails
+
+    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="10000000"), clock, pool_factory)
+
+    errors = _errors(caplog)
+    assert code == sweep_main.EXIT_GATE
+    assert "num_envs 128" in errors and "no throughput measurement" in errors
+    assert _sweep_jobs(world) == []
+
+
+def test_a_gate_that_admits_no_sparse_task_is_refused(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:  # M-e
+    _write_gate(tmp_path, passed=VARIANTS, failed=ALL_SPARSE)
+
+    code = _run(_gate_env(tmp_path, SWEEP_R0_STEPS="10000000"), clock, pool_factory)
+
+    errors = _errors(caplog)
+    assert code == sweep_main.EXIT_GATE
+    assert "admits no sparse task" in errors and "rerun" in errors
+    assert _sweep_jobs(world) == []
+    assert not (tmp_path / "sweep" / "scheduler.json").exists()
+
+
+def test_a_pilot_resume_without_its_calibration_is_refused(
+    tmp_path: Path, clock: Any, pool_factory: Any, caplog: pytest.LogCaptureFixture
+) -> None:  # M-g
+    spec = _write_spec(
+        tmp_path,
+        groups=["pendulum_dense"],
+        seeds=[10000],
+        gate=False,
+        budget_steps=1000,
+    )
+    env = _env(tmp_path, SWEEP_PILOT=str(spec))
+    assert _run(env, clock, pool_factory) == 0
+    (tmp_path / "sweep" / "calibration.json").unlink()
+
+    code = _run(env, clock, pool_factory)
+
+    errors = _errors(caplog)
+    assert code == sweep_main.EXIT_STATE
+    assert "calibration.json is missing" in errors and "SWEEP_STATE_DIR" in errors

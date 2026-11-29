@@ -46,7 +46,11 @@ method's measured slowdown against uniform, else `UNPROBED_FACTOR` (3); uniform 
 aggregate steps/s is within 10% of that family's best at that worker count (smaller N means
 more PPO updates per env step); the worker count minimises the rung-0 pod time
 ``sum_f arms_f / steps_per_s_f``. Families without measurements (e.g. `claw`, or after the cap)
-get a conservative fallback: the slowest measured steps/s and the largest overhead.
+get a conservative fallback: the slowest measured steps/s and the largest overhead. With
+`fixed` (a full sweep passes the learnability gate's per-family (num_envs, lr), ruling D2-A)
+those families run at the given env count and lr, and calibration gives them only the
+throughput at that env count, the worker count and the overhead; when no worker count has a
+throughput measurement at every fixed env count, `UnmeasuredSettingsError`.
 """
 
 import json
@@ -626,27 +630,81 @@ def _overhead(record: CalibrationRecord, family: str) -> float | None:
     return statistics.median(vals) if vals else None
 
 
+class UnmeasuredSettingsError(CalibrationError):
+    """Calibration has no throughput measurement at the env counts a caller fixed."""
+
+
+def _fixed_pick(
+    grid: Mapping[tuple[int, int], float | None], n_envs: int, n: int
+) -> tuple[int, float] | None:
+    sps = grid.get((n_envs, n))
+    return None if sps is None else (n_envs, sps)
+
+
 def choose_plan(
     record: CalibrationRecord,
     *,
     arms_per_family: Mapping[str, int],
     settings: CalibrationSettings,
+    fixed: Mapping[str, tuple[int, float]] | None = None,
 ) -> Plan:
-    """The sweep plan from calibration; see the module docstring."""
-    grids = {f: record.throughput(f) for f in arms_per_family}
-    measured = [f for f, g in grids.items() if any(v is not None for v in g.values())]
-    if not measured:
+    """The sweep plan from calibration; see the module docstring. `fixed` maps a family to the
+    (num_envs, lr) it must run at (ruling D2-A: the learnability gate's); for those families
+    calibration gives only the throughput at that env count, the worker count and the
+    overhead. `UnmeasuredSettingsError` when no worker count has a throughput measurement at
+    every fixed family's env count."""
+    fixed = {} if fixed is None else dict(fixed)
+    # In arms_per_family's order, then the other fixed families: the fallback lr below takes
+    # the first of equally common lrs, so the order must not change for fixed=None.
+    order = [*arms_per_family, *(f for f in fixed if f not in arms_per_family)]
+    grids = {f: record.throughput(f) for f in order}
+    weights = {f: arms_per_family.get(f, 1) for f in grids}
+    measured = [
+        f
+        for f, g in grids.items()
+        if f not in fixed and any(v is not None for v in g.values())
+    ]
+    if not measured and not fixed:
         raise CalibrationError(
             "no usable steps/s measurement for any family; raise the calibration cap or check "
             "the calibration jobs' errors in calibration.json"
         )
+    if fixed and not any(
+        all(_fixed_pick(grids[f], fixed[f][0], n) for f in fixed)
+        for n in settings.workers_grid
+    ):
+        missing = {
+            f: [
+                n
+                for n in sorted(settings.workers_grid)
+                if grids[f].get((ne, n)) is None
+            ]
+            for f, (ne, _) in sorted(fixed.items())
+        }
+        raise UnmeasuredSettingsError(
+            "no worker count has a throughput measurement at the gate's env count for every "
+            "family: "
+            + "; ".join(
+                f"{f} num_envs {fixed[f][0]}: no throughput measurement at n_workers {ns}"
+                for f, ns in missing.items()
+                if ns
+            )
+            + ". Check those throughput batches' errors in calibration.json, raise the "
+            "calibration cap, or rerun the pilot at env counts this pod can run"
+        )
     best: tuple[float, int, dict[str, tuple[int, float]]] | None = None
     for n in sorted(settings.workers_grid):
-        picks = {f: _pick_envs(grids[f], n) for f in measured}
+        picks = {
+            f: _fixed_pick(grids[f], fixed[f][0], n)
+            if f in fixed
+            else _pick_envs(grids[f], n)
+            for f in grids
+            if f in fixed or f in measured
+        }
         if any(p is None for p in picks.values()):
             continue
         chosen = {f: p for f, p in picks.items() if p is not None}
-        cost = sum(arms_per_family[f] / sps for f, (_, sps) in chosen.items())
+        cost = sum(weights[f] / sps for f, (_, sps) in chosen.items())
         if best is None or cost < best[0]:
             best = (cost, n, chosen)
     if best is None:
@@ -655,12 +713,12 @@ def choose_plan(
             f"measured family {measured}"
         )
     _, n_workers, chosen = best
-    overheads = [o for f in measured if (o := _overhead(record, f)) is not None]
+    overheads = [o for f in chosen if (o := _overhead(record, f)) is not None]
     max_overhead = max(overheads, default=0.0)
     families: dict[str, FamilyPlan] = {}
     lrs: list[float] = []
     for f, (n_envs, sps) in chosen.items():
-        lr = chosen_lr(record, f) or START_CONFIG.lr
+        lr = fixed[f][1] if f in fixed else chosen_lr(record, f) or START_CONFIG.lr
         lrs.append(lr)
         overhead = _overhead(record, f)
         families[f] = FamilyPlan(
