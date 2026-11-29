@@ -5,10 +5,10 @@ Pure functions over `RunRecord`s and plain rows; no I/O. Rules (design spec sect
 
 - Only ``kind == "sweep"`` runs count. Rounds are never mixed: every number comes from the runs
   of one arm at one round (one step budget).
-- The final-round leaderboard follows `sweep.report.build_report` in membership, the common
-  seed count k, the order and the normalisation, so `cross_check` can compare the two. A
-  group with no ranked `uniform` is anchorless here and unscaled in the report: neither
-  normalises it.
+- `cross_check` compares the leaderboards with the sweep's format-2 `report.json`
+  (`sweep.report.build_report`, spec 8.2): each report group at its own rung, arm by arm on
+  `arm_id`. A group with no ranked `uniform` is anchorless here and unscaled in the report:
+  neither normalises it.
 - Rounds 0 and 1 are descriptive: every arm with an ok seed is listed whatever its status,
   scored on its own ok seeds, and compared with `uniform` pairwise (see `leaderboards`).
 - Verdicts: an exact two-sided permutation test on the difference of means of the arm's and
@@ -39,6 +39,7 @@ from resetsweep.results.inference import (
 from resetsweep.results.records import RunRecord
 from resetsweep.sweep.arms import group_label
 from resetsweep.sweep.duplicates import RunKey, duplicate_classes
+from resetsweep.sweep.report import REPORT_FORMAT
 from resetsweep.sweep.scheduler import ANCHOR_METHOD, LIVE_STATUSES
 from resetsweep.sweep.stats import bootstrap_ci, iqm, normalise
 
@@ -49,21 +50,11 @@ BH_Q: Final = 0.10
 # A comparison is tested only with at least this many seeds per side: 2 against 2 has a
 # smallest exact p of 2/6, which can never be rejected at q = 0.10.
 MIN_SEEDS_VERDICT: Final = 3
+# Absolute: both sides compute the same IQM and normalisation in float64.
 CROSS_CHECK_TOLERANCE: Final = 1e-12
-class UnsupportedReportFormatError(ValueError):
-    """A sweep report.json of a `report_format` this analysis cannot read."""
-
-
-def require_report_format_1(report: Mapping[str, Any]) -> None:
-    """The cross-check reads the format-1 report (`rank_rung`, `common_seeds`); a report
-    without `report_format` is format 1. Raises UnsupportedReportFormatError for any other,
-    such as the format-2 report of spec 8.1, until task 25 moves the cross-check onto it."""
-    fmt = report.get("report_format", 1)
-    if fmt != 1:
-        raise UnsupportedReportFormatError(
-            f"report format {fmt} is not yet supported by sweep-results; see Task 25"
-        )
-
+NOT_COMPARABLE_OLD_REPORT: Final = (
+    "not comparable: the report has no seed_policy (written before 2026-11-28)"
+)
 
 # The leaderboard's common-seed floor: a group with fewer common ok seeds is flagged. Kept here
 # since the sweep's report (spec 8.1, task 9) has no common seed count; task 26 replaces it.
@@ -179,6 +170,9 @@ def _arm_round_row(
     state: tuple[str, int] | None,
 ) -> Row:
     ordered, set_aside = _one_run_per_seed(label, round, runs)
+    arm_ids = sorted({str(r.arm_id) for _, r in ordered})
+    if len(arm_ids) != 1:
+        raise ValueError(f"arm {label} round {round} has runs under arm ids {arm_ids}")
     seeds = [seed for seed, _ in ordered]
     first = ordered[0][1]
     ok = [(seed, r) for seed, r in ordered if r.status == "ok"]
@@ -202,6 +196,7 @@ def _arm_round_row(
         "group": _required(first.group_label, first, "group_label"),
         "config": _required(first.config_label, first, "config_label"),
         "arm": label,
+        "arm_id": first.arm_id,
         "method": _required(first.method, first, "method"),
         "score": first.score,
         "method_kw": first.method_kw,
@@ -376,6 +371,7 @@ def _entry(
     return {
         "group": group,
         "arm": m["arm"],
+        "arm_id": m["arm_id"],
         "config": m["config"],
         "method": m["method"],
         "score": m["score"],
@@ -536,86 +532,238 @@ def leaderboards(
 
 
 def _differs(ours: float | None, theirs: float | None) -> bool:
+    """None matches only None, NaN only NaN, an infinity only itself; finite values match
+    within `CROSS_CHECK_TOLERANCE`."""
     if ours is None or theirs is None:
         return ours is not theirs
-    if not (math.isfinite(ours) and math.isfinite(theirs)):
-        return True  # NaN compares False with everything; never a match
+    if math.isnan(ours) or math.isnan(theirs):
+        return not (math.isnan(ours) and math.isnan(theirs))
+    if math.isinf(ours) or math.isinf(theirs):
+        return ours != theirs
     return abs(ours - theirs) > CROSS_CHECK_TOLERANCE
 
 
-def _check_group(
-    label: str, ours: Sequence[Mapping[str, Any]], theirs: Mapping[str, Any]
+def _by_arm_id(
+    rows: Sequence[Mapping[str, Any]], *, side: str, group: str, label_key: str
+) -> dict[str, Mapping[str, Any]]:
+    """`rows` by `arm_id`, unique within a group at one round. Raises ValueError for a row
+    without one and for an id on two rows: either would leave an arm unmatched."""
+    out: dict[str, Mapping[str, Any]] = {}
+    for row in rows:
+        arm_id = row["arm_id"]
+        if arm_id is None:
+            raise ValueError(
+                f"group {group}: the {side} row {row[label_key]} has no arm_id"
+            )
+        if arm_id in out:
+            raise ValueError(
+                f"group {group}: arm_id {arm_id} is on two {side} rows: "
+                f"{out[arm_id][label_key]} and {row[label_key]}"
+            )
+        out[arm_id] = row
+    return out
+
+
+def _why_absent(arm: Mapping[str, Any], *, live_only: bool) -> str | None:
+    """Why the leaderboard has no row for this report row by construction (`_members`), or
+    None when it must have one."""
+    if arm["seeds_ok"] == 0:
+        return "it has no ok seed"
+    if live_only and arm["status"] not in LIVE_STATUSES:
+        return f"its status is {arm['status']}"
+    return None
+
+
+def _compare_arm(
+    name: str, row: Mapping[str, Any], arm: Mapping[str, Any], *, values: bool
 ) -> list[str]:
+    """One arm on both sides: `seeds_ok`, and with `values` its IQM, and its normalised
+    score where the report ranks it (an unranked report row must have none).
+
+    Known gap until task 26: at round 2 the leaderboard scores every member on the group's
+    common k ok seeds while the report uses each arm's own ok seeds, so in a group with an
+    arm short of seeds there, `iqm_auc` differs on every arm."""
     problems: list[str] = []
-    our_arms = [r["arm"] for r in ours]
-    their_arms = [a["label"] for a in theirs["arms"]]
-    if set(our_arms) != set(their_arms):
+    if row["seeds_ok"] != arm["seeds_ok"]:
         problems.append(
-            f"group {label}: arm set differs: only in the leaderboard "
-            f"{sorted(set(our_arms) - set(their_arms))}, only in the report "
-            f"{sorted(set(their_arms) - set(our_arms))}"
+            f"{name}: seeds_ok differs: leaderboard {row['seeds_ok']}, "
+            f"report {arm['seeds_ok']}"
         )
-    elif our_arms != their_arms:
+    if not values:
+        return problems
+    keys = [("iqm_k", "iqm_auc")]
+    if arm["rank"] is not None:
+        keys.append(("normalised", "normalised"))
+    elif arm["normalised"] is not None:
         problems.append(
-            f"group {label}: order differs: leaderboard {our_arms}, report {their_arms}"
+            f"{name}: the report has no rank but normalised {arm['normalised']!r}"
         )
-    if ours[0]["k"] != theirs["common_seeds"]:
-        problems.append(
-            f"group {label}: common_seeds differs: leaderboard k {ours[0]['k']}, "
-            f"report {theirs['common_seeds']}"
-        )
-    by_arm = {r["arm"]: r for r in ours}
-    for arm in theirs["arms"]:
-        row = by_arm.get(arm["label"])
-        if row is None:
-            continue
-        for ours_key, theirs_key in (
-            ("iqm_k", "iqm_auc"),
-            ("normalised", "normalised"),
-        ):
-            if _differs(row[ours_key], arm[theirs_key]):
+    for ours_key, theirs_key in keys:
+        if _differs(row[ours_key], arm[theirs_key]):
+            problems.append(
+                f"{name}: {theirs_key} differs: leaderboard {row[ours_key]!r}, "
+                f"report {arm[theirs_key]!r}"
+            )
+    return problems
+
+
+def _tie_blocks(ids: Sequence[str], key: Mapping[str, Any]) -> list[frozenset[str]]:
+    """`ids` in their order, cut into runs of equal `key`: the tied arms, whose order within a
+    run is by label, and the two sides label settings differently (W1 section 4)."""
+    blocks: list[list[str]] = []
+    for i, arm_id in enumerate(ids):
+        if i > 0 and key[arm_id] == key[ids[i - 1]]:
+            blocks[-1].append(arm_id)
+        else:
+            blocks.append([arm_id])
+    return [frozenset(b) for b in blocks]
+
+
+def _check_order(
+    group: str,
+    ours: Sequence[Mapping[str, Any]],
+    report_arms: Sequence[Mapping[str, Any]],
+    board: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    """The report's ranked arms in rank order against the same arms in leaderboard order, as
+    tie blocks: the report's by equal rank, the leaderboard's by equal `iqm_k`. Arms on one
+    side only are already problems, so they are left out of both sequences.
+
+    The same task-26 gap as `_compare_arm`: a short arm at round 2 can reorder the
+    leaderboard."""
+    ranked = [a for a in report_arms if a["rank"] is not None and a["arm_id"] in board]
+    ids = {a["arm_id"] for a in ranked}
+    theirs = _tie_blocks(
+        [a["arm_id"] for a in ranked], {a["arm_id"]: a["rank"] for a in ranked}
+    )
+    order = [r["arm_id"] for r in ours if r["arm_id"] in ids]
+    mine = _tie_blocks(order, {i: board[i]["iqm_k"] for i in order})
+    if mine == theirs:
+        return []
+    labels = {a["arm_id"]: a["label"] for a in ranked}
+
+    def shown(blocks: list[frozenset[str]]) -> list[list[str]]:
+        return [sorted(f"{labels[i]} ({i})" for i in b) for b in blocks]
+
+    return [
+        f"group {group}: order differs: leaderboard {shown(mine)}, report {shown(theirs)}"
+    ]
+
+
+def _check_group(
+    group: str,
+    ours: Sequence[Mapping[str, Any]],
+    theirs: Mapping[str, Any],
+    *,
+    live_only: bool,
+    error: str | None,
+) -> list[str]:
+    report_rows = _by_arm_id(
+        theirs["arms"], side="report", group=group, label_key="label"
+    )
+    board = _by_arm_id(ours, side="leaderboard", group=group, label_key="arm")
+    problems: list[str] = []
+    for arm_id, arm in report_rows.items():
+        name = f"group {group} arm {arm['label']} ({arm_id})"
+        row = board.get(arm_id)
+        why_absent = _why_absent(arm, live_only=live_only)
+        if why_absent is not None:
+            if row is not None:
                 problems.append(
-                    f"group {label} arm {arm['label']}: {theirs_key} differs: "
-                    f"leaderboard {row[ours_key]!r}, report {arm[theirs_key]!r}"
+                    f"{name}: should have no leaderboard row ({why_absent}), but has one"
                 )
+        elif row is None:
+            problems.append(f"{name}: only in the report")
+        else:
+            problems.extend(_compare_arm(name, row, arm, values=error is None))
+    problems.extend(
+        f"group {group} arm {row['arm']} ({arm_id}): only in the leaderboard"
+        for arm_id, row in board.items()
+        if arm_id not in report_rows
+    )
+    if error is None and theirs["state"] == "complete" and theirs["ranked"]:
+        problems.extend(_check_order(group, ours, theirs["arms"], board))
     return problems
 
 
 def cross_check(
     leaderboard_rows: Sequence[Mapping[str, Any]], report: Mapping[str, Any]
 ) -> list[str]:
-    """Mismatches between one round's leaderboard and the sweep's `report.json`
-    (`report.build_report`): the round, the groups, and per group the arm set, the order, the
-    common seed count, and each arm's `iqm_auc` and `normalised` to 1e-12 (a NaN or infinite
-    value on either side is a mismatch). Empty = match. Raises UnsupportedReportFormatError
-    for a report of another format than 1 (`require_report_format_1`).
-    Only the final-round leaderboard follows the report's membership and k; a round-0 or
-    round-1 leaderboard matches a report ranked there only when every arm with results at
-    that round is live and has the same number of ok seeds."""
-    require_report_format_1(report)
-    rounds = sorted({r["round"] for r in leaderboard_rows})
-    if rounds != [report["rank_rung"]]:
-        rung = report["rank_rung"]
+    """Mismatches between the leaderboards and the sweep's format-2 `report.json`
+    (`sweep.report.build_report`, spec 8.2). Empty = match.
+
+    `leaderboard_rows` may hold several rounds: each report group is compared with its rows
+    at the group's `rung`, arm by arm on `arm_id` (labels are not compared: the report
+    writes settings in declared order, the records sorted by key). Every arm on either side
+    is either compared or a problem:
+
+    - A report row the leaderboard cannot have by construction must have no row there: one
+      with no ok seed, and at the final round with authoritative statuses one that is not
+      live. Every other report row without a leaderboard row, and every leaderboard row
+      without a report row, is a problem, as is a leaderboard group the report lacks.
+    - Per arm: `seeds_ok`, `iqm_auc` (the leaderboard's `iqm_k`), and `normalised` where
+      the report ranks the arm; an unranked report row must have no normalised score.
+      Values match within `CROSS_CHECK_TOLERANCE`, NaN only NaN.
+    - The order, in a complete, ranked group only, as tie blocks (`_check_order`).
+    - A report with an `error` ranks nothing: only the arm ids and `seeds_ok` are compared,
+      and a first problem line says so, so such a report never reads as a match.
+
+    A report without `seed_policy` (format 1, before 2026-11-28), of another format, or with
+    another final rung is answered with one "not comparable" line. Raises ValueError for a
+    row without an `arm_id`, an `arm_id` on two rows of one side in a group, a group listed
+    twice in the report, and leaderboard rows whose statuses mix sources."""
+    if "seed_policy" not in report:
+        return [NOT_COMPARABLE_OLD_REPORT]
+    fmt = report["report_format"]
+    if fmt != REPORT_FORMAT:
         return [
-            f"leaderboard rounds {rounds} differ from the report's rank_rung {rung}"
+            (
+                f"not comparable: the report is format {fmt}, this analysis reads "
+                f"format {REPORT_FORMAT}"
+            )
         ]
-    ours: dict[str, list[Mapping[str, Any]]] = {}
-    for row in leaderboard_rows:
-        ours.setdefault(row["group"], []).append(row)
+    if report["final_rung"] != FINAL_ROUND:
+        return [
+            (
+                f"not comparable: the report's final rung is {report['final_rung']}, "
+                f"the analysis's final round is {FINAL_ROUND}"
+            )
+        ]
+    sources = {r["statuses"] for r in leaderboard_rows}
+    if len(sources) > 1:
+        raise ValueError(f"leaderboard rows mix statuses {sorted(sources)}")
+    authoritative = sources == {"authoritative"}
+    error = report["error"]
     problems: list[str] = []
+    if error is not None:
+        problems.append(
+            "the report has an error, so only arm ids and seeds_ok were compared (no "
+            f"order, rank, iqm_auc or normalised): {error}"
+        )
+    by_group: dict[str, list[Mapping[str, Any]]] = {}
+    for row in leaderboard_rows:
+        by_group.setdefault(row["group"], []).append(row)
     seen: set[str] = set()
     for group in report["groups"]:
-        label = group_label((group["task"], tuple(group["task_kw"].items())))
+        # Sorted like the records' labels (records.py `_sorted_kw`).
+        label = group_label((group["task"], tuple(sorted(group["task_kw"].items()))))
+        if label in seen:
+            raise ValueError(f"group {label} is twice in the report")
         seen.add(label)
-        if label not in ours:
-            problems.append(
-                f"group {label} is in the report but not in the leaderboard"
+        rung = group["rung"]
+        ours = [r for r in by_group.get(label, []) if r["round"] == rung]
+        problems.extend(
+            _check_group(
+                label,
+                ours,
+                group,
+                live_only=authoritative and rung == FINAL_ROUND,
+                error=error,
             )
-            continue
-        problems.extend(_check_group(label, ours[label], group))
+        )
     problems.extend(
         f"group {label} is in the leaderboard but not in the report"
-        for label in sorted(set(ours) - seen)
+        for label in sorted(set(by_group) - seen)
     )
     return problems
 

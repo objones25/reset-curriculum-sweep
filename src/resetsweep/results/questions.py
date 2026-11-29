@@ -56,7 +56,6 @@ from resetsweep.results.analysis import (
     cross_check,
     duplicate_training,
     leaderboards,
-    require_report_format_1,
 )
 from resetsweep.results.common import (
     STATUSES_AUTHORITATIVE,
@@ -901,17 +900,15 @@ def analyse(
     Arm statuses come from `state_arms` when the snapshot says they are authoritative, else
     they are inferred from the runs; every description names which, and whether the sweep had
     finished. `report` is the sweep's own `report.json` (`state_source.SweepState.report`,
-    not stored in the database): when given, `cross_check` compares it with the leaderboard
-    of its `rank_rung` and the mismatches are written to `cross_check` (no rows = the two
-    agree); without it no `cross_check` table is left behind.
+    not stored in the database): when given, `cross_check` compares it with the leaderboards
+    of every round (each report group at its own rung) and the mismatches are written to
+    `cross_check` (no rows = the two agree); without it no `cross_check` table is left
+    behind. A report from before 2026-11-28 (no `seed_policy`) gives one "not comparable"
+    mismatch, so tables checked against it cannot be published (`require_current`).
 
     Raises ValueError when the snapshot row is missing (no ingest yet) or says the statuses
-    are authoritative while `state_arms` is empty.
-    Raises UnsupportedReportFormatError (a ValueError) for a `report` of another format than
-    1, before reading the database.
+    are authoritative while `state_arms` is empty, and for the errors `cross_check` raises.
     """
-    if report is not None:
-        require_report_format_1(report)  # before anything is computed or written
     snapshot = read_snapshot(conn)
     if snapshot is None:
         raise ValueError("no snapshot row: run the W&B ingest before the analysis")
@@ -1066,18 +1063,16 @@ def analyse(
     ]
     checked, problems = CROSS_CHECK_NOT_CHECKED, list[str]()
     if report is not None:
-        rung = report["rank_rung"]
-        if rung not in boards:
-            raise ValueError(f"the report's rank_rung {rung} is not a round")
-        problems = cross_check(boards[rung], report)
+        problems = cross_check([row for r in _ROUNDS for row in boards[r]], report)
         checked = CROSS_CHECK_MISMATCH if problems else CROSS_CHECK_MATCH
         tables.append(
             (
                 "cross_check",
                 [{"problem": p} for p in problems],
                 (
-                    f"Mismatches between the round-{rung} leaderboard and the sweep's own "
-                    f"report.json; no rows = they agree ({tag})."
+                    "Mismatches between the leaderboards (each report group at its own "
+                    f"rung, arms by arm_id) and the sweep's own report.json; no rows = "
+                    f"they agree ({tag})."
                 ),
             )
         )

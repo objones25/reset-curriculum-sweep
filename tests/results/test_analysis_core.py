@@ -1,32 +1,40 @@
 """Core analysis: per-round arm rows, leaderboards with verdicts, and the report cross-check.
 
-Records are hand-built. The cross-check tests compare against two format-1 reports, which the
-sweep's `report.build_report` wrote for the states below before task 9, frozen in
-`fixtures/pre_task9_report_round{0,2}.json`. The format-2 report of spec 8.1 is refused until
-task 25 moves the cross-check onto it (spec 8.2).
+Records are hand-built. The cross-check (spec 8.2) is tested on hand-built format-2 reports
+(`_report`) and leaderboard rows (`_board`), and once end to end on a report that
+`sweep.report.build_report` builds from a fake source. Two format-1 reports, which
+`build_report` wrote before task 9 and are frozen in `fixtures/pre_task9_report_round{0,2}.json`,
+pin the "not comparable" answer.
 """
 
 import json
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pytest
 from result_factory import make_result
 
 from resetsweep.results.analysis import (
-    UnsupportedReportFormatError,
     arm_rounds,
     cross_check,
     duplicate_training,
     leaderboards,
 )
 from resetsweep.results.records import RunKind, RunRecord, Status
-from resetsweep.sweep.arms import Arm, arm_space, group_label
+from resetsweep.sweep.arms import Arm, group_label
+from resetsweep.sweep.decisions import Decision, Kind, ReasonClass, StopReason
 from resetsweep.sweep.report import build_report
-from resetsweep.sweep.scheduler import ArmState, Scheduler, SchedulerConfig, group_of
+from resetsweep.sweep.scheduler import (
+    LIVE_STATUSES,
+    ArmState,
+    GroupKey,
+    GroupState,
+    group_of,
+)
 from resetsweep.sweep.stats import bootstrap_ci
 from resetsweep.train import RunResult
 
@@ -1153,12 +1161,17 @@ def _final_round_states() -> list[ArmState]:
 def _pre_task9_report(name: str) -> dict[str, Any]:
     """A format-1 report: what `build_report(..., rank_rung=...)` wrote before task 9, for the
     states of `_final_round_states` (round2) and of
-    `test_cross_check_matches_a_frozen_format_1_report_at_round_zero` (round0)."""
+    `test_a_frozen_format_1_report_at_round_zero_is_not_comparable` (round0)."""
     path = Path(__file__).parent / "fixtures" / f"pre_task9_report_{name}.json"
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def test_cross_check_matches_a_frozen_format_1_report_at_the_final_round():
+NOT_COMPARABLE = (
+    "not comparable: the report has no seed_policy (written before 2026-11-28)"
+)
+
+
+def test_a_frozen_format_1_report_at_the_final_round_is_not_comparable():
     states = _final_round_states()
     report = _pre_task9_report("round2")
     rows = leaderboards(
@@ -1166,22 +1179,14 @@ def test_cross_check_matches_a_frozen_format_1_report_at_the_final_round():
         round=2,
         statuses_authoritative=True,
     )
-    assert cross_check(rows, report) == []
-    # The oracle is not vacuous: three groups, with the flags and k the scenario was built for.
-    by_group = {g["task"]: g for g in report["groups"]}
-    assert [len(g["arms"]) for g in by_group.values()] == [4, 2, 2]
-    assert by_group["maze"]["common_seeds"] == 3
-    assert by_group["maze"]["scaled"] is True
-    assert by_group["maze_trap"]["scaled"] is False  # no uniform row: not scaled
-    assert "uniform" not in {a["method"] for a in by_group["maze_trap"]["arms"]}
-    assert by_group["arm_sparse"]["scaled"] is False
+    assert cross_check(rows, report) == [NOT_COMPARABLE]
     board = {r["arm"]: r for r in rows}
     assert board["maze/visited/-"]["aucs_k"] == [0.6, 0.7, 0.5]  # seeds 0, 2, 3
     assert board["maze_trap[trap_scale=2.0]/visited/-"]["group_flags"] == ["anchorless"]
     assert board["arm_sparse/visited/-"]["group_flags"] == ["unscaled"]
 
 
-def test_cross_check_matches_a_frozen_format_1_report_at_round_zero():
+def test_a_frozen_format_1_report_at_round_zero_is_not_comparable():
     def state(method: str, score: str | None, result: RunResult) -> ArmState:
         return ArmState(
             arm=_arm("maze", method, score), rung=0, results=[result], status="active"
@@ -1204,13 +1209,12 @@ def test_cross_check_matches_a_frozen_format_1_report_at_round_zero():
         )
         for (method, score), (auc, reached, steps) in arms.items()
     ]
-    report = _pre_task9_report("round0")
     rows = leaderboards(
         arm_rounds(_records(states), _arm_status(states)),
         round=0,
         statuses_authoritative=True,
     )
-    assert cross_check(rows, report) == []
+    assert cross_check(rows, _pre_task9_report("round0")) == [NOT_COMPARABLE]
     # By IQM, then label: reaching success, and how early, does not order the zeros.
     assert [r["arm"] for r in rows] == [
         "maze/genetic/rnd",
@@ -1221,125 +1225,219 @@ def test_cross_check_matches_a_frozen_format_1_report_at_round_zero():
     ]
 
 
-def _matching_pair() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def test_leaderboard_rows_carry_the_arm_id_of_their_round():
     states = _final_round_states()
-    report = _pre_task9_report("round2")
-    rows = leaderboards(
-        arm_rounds(_records(states), _arm_status(states)),
-        round=2,
+    rows = arm_rounds(_records(states), _arm_status(states))
+    for round in (0, 1, 2):
+        for r in leaderboards(rows, round=round, statuses_authoritative=True):
+            assert r["arm_id"] == f"{r['arm']}@r{round}"
+
+
+def test_an_arm_with_two_arm_ids_at_one_round_is_an_error():
+    runs = [
+        _run("ball/rnd", seed=0, arm_id="maze/ball/rnd@r2"),
+        _run("ball/rnd", seed=1, arm_id="another-id"),
+    ]
+    with pytest.raises(ValueError, match="arm ids"):
+        arm_rounds(runs, None)
+
+
+# --- end to end: a real format-2 report against a real leaderboard ------------------------------
+
+
+@dataclass
+class _Source:
+    """A `sweep.report.ReportSource` that returns exactly what it was built with."""
+
+    arm_states: list[ArmState]
+    groups: dict[GroupKey, GroupState]
+    log: list[Decision]
+    rung_budgets: tuple[int, ...] = (1, 3, 9)
+
+    def states(self) -> tuple[ArmState, ...]:
+        return tuple(self.arm_states)
+
+    def rung_results(self, arm: Arm, rung: int) -> list[RunResult]:
+        (st,) = [s for s in self.arm_states if s.arm == arm]
+        return [r for r in st.results if r.arm_id == _arm_id(arm, rung)]
+
+    def group_states(self) -> dict[GroupKey, GroupState]:
+        return dict(self.groups)
+
+    def decisions(self) -> tuple[Decision, ...]:
+        return tuple(self.log)
+
+    def seed_failures(self, arm: Arm) -> int:
+        del arm
+        return 0
+
+    def arm_id(self, arm: Arm, rung: int) -> str:
+        return _arm_id(arm, rung)
+
+
+def _group_state(
+    group: GroupKey,
+    state: Literal["complete", "partial", "halted"],
+    rung: int,
+    planned: int,
+    states: Sequence[ArmState],
+) -> GroupState:
+    seeds_ok = {
+        st.arm.label(): sum(
+            r.status == "ok" and r.arm_id == _arm_id(st.arm, rung) for r in st.results
+        )
+        for st in states
+        if st.status in LIVE_STATUSES and st.rung == rung
+    }
+    return GroupState(group, state, rung, seeds_ok, planned)
+
+
+def _e2e_states() -> tuple[list[ArmState], dict[GroupKey, GroupState], list[Decision]]:
+    """`maze` complete on the final round (3 planned seeds): uniform, ball, and a
+    visited_count arm whose settings are not in key order, all with every seed; genetic
+    pruned there on 1 ok seed; phased failed there with no ok seed; point cut at rung 1.
+    `arm_sparse` partial at rung 1 (2 planned): uniform and visited with every seed, walk
+    on the rung with no result yet."""
+    vc = Arm(
+        "maze",
+        (),
+        "visited_count",
+        (("p_task", 0.5), ("count", "neighbour")),
+        "visit_count",
+        (),
+    )
+    maze = [
+        _state(
+            _arm("maze", "uniform"), "final", 2, {1: [0.1, 0.1], 2: [0.2, 0.1, 0.3]}
+        ),
+        _state(
+            _arm("maze", "ball", "rnd"), "final", 2, {1: [0.3, 0.3], 2: [0.5, 0.6, 0.7]}
+        ),
+        _state(vc, "final", 2, {1: [0.2, 0.2], 2: [0.4, 0.3, 0.5]}),
+        _state(_arm("maze", "genetic", "rnd"), "pruned", 2, {1: [0.4, 0.4], 2: [0.99]}),
+        _state(_arm("maze", "phased"), "failed", 2, {1: [0.2, 0.2], 2: [None, None]}),
+        _state(_arm("maze", "point"), "pruned", 1, {1: [0.0, 0.0]}),
+    ]
+    stops: dict[str, StopReason] = {
+        "genetic": "dominated",
+        "phased": "failure",
+        "point": "cut_evidence",
+    }
+    maze = [replace(st, stop_reason=stops.get(st.arm.method)) for st in maze]
+    sparse = [
+        _state(_arm("arm_sparse", "uniform"), "promoted", 1, {0: [0.1], 1: [0.2, 0.1]}),
+        _state(_arm("arm_sparse", "visited"), "promoted", 1, {0: [0.1], 1: [0.3, 0.3]}),
+        ArmState(_arm("arm_sparse", "walk", "rnd"), 1, [], "promoted"),
+    ]
+
+    def decision(kind: Kind, rung: int, reason: ReasonClass, method: str) -> Decision:
+        return Decision(
+            kind=kind,
+            group="maze",
+            rung=rung,
+            reason=reason,
+            stopped=tuple(st.arm.label() for st in maze if st.arm.method == method),
+            tie_seed=0,
+            n_results=0,
+        )
+
+    log = [
+        decision("promotion", 1, "evidence", "point"),
+        decision("prune", 2, "dominated", "genetic"),
+        decision("fail", 2, "failure", "phased"),
+    ]
+    groups = {
+        ("maze", ()): _group_state(("maze", ()), "complete", 2, 3, maze),
+        ("arm_sparse", ()): _group_state(("arm_sparse", ()), "partial", 1, 2, sparse),
+    }
+    return [*maze, *sparse], groups, log
+
+
+def _e2e_records(states: Sequence[ArmState]) -> list[RunRecord]:
+    """The W&B-side records: labels with every setting sorted by key, as records.py builds
+    them, and the arm_id the sweep gave the runs."""
+    out: list[RunRecord] = []
+    for st in states:
+        a = st.arm
+        sorted_arm = replace(a, method_kw=tuple(sorted(a.method_kw)))
+        for r in st.results:
+            rung = int(r.arm_id.rsplit("@r", 1)[1])
+            ok = r.status == "ok"
+            out.append(
+                _run(
+                    sorted_arm.label().split("/", 1)[1],
+                    group=group_label(group_of(a)),
+                    round=rung,
+                    seed=r.seed,
+                    auc=r.auc if ok else 0.0,
+                    status="ok" if ok else "not_ok",
+                    arm_id=_arm_id(a, rung),
+                )
+            )
+    return out
+
+
+def test_a_real_format_2_report_matches_the_leaderboards_built_from_the_same_runs(
+    tmp_path: Path,
+):
+    from resetsweep.results.questions import analyse
+    from resetsweep.results.store import (
+        connect,
+        read_result_tables,
+        replace_progress,
+        upsert_runs,
+        write_snapshot,
+    )
+
+    states, groups, log = _e2e_states()
+    report = build_report(_Source(states, groups, log))
+    # The oracle is not vacuous: no error; a ranked group with a failed and a pruned row and
+    # a label that differs from the leaderboard's; a partial group on rung 1.
+    assert report["error"] is None and report["report_format"] == 2
+    maze, sparse = (
+        next(g for g in report["groups"] if g["task"] == t)
+        for t in ("maze", "arm_sparse")
+    )
+    assert maze["ranked"] and sparse["state"] == "partial" and sparse["rung"] == 1
+    assert {a["status"] for a in maze["arms"]} == {"final", "pruned", "failed"}
+    assert "maze/visited_count[p_task=0.5,count=neighbour]/visit_count" in {
+        a["label"] for a in maze["arms"]
+    }
+    records = _e2e_records(states)
+    rows = arm_rounds(records, _arm_status(states))
+    assert "maze/visited_count[count=neighbour,p_task=0.5]/visit_count" in {
+        r["arm"] for r in rows
+    }
+    boards = [
+        row
+        for round in (0, 1, 2)
+        for row in leaderboards(rows, round=round, statuses_authoritative=True)
+    ]
+    assert cross_check(boards, report) == []
+
+    conn = connect(tmp_path / "s.sqlite")
+    upsert_runs(conn, records)
+    write_snapshot(
+        conn,
+        group="g",
+        taken_at="2026-11-29T10:00:00Z",
+        sweep_finished=False,
         statuses_authoritative=True,
+        code_commit="abc",
+        counts={"sweep": len(records)},
+        sweep_run_states=["running"],
     )
-    return rows, report
-
-
-def _maze(report: dict[str, Any]) -> dict[str, Any]:
-    (group,) = [g for g in report["groups"] if g["task"] == "maze"]
-    return group
-
-
-def test_cross_check_reports_order_mismatch():
-    rows, report = _matching_pair()
-    arms = _maze(report)["arms"]
-    arms[0], arms[1] = arms[1], arms[0]
-    (problem,) = cross_check(rows, report)
-    assert "maze" in problem
-    assert "order" in problem
-
-
-def test_cross_check_reports_arm_set_mismatch():
-    rows, report = _matching_pair()
-    dropped = _maze(report)["arms"].pop()
-    problems = cross_check(rows, report)
-    assert len(problems) == 1
-    assert "arm set" in problems[0]
-    assert dropped["label"] in problems[0]
-
-
-def test_cross_check_reports_iqm_mismatch_beyond_tolerance():
-    rows, report = _matching_pair()
-    arm = _maze(report)["arms"][-1]  # the last arm: order is unaffected
-    arm["iqm_auc"] += 1e-13
-    assert cross_check(rows, report) == []
-    arm["iqm_auc"] += 1e-9
-    (problem,) = cross_check(rows, report)
-    assert "iqm_auc" in problem
-    assert arm["label"] in problem
-
-
-def test_cross_check_reports_normalised_mismatch():
-    rows, report = _matching_pair()
-    arm = _maze(report)["arms"][1]
-    arm["normalised"] += 1e-9
-    (problem,) = cross_check(rows, report)
-    assert "normalised" in problem
-    arm["normalised"] = None
-    (problem,) = cross_check(rows, report)
-    assert "normalised" in problem
-
-
-def test_cross_check_reports_missing_and_extra_groups():
-    rows, report = _matching_pair()
-    report["groups"] = [g for g in report["groups"] if g["task"] != "arm_sparse"]
-    report["groups"].append({"task": "claw", "task_kw": {}, "arms": []})
-    problems = cross_check(rows, report)
-    assert len(problems) == 2
-    assert any("arm_sparse" in p and "not in the report" in p for p in problems)
-    assert any("claw" in p and "not in the leaderboard" in p for p in problems)
-
-
-def test_cross_check_reports_a_different_round():
-    rows, report = _matching_pair()
-    report["rank_rung"] = 1
-    (problem,) = cross_check(rows, report)
-    assert "rank_rung" in problem
-
-
-def test_cross_check_reports_common_seed_mismatch():
-    rows, report = _matching_pair()
-    _maze(report)["common_seeds"] = 5
-    (problem,) = cross_check(rows, report)
-    assert "common_seeds" in problem
-
-
-@pytest.mark.parametrize("field", ["iqm_auc", "normalised"])
-@pytest.mark.parametrize("bad", [math.nan, math.inf])
-def test_cross_check_reports_a_non_finite_report_value(field: str, bad: float):
-    rows, report = _matching_pair()
-    arm = _maze(report)["arms"][-1]
-    arm[field] = bad
-    (problem,) = cross_check(rows, report)
-    assert field in problem
-    assert arm["label"] in problem
-
-
-def test_cross_check_reports_a_non_finite_leaderboard_value():
-    rows, report = _matching_pair()
-    row = next(r for r in rows if r["group"] == "maze" and r["rank"] == 4)
-    row["iqm_k"] = math.nan
-    (problem,) = cross_check(rows, report)
-    assert "iqm_auc" in problem
-
-
-def test_cross_check_refuses_a_live_format_2_report():
-    s = Scheduler(
-        arms=[a for a in arm_space("rung0") if a.task == "maze"][:4],
-        config=SchedulerConfig(rung_budgets=(1, 3, 9), tie_seed=0),
-        state_dir=None,
-        arm_id_of=_arm_id,
+    replace_progress(conn, [{"_step": 1, "spent_usd": 1.0, "calibration_usd": 0.0}])
+    conn.executemany(
+        "INSERT INTO state_arms (arm_id, arm_label, status, rung) VALUES (?, ?, ?, ?)",
+        [(i, "", s, r) for i, (s, r) in _arm_status(states).items()],
     )
-    rows, _ = _matching_pair()
-    with pytest.raises(UnsupportedReportFormatError) as e:
-        cross_check(rows, build_report(s))
-    assert str(e.value) == (
-        "report format 2 is not yet supported by sweep-results; see Task 25"
-    )
-
-
-def test_cross_check_requires_the_reports_common_seeds():
-    rows, report = _matching_pair()
-    del _maze(report)["common_seeds"]
-    with pytest.raises(KeyError, match="common_seeds"):
-        cross_check(rows, report)
+    conn.commit()
+    assert "cross_check" in analyse(conn, report=report)
+    tables = read_result_tables(conn)
+    assert tables["cross_check"] == []
+    (meta,) = tables["analysis_meta"]
+    assert (meta["cross_check"], meta["mismatches"]) == ("match", 0)
 
 
 # --- duplicate training (spec 5.8) -------------------------------------------------------------

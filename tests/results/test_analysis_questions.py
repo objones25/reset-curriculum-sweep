@@ -753,10 +753,20 @@ def test_analyse_uses_the_state_statuses_when_they_were_applied(tmp_path: Path):
     assert "statuses authoritative" in index["overall"]
 
 
+# A format-2 report (`sweep.report.build_report`) with no group: every leaderboard group is a
+# mismatch.
+_EMPTY_REPORT: dict[str, Any] = {
+    "report_format": 2,
+    "error": None,
+    "seed_policy": "all_ok_seeds",
+    "final_rung": 2,
+    "groups": [],
+}
+
+
 def test_analyse_writes_the_cross_check_only_when_given_the_report(tmp_path: Path):
     conn = _database(tmp_path, authoritative=True)
-    report = {"rank_rung": 2, "groups": []}
-    names = analyse(conn, report=report)
+    names = analyse(conn, report=_EMPTY_REPORT)
     assert names == [*EXPECTED_TABLES, "cross_check"]
     problems = read_result_tables(conn)["cross_check"]
     assert sorted(p["problem"] for p in problems) == [
@@ -765,27 +775,22 @@ def test_analyse_writes_the_cross_check_only_when_given_the_report(tmp_path: Pat
     ]
 
 
-def test_analyse_refuses_a_live_format_2_report_before_writing_anything(tmp_path: Path):
-    from resetsweep.results.analysis import UnsupportedReportFormatError
-    from resetsweep.sweep.arms import arm_space
-    from resetsweep.sweep.report import build_report
-    from resetsweep.sweep.scheduler import Scheduler, SchedulerConfig
-
-    s = Scheduler(
-        arms=[a for a in arm_space("rung0") if a.task == "maze"][:4],
-        config=SchedulerConfig(rung_budgets=(1, 3, 9), tie_seed=0),
-        state_dir=None,
-        arm_id_of=lambda arm, b: hashlib.sha256(
-            f"{arm.label()}@{b}".encode()
-        ).hexdigest()[:16],
-    )
+def test_analyse_answers_a_format_1_report_with_one_not_comparable_mismatch(
+    tmp_path: Path,
+):
+    # A report from before 2026-11-28 cannot confirm the analysis, so the tables cannot be
+    # published as matching it (`require_current` refuses a mismatch).
     conn = _database(tmp_path, authoritative=True)
-    with pytest.raises(UnsupportedReportFormatError) as e:
-        analyse(conn, report=build_report(s))
-    assert str(e.value) == (
-        "report format 2 is not yet supported by sweep-results; see Task 25"
-    )
-    assert read_result_tables(conn) == {}  # nothing written
+    analyse(conn, report={"rank_rung": 2, "groups": []})
+    tables = read_result_tables(conn)
+    assert tables["cross_check"] == [
+        {
+            "problem": "not comparable: the report has no seed_policy "
+            "(written before 2026-11-28)"
+        }
+    ]
+    (meta,) = tables["analysis_meta"]
+    assert (meta["cross_check"], meta["mismatches"]) == ("mismatch", 1)
 
 
 def test_analyse_needs_the_snapshot(tmp_path: Path):
@@ -861,7 +866,7 @@ def test_analyse_records_the_snapshot_it_used(tmp_path: Path):
         "cross_check": "not checked",
         "mismatches": 0,
     }
-    analyse(conn, report={"rank_rung": 2, "groups": []})
+    analyse(conn, report=_EMPTY_REPORT)
     (meta,) = read_result_tables(conn)["analysis_meta"]
     assert (meta["cross_check"], meta["mismatches"]) == ("mismatch", 2)
 
