@@ -18,6 +18,7 @@ CAPACITY = 1024  # visited_count's default IC table
 
 
 def _outcome(env_id: int, *, first_reward_step: int) -> Outcomes:
+    """One episode of `env_id`; a rewarded one also succeeded, first held on the same step."""
     return Outcomes(
         env_ids=torch.tensor([env_id]),
         ic_ids=torch.tensor([-1]),
@@ -26,6 +27,7 @@ def _outcome(env_id: int, *, first_reward_step: int) -> Outcomes:
         ep_len=torch.tensor([40]),
         reached_reward=torch.tensor([first_reward_step >= 0]),
         first_reward_step=torch.tensor([first_reward_step]),
+        first_success_step=torch.tensor([first_reward_step]),
         full=torch.tensor([True]),
         start_step=torch.tensor([0]),
     )
@@ -220,3 +222,34 @@ def test_phased_update_masks_negative_tag_cells(
     method.update(1, stats)
 
     assert seen[0].tolist() == [[1, -1]]
+
+
+def test_resets_through_a_real_ledger_are_each_noted_once(make_ctx: MakeCtx) -> None:
+    # VecEnv's order on a real ledger: settle, reset, close_reset, through the switch and
+    # own_success's capture. `take` raises ResetLedgerError on any missed or doubled note.
+    torch.manual_seed(0)
+    method = Phased(make_ctx(num_envs=2, p_task=0.5))
+    ledger, envs = method.ctx.resets, torch.arange(2)
+    method.reset(envs, None)
+    ledger.close_reset(envs)
+    windows = [ledger.take()]
+    for it in range(6):
+        _offer(method, [0.1 * (it + 1), 0.5], 8)
+        method.update(it, _stats(method.episode_versions()))
+        outcomes = Outcomes.cat(
+            [
+                _outcome(0, first_reward_step=8 if it >= 2 else -1),
+                _outcome(1, first_reward_step=-1),
+            ]
+        )
+        ledger.settle(outcomes)
+        method.reset(envs, outcomes)
+        ledger.close_reset(envs)
+        method.ctx.counter.add_train(2 * 2 * method.ctx.task.max_steps)
+        windows.append(ledger.take())
+
+    assert method.phase == 1
+    assert all(
+        sum(w[k] for k in ("resets/task", "resets/pool", "resets/fallback")) == 2.0
+        for w in windows
+    )

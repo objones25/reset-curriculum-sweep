@@ -11,7 +11,9 @@ Contract for train.py:
 - Before the first outcome with `reached_reward`, every call goes to `visited_count`;
   `own_success` still gets every `offer_visited` and is told about every reset
   (`capture`), so the first successful trajectory is stored even though `visited_count`
-  drew its start.
+  drew its start. `own_success` captures on success, not on reward (spec 5.4): a switch on
+  a reward without success leaves it inert (every reset a FALLBACK task start) until its
+  first stored success.
 - The switch happens inside the `reset` call that receives that outcome; that call and all
   later ones go to `own_success`. `phase` (0 or 1) tells train.py which is active.
 - `ic_states()`, `update()` and `score` forward to the active inner method. After a
@@ -27,8 +29,8 @@ Contract for train.py:
 - Outcomes: phased remembers the phase each env's episode started in and sets ic id -1 on
   outcomes of episodes from the other phase before forwarding, so a `visited_count` slot
   id (up to 1023) never indexes `own_success`'s smaller table. The rewarded outcome that
-  triggers the switch is one of these; `own_success` still captures its trajectory, since
-  capture keys on the env (stamped -1 by `capture`), not on the ic id.
+  triggers the switch is one of these; if it succeeded, `own_success` still captures its
+  trajectory, since capture keys on the env (stamped -1 by `capture`), not on the ic id.
 - As with every IC method, the method drives the active score (`record`,
   `observe_rollout`); train.py must not call those itself.
 """

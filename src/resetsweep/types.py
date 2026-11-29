@@ -166,7 +166,10 @@ class Outcomes:
     staggered offset for first episodes; `full` is False for those. `start_step` is the
     number of vector steps completed before the episode began (negative for first episodes).
     `first_reward_step` is the episode clock (`ep_step`, same clock as `ep_len`) on the step
-    the reward was first > 0, or -1 when `reached_reward` is False."""
+    the reward was first > 0, or -1 when `reached_reward` is False. `first_success_step` is
+    the same clock on the step success was first held (the step `success` became True: the
+    task's `success_now` had been true for `hold_steps` consecutive steps), or -1 when
+    `success` is False."""
 
     env_ids: Tensor
     ic_ids: Tensor
@@ -175,6 +178,7 @@ class Outcomes:
     ep_len: Tensor
     reached_reward: Tensor
     first_reward_step: Tensor
+    first_success_step: Tensor
     full: Tensor
     start_step: Tensor
 

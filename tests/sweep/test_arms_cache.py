@@ -64,3 +64,32 @@ def test_expansions_match_an_uncached_build(
     assert cached == uncached
     assert cached_all == uncached_all
     assert any(cached)  # the expansions are not all empty
+
+
+def _own_success_arms() -> list[Arm]:
+    return [a for a in arm_space("rung0") if a.method == "own_success"]
+
+
+def test_the_cached_arms_hold_the_frontier_arm_on_every_task() -> None:
+    frontier = [
+        a for a in _own_success_arms() if dict(a.method_kw)["order"] == "frontier"
+    ]
+
+    assert sorted(a.task for a in frontier) == sorted(SPARSE_TASKS)
+    assert set(frontier) <= _uncached_rung0_set()
+
+
+@pytest.mark.parametrize("stage", ["rung1_expand", "final_expand"])
+def test_own_success_expansions_match_an_uncached_build(
+    stage: arms.Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    survivors = _own_success_arms()
+    assert len(survivors) == 3 * len(SPARSE_TASKS)
+    cached = [arm_space(stage, survivors=[s]) for s in survivors]
+
+    monkeypatch.setattr(arms, "_rung0_arms_cached", _UNCACHED_RUNG0)
+    monkeypatch.setattr(arms, "_rung0_set", _uncached_rung0_set)
+    uncached = [arm_space(stage, survivors=[s]) for s in survivors]
+
+    assert cached == uncached
+    assert all(cached)  # every own_success survivor expands

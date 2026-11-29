@@ -24,6 +24,7 @@ def _outcomes(env_ids: Sequence[int], ic_ids: Sequence[int]) -> Outcomes:
         ep_len=torch.full((n,), 10),
         reached_reward=torch.zeros(n, dtype=torch.bool),
         first_reward_step=torch.full((n,), -1),
+        first_success_step=torch.full((n,), -1),
         full=torch.ones(n, dtype=torch.bool),
         start_step=torch.zeros(n, dtype=torch.long),
     )

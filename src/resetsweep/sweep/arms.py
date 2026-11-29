@@ -13,8 +13,9 @@ Expansion stages (spec 5.4, binding over the plan's Task 20 text; final-review r
 - `rung1_expand` (rung-0 survivors entering rung 1) adds only the p_task variants
   {0.2, 0.8} and the task variants: `maze` (lanes=5) and `maze_trap` (trap_scale 0.5, 2.0),
   each variant with its own `uniform`/`point` anchors (each variant is its own ranking group).
-  `visited` gets no p_task variants (rung 0 ran the whole sweep). Other settings stay at their
-  first-listed value (rung 0's), so own_success never gets its other `order`.
+  `visited` gets no p_task variants (rung 0 ran the whole sweep). Other settings keep the
+  survivor's own values: rung 1 adds no `order` variant of own_success (rung 0 already runs
+  both orders).
 - `final_expand` (arms promoted into the final rung) adds `inverted(x)` for each scored
   survivor whose method accepts it, and a copy of each survivor on every dense task (task_kw
   cleared), plus `uniform`/`point` on the dense tasks once any dense copy exists. Spec 5.4:
@@ -147,18 +148,24 @@ def _visited_count_plans() -> list[_Plan]:
     ]
 
 
+def _own_success_plans() -> list[_Plan]:
+    """Spec 5.4: (no score, uniform), (steps_to_reward, uniform) and (no score, frontier)."""
+    uniform, frontier = get_args(Order)
+    return [
+        (None, (), (("order", uniform),)),
+        ("steps_to_reward", (), (("order", uniform),)),
+        (None, (), (("order", frontier),)),
+    ]
+
+
 def _score_plans() -> dict[str, list[_Plan]]:
     none: list[_Plan] = [(None, (), ())]
-    order = get_args(Order)[0]  # first-listed value at rung 0
     return {
         "uniform": none,
         "point": none,
         "visited": none,
         "phased": none,
-        "own_success": [
-            (None, (), (("order", order),)),
-            ("steps_to_reward", (), (("order", order),)),
-        ],
+        "own_success": _own_success_plans(),
         "visited_count": _visited_count_plans(),
         "buffer_scored": _population_scores(),
         "walk": _population_scores(),

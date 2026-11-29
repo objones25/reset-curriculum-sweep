@@ -143,6 +143,7 @@ def test_resets_through_a_real_ledger_are_each_noted_once(make_ctx: MakeCtx) -> 
             ep_len=torch.full((32,), 10),
             reached_reward=torch.zeros(32, dtype=torch.bool),
             first_reward_step=torch.full((32,), -1),
+            first_success_step=torch.full((32,), -1),
             full=torch.ones(32, dtype=torch.bool),
             start_step=torch.zeros(32, dtype=torch.long),
         )
@@ -345,6 +346,7 @@ def _outcome(env_id: int, *, reached: bool) -> Outcomes:
         ep_len=torch.tensor([10]),
         reached_reward=torch.tensor([reached]),
         first_reward_step=torch.tensor([5 if reached else -1]),
+        first_success_step=torch.tensor([5 if reached else -1]),
         full=torch.tensor([True]),
         start_step=torch.tensor([0]),
     )

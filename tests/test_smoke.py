@@ -91,7 +91,7 @@ def _spec(arm: Arm, task: str) -> RunSpec:
 @pytest.mark.parametrize("task", TASKS_UNDER_TEST)
 def test_every_rung0_method_score_pair_runs_two_iterations(task: str) -> None:
     pairs = distinct_pairs()
-    assert len(pairs) == 60  # 704 rung 0 arms collapse to 60 pairs; see test_arms
+    assert len(pairs) == 61  # 715 rung 0 arms collapse to 61 pairs; see test_arms
     failures: list[str] = []
     for arm in pairs:
         try:

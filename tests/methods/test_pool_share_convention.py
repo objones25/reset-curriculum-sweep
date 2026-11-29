@@ -82,16 +82,19 @@ def _record(method: str, p_task: float, summary: dict[str, float]) -> RunRecord:
     )
 
 
-def _outcomes(env_ids: list[int], first_reward_step: list[int]) -> Outcomes:
+def _outcomes(env_ids: list[int], first_success_step: list[int]) -> Outcomes:
+    """Episodes that succeed (first held at `first_success_step`, -1: never), rewarded on
+    the same step."""
     n = len(env_ids)
     return Outcomes(
         env_ids=torch.tensor(env_ids),
         ic_ids=torch.full((n,), -1),
         ret=torch.zeros(n),
-        success=torch.zeros(n, dtype=torch.bool),
+        success=torch.tensor([f >= 0 for f in first_success_step]),
         ep_len=torch.full((n,), 40),
-        reached_reward=torch.tensor([f >= 0 for f in first_reward_step]),
-        first_reward_step=torch.tensor(first_reward_step),
+        reached_reward=torch.tensor([f >= 0 for f in first_success_step]),
+        first_reward_step=torch.tensor(first_success_step),
+        first_success_step=torch.tensor(first_success_step),
         full=torch.ones(n, dtype=torch.bool),
         start_step=torch.zeros(n, dtype=torch.long),
     )

@@ -1,41 +1,58 @@
-"""M4 `own_success`: restart from states on the agent's own first successful trajectories
-(shortlist section 3, method 4; finding C).
+"""M4 `own_success`: restart from states on the agent's own successful trajectories
+(shortlist section 3, method 4; finding C; spec 5.4).
 
-Capture. `offer_visited` arrives every `visit_every` steps, so each env keeps the states
-offered during its current episode with their `ep_step`. When an episode ends with
-`reached_reward`, its states up to and including `Outcomes.first_reward_step` (the episode
-clock on the step the reward was first > 0) are stored as one trajectory, each tagged with
-steps-to-reward `first_reward_step - ep_step`; states after the first reward are never
-stored. Stored states go through `prepare_candidates` (unlimited hinges wrapped into
-[-pi, pi), then `task.is_valid`): invalid rows are dropped, the rest keep their order and
-tags, and a trajectory with no valid state is not stored. A trajectory has room for every offer of a whole episode: `M =
-states_per_trajectory(task) = ceil(task.max_steps / visit_every)` (66 for the 528-step
-maze_trap), so nothing before the reward is cut. Episodes that started from a stored state
-are not captured (ours): their trajectory is a tail of one already stored, and storing
-them would fill the slots with tails of the first success within a few resets.
+Capture (spec 5.4: "An episode is captured when it succeeded; its states up to the first
+success are stored, tagged with steps-to-success"). `offer_visited` arrives every
+`visit_every` steps, so each env keeps the states offered during its current episode with
+their `ep_step`, whether or not the table is full (a refresh needs them). When an episode
+ends with `success`, its states up to and including `Outcomes.first_success_step` (the
+episode clock on the step success was first held) are stored as one trajectory, each tagged
+with steps-to-success `first_success_step - ep_step`; states after the first success are
+never stored. A state offered on the first-success step itself is kept, tagged 0 (ours: it is
+the end of the successful approach; an episode started there still has to hold the goal for
+`hold_steps`). Reward without success captures nothing: on a dense task the reward is paid
+from the first step, and capturing on it stored one-state "trajectories" (audit W4 section
+4). Stored states go through `prepare_candidates` (unlimited hinges wrapped into [-pi, pi),
+then `task.is_valid`): invalid rows are dropped, the rest keep their order and tags, and a
+trajectory with no valid state is not stored. A trajectory has room for every offer of a
+whole episode: `M = states_per_trajectory(task) = ceil(task.max_steps / visit_every)` (66
+for the 528-step maze_trap), so nothing before the success is cut. Episodes that started
+from a stored state are not captured (ours): their trajectory is a tail of one already
+stored, and storing them would fill the slots with tails of the first success.
 
 IC table. Fixed: `max_trajectories x M` slots (`table_capacity(task)`); trajectory `t`
-owns slots `[t * M, t * M + n_t)`, ordered in time (the slot nearest the reward last).
-Once `max_trajectories` are stored nothing is overwritten (finding C: keep the earliest
-successes), so slot versions never change (all 0); `episode_versions()` and the
-`ic_versions` filter still follow the `SlotBuffer` contract so train.py treats every IC
-method alike.
+owns slots `[t * M, t * M + n_t)`, ordered in time (the slot nearest the success last).
+While the table has room every captured success is stored.
+
+Refresh (spec 5.4: "When the table is full, a new successful trajectory replaces the oldest
+one, at most one per 2.0 episode lengths"). Once the table is full, a captured success is
+stored only when `refresh_every_episodes * task.max_steps` vector steps (`interval_vsteps`,
+the decimal count rounded up; `vector_steps`, read from the step counter) have passed since
+the table last changed. It then takes the place of the trajectory stored longest ago: all
+`M` of that trajectory's slots get a version bump and `score.forget`, its success bits and
+frontier window are cleared, and its frontier restarts at the new trajectory's last state.
+At most one refresh per reset call, and with the mark set by it, at most one per interval.
+The mark is the vector step of the last store, a fill or a refresh, and it moves only when a
+store changes the table: a due success whose states are all invalid leaves it, so the next
+success still refreshes. Outcomes and rollout cells of episodes started from a replaced slot
+are then stale and dropped (`ICVersions`), as for any IC table.
 
 Draw. `uniform`: over every stored state of every stored trajectory. `frontier`: one
-frontier index per trajectory, starting at the state nearest the reward; candidates are the
+frontier index per trajectory, starting at the state nearest the success; candidates are the
 frontier states, one per trajectory. Over the candidates the draw is uniform, or, with a
 score, buffer_scored's step 2 (`score.probs` over the trusted candidates, the median of
 those for untrusted ones, uniform when none is trusted). A `p_task` share goes to the task
-start, and until the first trajectory is stored every reset does (inert). With the
-`steps_to_reward` score this is the score's rank weighting (beta = 1: weight 1/rank, tied
-ranks averaged): the draw favours the candidates nearest the reward without taking all of the
-probability, so `uniform` + S6 leans toward "restart next to the reward" rather than being
-uniform along the trajectory.
+start, and until the first trajectory is stored every reset does (inert). Every draw takes
+`ctx.gen`, and candidates are listed by trajectory index then slot, so a run is set by its
+seed. With the `steps_to_reward` score this is the score's rank weighting (beta = 1: weight
+1/rank, tied ranks averaged): the draw favours the candidates nearest the success without
+taking all of the probability, so `uniform` + S6 leans toward "restart next to the success"
+rather than being uniform along the trajectory.
 
 Frontier moves (2607.26417 L90: advance and retreat thresholds per context). The window is
 the last `window` outcomes of episodes that started at the trajectory's current frontier
 index. When it is full and its success rate is >= `advance` the index moves one state back
-(further from the reward); when it is <= `retreat` it moves one forward. The index stays
+(further from the success); when it is <= `retreat` it moves one forward. The index stays
 inside the trajectory, and the window empties whenever the index moves.
 """
 
@@ -46,7 +63,7 @@ from typing import Literal
 import torch
 from torch import Tensor
 
-from resetsweep.methods._slots import ICVersions
+from resetsweep.methods._slots import ICVersions, interval_vsteps, vector_steps
 from resetsweep.methods.base import (
     METHODS,
     TASK_START_IC_ID,
@@ -65,6 +82,7 @@ Order = Literal["uniform", "frontier"]
 _ORDERS: tuple[Order, ...] = ("uniform", "frontier")
 
 MAX_TRAJECTORIES_DEFAULT = 16
+REFRESH_EVERY_EPISODES_DEFAULT = 2.0
 
 
 def states_per_trajectory(task: Task) -> int:
@@ -90,9 +108,9 @@ class OwnSuccess(MethodBase):
     `steps_to_reward` score it also calls `set_steps` for every stored state. The score is
     optional (`accepts_scores`); `phased` hands it a `success_band(pq)` score directly.
 
-    Host syncs: none in `offer_visited` (it stops writing once the table is full). `reset`
-    syncs to find newly successful envs while the table has room, and, in frontier order,
-    to clear the windows of moved frontiers.
+    Host syncs: none in `offer_visited`. `reset` syncs to find newly successful envs while
+    the table has room or a refresh is due (never while a full table waits out its
+    interval), and, in frontier order, to clear the windows of moved frontiers.
     """
 
     name = "own_success"
@@ -107,6 +125,7 @@ class OwnSuccess(MethodBase):
         retreat: float = 0.15,
         window: int = 10,
         max_trajectories: int = MAX_TRAJECTORIES_DEFAULT,
+        refresh_every_episodes: float = REFRESH_EVERY_EPISODES_DEFAULT,
     ) -> None:
         if order not in _ORDERS:
             raise ValueError(f"order must be one of {_ORDERS}, got {order!r}")
@@ -134,6 +153,10 @@ class OwnSuccess(MethodBase):
         self._k = max_trajectories
         self._m = states_per_trajectory(ctx.task)
         self._capacity = capacity
+        self._refresh_vsteps = interval_vsteps(
+            refresh_every_episodes, ctx.task.max_steps, name="refresh_every_episodes"
+        )
+        self._last_store_vsteps = 0  # the refresh mark: vector step of the last store
         d, n_env = ctx.device, ctx.num_envs
         canon = ctx.task.canonical_start()
         nq, nv, ne = canon.qpos.shape[1], canon.qvel.shape[1], ctx.task.extra_dim
@@ -147,6 +170,9 @@ class OwnSuccess(MethodBase):
         self._n_traj = 0
         self._stored = torch.zeros(0, dtype=torch.long, device=d)  # filled slot ids
         self._traj_len = torch.zeros(max_trajectories, dtype=torch.long, device=d)
+        # Store order of each trajectory (host ints): the refresh replaces the smallest.
+        self._stored_seq: list[int] = []
+        self._n_stores = 0
         self._frontier = torch.zeros(max_trajectories, dtype=torch.long, device=d)
         self._frontier_window = ICTable(max_trajectories, d, history=window)
         # Current episode per env: one row per offer, M rows hold a whole episode.
@@ -166,8 +192,6 @@ class OwnSuccess(MethodBase):
         extra: Tensor,
         ep_step: Tensor,
     ) -> None:
-        if self._n_traj >= self._k:
-            return
         # A ring per env; it never wraps at the default visit_every (M rows per episode).
         pos = self._ep_count[env_ids] % self._rows
         self._ep_qpos[env_ids, pos] = qpos
@@ -204,21 +228,24 @@ class OwnSuccess(MethodBase):
         return states, ids
 
     def capture(self, env_ids: Tensor, outcomes: Outcomes | None) -> None:
-        """Store the trajectories of `outcomes` that reached reward (table room permitting)
-        and start a fresh trajectory for each of `env_ids`. `reset` calls it; `phased`
-        calls it directly while another method draws the starts."""
-        if outcomes is not None and self._n_traj < self._k:
+        """Store the trajectories of `outcomes` that succeeded (while the table has room, or
+        one as a due refresh) and start a fresh trajectory for each of `env_ids`. `reset`
+        calls it; `phased` calls it directly while another method draws the starts."""
+        if outcomes is not None and (self._n_traj < self._k or self._refresh_due()):
             ok = (
-                outcomes.reached_reward
-                & (outcomes.first_reward_step >= 0)
+                outcomes.success
+                & (outcomes.first_success_step >= 0)
                 & ~self._versions.started_from_table(outcomes.env_ids)
             )
             envs = outcomes.env_ids[ok].tolist()
-            firsts = outcomes.first_reward_step[ok].tolist()
-            for env, first in zip(envs, firsts, strict=True):  # at most k stores
-                if self._n_traj >= self._k:
+            firsts = outcomes.first_success_step[ok].tolist()
+            for env, first in zip(envs, firsts, strict=True):  # one store each, at most
+                if self._n_traj < self._k:
+                    self._store(env, first, self._n_traj)
+                elif self._refresh_due():
+                    self._store(env, first, self._oldest())
+                else:
                     break
-                self._store(env, first)
         self._ep_step[env_ids] = -1
         self._ep_count[env_ids] = 0
         self._versions.start(env_ids, torch.full_like(env_ids, TASK_START_IC_ID))
@@ -242,7 +269,8 @@ class OwnSuccess(MethodBase):
         `sampling_entropy`: nats over the task-start atom (p_task) plus each candidate
         ((1 - p_task) * draw weight); 0.0 while inert. `never_succeeded_share`: stored
         states with no success from them yet (NaN while inert). `frontier_steps_to_reward`
-        (frontier order): mean steps-to-reward of the frontier states (NaN while inert)."""
+        (frontier order, its key unchanged): mean steps-to-success of the frontier states
+        (NaN while inert)."""
         n_stored = self._stored.numel()
         entropy = 0.0
         never = float("nan")
@@ -265,7 +293,25 @@ class OwnSuccess(MethodBase):
             diag["frontier_steps_to_reward"] = frontier_steps
         return diag
 
-    def _store(self, env: int, first: int) -> None:
+    @property
+    def n_trajectories(self) -> int:
+        """Stored trajectories (at most `max_trajectories`)."""
+        return self._n_traj
+
+    def _refresh_due(self) -> bool:
+        return vector_steps(self.ctx) - self._last_store_vsteps >= self._refresh_vsteps
+
+    def _oldest(self) -> int:
+        return min(range(self._n_traj), key=self._stored_seq.__getitem__)
+
+    def _slots_of(self, t: int) -> Tensor:
+        """Every slot trajectory `t` owns, stored or not."""
+        return torch.arange(t * self._m, (t + 1) * self._m, device=self.ctx.device)
+
+    def _store(self, env: int, first: int, t: int) -> None:
+        """Store `env`'s episode up to `first` as trajectory `t`: a new one (`t ==
+        n_trajectories`) or a refresh of a stored one. Nothing changes when no state is
+        valid."""
         steps = self._ep_step[env]
         keep = ((steps >= 0) & (steps <= first)).nonzero(as_tuple=True)[0]
         rows = keep[torch.argsort(steps[keep], stable=True)][-self._m :]
@@ -275,12 +321,16 @@ class OwnSuccess(MethodBase):
             self._ep_extra[env, rows],
         )
         states, valid = prepare_candidates(self.ctx.task, raw)
-        # Invalid rows are dropped; the rest keep their time order and steps-to-reward.
+        # Invalid rows are dropped; the rest keep their time order and steps-to-success.
         rows, states = rows[valid], states.index(valid)
         n = rows.numel()
-        if n == 0:  # no valid state before the reward: nothing to restart from
+        if n == 0:  # no valid state before the success: nothing to restart from
             return
-        t = self._n_traj
+        if t < self._n_traj:
+            self._clear(t)
+        else:
+            self._n_traj += 1
+            self._stored_seq.append(0)
         ids = torch.arange(t * self._m, t * self._m + n, device=self.ctx.device)
         self._qpos[ids] = states.qpos
         self._qvel[ids] = states.qvel
@@ -288,10 +338,29 @@ class OwnSuccess(MethodBase):
         self._steps[ids] = first - steps[rows]
         self._traj_len[t] = n
         self._frontier[t] = n - 1
-        self._stored = torch.cat([self._stored, ids])
-        self._n_traj += 1
+        self._stored_seq[t] = self._n_stores
+        self._n_stores += 1
+        self._last_store_vsteps = vector_steps(self.ctx)
+        lengths = self._traj_len[: self._n_traj].tolist()
+        self._stored = torch.cat(
+            [self._slots_of(u)[:length] for u, length in enumerate(lengths)]
+        )
         if isinstance(self._score, StepsToReward):
             self._score.set_steps(ids, self._steps[ids])
+
+    def _clear(self, t: int) -> None:
+        """Empty stored trajectory `t` before a refresh: outcomes of episodes started from
+        its slots become stale, and its score, success bits and frontier window restart."""
+        slots = self._slots_of(t)
+        self._versions.bump(slots)
+        self._qpos[slots] = 0.0
+        self._qvel[slots] = 0.0
+        self._extra[slots] = 0.0
+        self._steps[slots] = 0
+        self._ever[slots] = False
+        if self._score is not None:
+            self._score.forget(slots)
+        self._frontier_window.forget(torch.tensor([t], device=self.ctx.device))
 
     def _frontier_slots(self) -> Tensor:
         t = torch.arange(self._n_traj, device=self.ctx.device)
