@@ -150,6 +150,27 @@ def test_falling_back_an_env_not_started_from_the_pool_fails_the_window(
         led.take()
 
 
+def test_falling_back_an_env_left_pool_by_an_earlier_reset_fails_the_window() -> None:
+    # Env 0 was noted POOL in a reset that is closed; only this reset's rows can fall back.
+    led = ResetLedger(2, "cpu")
+    led.note(torch.arange(2), POOL)
+    led.close_reset(torch.arange(2))
+    led.note(torch.tensor([1]), POOL)
+    led.fell_back(torch.tensor([0]))
+
+    with pytest.raises(ResetLedgerError, match="1 fallbacks of envs not started"):
+        led.take()
+
+
+def test_falling_back_an_env_twice_in_one_call_fails_the_window() -> None:
+    led = ResetLedger(3, "cpu")
+    led.note(torch.arange(3), POOL)
+    led.fell_back(torch.tensor([1, 1]))
+
+    with pytest.raises(ResetLedgerError, match="2 fallbacks of envs not started"):
+        led.take()
+
+
 def test_falling_back_an_env_never_noted_fails_the_window() -> None:
     led = ResetLedger(2, "cpu")
     led.fell_back(torch.tensor([0]))

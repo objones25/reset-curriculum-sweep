@@ -828,12 +828,15 @@ def test_run_logs_resets_and_episodes_by_source(
     assert sum(r["episodes/pool_n"] for r in rows) > 0
     assert 0.0 <= result.pool_success_share <= 1.0
     assert rec.summary_data["pool_success_share"] == result.pool_success_share
-    # Every reset of the run is counted once: the initial num_envs, then one per episode end.
+    # Every reset of the run is counted once: the initial num_envs, then one per episode end;
+    # every full episode end is settled once, and no staggered (non-full) one.
     resets = sum(
         r["resets/task"] + r["resets/pool"] + r["resets/fallback"] for r in rows
     )
     episodes_settled = sum(r["episodes/task_n"] + r["episodes/pool_n"] for r in rows)
-    assert resets >= NUM_ENVS + episodes_settled
+    assert ends["full"] > 0 and ends["all"] > ends["full"]  # guard: both kinds of end
+    assert resets == NUM_ENVS + ends["all"]
+    assert episodes_settled == ends["full"]
 
 
 def test_plain_ppo_has_task_episodes_and_no_pool_share() -> None:

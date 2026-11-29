@@ -304,14 +304,20 @@ class ResetLedger:
     def fell_back(self, env_ids: Tensor) -> None:
         """`env_ids`, noted POOL in this reset, were served from the task start instead: their
         start source becomes FALLBACK (so their episodes settle as task-side episodes) and the
-        window's counts move from pool to fallback. An env not noted POOL is a violation,
-        raised at `take`."""
+        window's counts move from pool to fallback. A row is a violation, raised at `take`,
+        unless its env was noted POOL in the current (not yet closed) reset and appears once
+        in `env_ids`; only valid rows move."""
         ids = env_ids.to(self.device)
-        from_pool = (self._start[ids] == self.POOL).long()
-        self._window[_W_NOT_POOL] += ids.numel() - from_pool.sum()
-        self._window[_W_POOL] -= from_pool.sum()
-        self._window[_W_FALLBACK] += from_pool.sum()
-        self._start[ids] = self.FALLBACK
+        hits = torch.zeros_like(self._noted).index_add_(0, ids, torch.ones_like(ids))
+        valid = (
+            (self._start[ids] == self.POOL) & (self._noted[ids] == 1) & (hits[ids] == 1)
+        )
+        moved = valid.sum()
+        self._window[_W_NOT_POOL] += ids.numel() - moved
+        self._window[_W_POOL] -= moved
+        self._window[_W_FALLBACK] += moved
+        # where, not a boolean index: a boolean index would sync the host
+        self._start[ids] = torch.where(valid, self.FALLBACK, self._start[ids])
 
     def settle(self, outcomes: Outcomes) -> None:
         """Count `outcomes`' full episodes by the source their env was started from."""
