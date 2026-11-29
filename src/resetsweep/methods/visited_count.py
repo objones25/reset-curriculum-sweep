@@ -210,6 +210,13 @@ class VisitedCount(SlotBuffer):
         lp, _ = self._visit_score.values(torch.arange(size, device=self.ctx.device))
         return lp / lp.sum()
 
+    def _draw_probs(self, size: int) -> Tensor:
+        """The table `reset` draws from: the one built at the last recompute, which the
+        learnability factor can leave behind `slot_probs()` (class docstring)."""
+        if self._cdf is None or self._cdf.numel() != size:
+            return self._probs(size)
+        return torch.diff(self._cdf, prepend=self._cdf.new_zeros(1)) / self._cdf[-1]
+
     def _on_write(
         self, env_ids: Tensor, slot: Tensor, qpos: Tensor, qvel: Tensor, extra: Tensor
     ) -> None:

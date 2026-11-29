@@ -116,6 +116,8 @@ SCORED_METHODS: Final = ("buffer_scored", "walk", "genetic", "ball")
 TRAP_TASK: Final = "maze_trap"
 TWIN_TASK: Final = "maze_trap_twin"
 IC_TASKS: Final = (TRAP_TASK, TWIN_TASK, "maze_infeasible", "maze_coinflip")
+# The first two are logged by the old sweep's runs only (removed in task 20 of the audit
+# fixes, spec section 6); runs without them leave their columns empty (`_ic_metrics`).
 IC_METRICS: Final = (
     "never_succeeded_share",
     "sampling_entropy",
@@ -852,7 +854,12 @@ def _fingerprinted(conn: sqlite3.Connection, runs: Iterable[RunRecord]) -> list[
     for r in runs:
         if r.status != "ok":
             continue
-        if r.group_label is None or r.round is None or r.arm_label is None or r.seed is None:
+        if (
+            r.group_label is None
+            or r.round is None
+            or r.arm_label is None
+            or r.seed is None
+        ):
             raise ValueError(f"run {r.wandb_id} has no group, round, arm or seed")
         out.append(
             {

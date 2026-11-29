@@ -726,21 +726,6 @@ def test_a_refresh_empties_the_trajectorys_frontier_window(make_ctx: MakeCtx) ->
     assert ids.tolist() == [1]
 
 
-def test_a_refresh_clears_the_success_bits_of_the_replaced_trajectory(
-    make_ctx: MakeCtx,
-) -> None:
-    m = _full(make_ctx, max_trajectories=1)  # slots 0, 1
-    _, ids = m.reset(torch.tensor([6]), None)
-    m.reset(torch.tensor([6]), _outcomes([6], ic_ids=ids.tolist(), success=[True]))
-    before = m.diagnostics()["never_succeeded_share"]
-    _advance(m.ctx, 2.0)
-
-    _episode(m, env=3, success=True, offers_at=[8, 16])
-
-    assert before == 0.5
-    assert m.diagnostics()["never_succeeded_share"] == 1.0
-
-
 def test_update_tells_the_score_which_table_rows_are_filled(
     make_ctx: MakeCtx, fixed_score: MakeScore
 ) -> None:

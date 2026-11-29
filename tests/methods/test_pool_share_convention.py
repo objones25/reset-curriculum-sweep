@@ -1,6 +1,8 @@
-"""`results.derived.effective_pool_share` reads `ic/sampling_entropy` as the methods log it.
-These tests take the entropy from the real `diagnostics()`, so a change to what the methods
-log (the task-start atom, the weighting, the unit) fails here and not silently in a table."""
+"""`results.derived.effective_pool_share` reads `method/effective_pool_share` as the methods
+log it (since task 20; the old sweep's runs log `ic/sampling_entropy`, which `derived` still
+reads). These tests take the share from the real `diagnostics()` and check it against the
+methods' own draw, so a change to what the methods log (the pool it is over, the weighting)
+fails here and not silently in a table."""
 
 import json
 import math
@@ -31,7 +33,7 @@ def _effective_number(probs: Tensor) -> float:
 def _share_from(method: str, p_task: float, diag: dict[str, float]) -> float | None:
     """The share `derived` computes from a run whose summary holds this `diagnostics()`."""
     summary = {
-        "ic/sampling_entropy": diag["sampling_entropy"],
+        "method/effective_pool_share": diag["effective_pool_share"],
         "method/buffer_size": diag["buffer_size"],
     }
     return effective_pool_share(_record(method, p_task, summary))
@@ -177,7 +179,7 @@ def test_pool_share_matches_own_success_draw_weights(make_ctx: MakeCtx) -> None:
         method = _own_success(make_ctx, p_task, "uniform")
         diag = method.diagnostics()
         assert diag["buffer_size"] == 5.0
-        weights = method._weights(method._candidates())  # pyright: ignore[reportPrivateUsage] # the draw the entropy is of
+        weights = method._weights(method._candidates())  # pyright: ignore[reportPrivateUsage] # the draw the share is of
         assert weights.numel() == 5 and float(weights.max()) > float(weights.min())
         share = _share_from("own_success", p_task, diag)
         assert share is not None
@@ -192,11 +194,11 @@ def test_pool_share_of_frontier_order_is_over_all_stored_states(
     torch.manual_seed(0)
     method = _own_success(make_ctx, 0.5, "frontier")
     diag = method.diagnostics()
-    weights = method._weights(method._candidates())  # pyright: ignore[reportPrivateUsage] # the draw the entropy is of
+    weights = method._weights(method._candidates())  # pyright: ignore[reportPrivateUsage] # the draw the share is of
     assert (weights.numel(), diag["buffer_size"]) == (2, 5.0)
     share = _share_from("own_success", 0.5, diag)
     assert share is not None
     assert abs(share - _effective_number(weights) / 5) < 1e-6
     # The two frontier states tie, so the draw is exactly uniform and the share is exactly the
-    # 0.4 bound; 1e-6 covers the float32 logging of the entropy (about 1.5e-9 off here).
+    # 0.4 bound; 1e-6 covers float32 rounding.
     assert share == pytest.approx(0.4, abs=1e-6)

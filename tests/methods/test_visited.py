@@ -146,15 +146,17 @@ def test_visited_round_trips_task_extra_with_its_state(make_ctx: MakeCtx) -> Non
     assert torch.unique(states.extra, dim=0).shape[0] == 3
 
 
-def test_visited_entropy_is_log_buffer_size_when_p_task_zero(make_ctx: MakeCtx) -> None:
-    import math
-
+def test_visited_reports_its_buffer_size_and_no_draw_concentration(
+    make_ctx: MakeCtx,
+) -> None:
+    # Its draw is uniform over the ring, so a concentration would be 1 by construction.
     method = Visited(make_ctx(num_envs=4, p_task=0.0), capacity=8)
     _offer(method, [0.1, 0.2, 0.3, 0.4])
 
     diag = method.diagnostics()
 
-    assert diag["sampling_entropy"] == pytest.approx(math.log(4))
+    assert diag["buffer_size"] == 4.0
+    assert not {"effective_pool_share", "max_draw_prob", "trusted_share"} & diag.keys()
 
 
 @pytest.mark.parametrize(

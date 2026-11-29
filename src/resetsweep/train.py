@@ -759,9 +759,9 @@ def _iteration_metrics(
     # spec section 6: resets by source and full episodes by start source, this iteration's
     # window (the ledger's one host sync per iteration). Not in the fingerprint (task 8).
     data.update(parts.resets.take())
+    # spec section 6: no `ic/sampling_entropy` or `ic/never_succeeded_share` any more; the
+    # draw's concentration and trust arrive as `method/*` diagnostics.
     diag = parts.method.diagnostics()
-    data["ic/never_succeeded_share"] = diag.pop("never_succeeded_share")
-    data["ic/sampling_entropy"] = diag.pop("sampling_entropy")
     # Namespaced apart so a key both report can never overwrite the other.
     for k, v in diag.items():
         data[k if k.startswith("side/") else f"method/{k}"] = float(v)

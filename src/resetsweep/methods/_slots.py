@@ -15,6 +15,7 @@ from torch import Tensor
 from resetsweep.methods.base import (
     TASK_START_IC_ID,
     MethodContext,
+    draw_concentration,
     mix_task_start,
     to_device,
 )
@@ -218,7 +219,6 @@ class SlotBuffer(Visited):
         self._ic_qvel = torch.zeros(ic_capacity, self._qvel.shape[1], device=d)
         self._ic_extra = torch.zeros(ic_capacity, self._extra.shape[1], device=d)
         self._versions = ICVersions(ic_capacity, ctx.num_envs, d, owner=self.name)
-        self._ever = torch.zeros(ic_capacity + 1, dtype=torch.bool, device=d)
         self._filled_at = torch.zeros(ic_capacity, dtype=torch.long, device=d)  # vsteps
         self._lifetime_vsteps_total = 0
         self._replaced_total = 0
@@ -245,7 +245,6 @@ class SlotBuffer(Visited):
         if outcomes is not None:
             fresh = self._versions.drop_stale(outcomes)
             self._score.record(fresh)
-            self._track(fresh)
             self._on_outcomes(fresh)
         if self._ic_size == 0:
             n = env_ids.numel()
@@ -295,9 +294,10 @@ class SlotBuffer(Visited):
 
     def diagnostics(self) -> dict[str, float]:
         """`buffer_size`: filled IC slots; `ring_size`: visited states in the ring.
-        `sampling_entropy`: nats over the task-start atom (p_task) plus each filled IC
-        ((1 - p_task) * slot_probs); 0.0 before the first promotion. `never_succeeded_share`:
-        filled ICs with no success since promoted (NaN when empty). `stale_outcome_share`:
+        `effective_pool_share` and `max_draw_prob`: `draw_concentration` of the draw over
+        the filled ICs (`_draw_probs`, before p_task); `trusted_share`: filled ICs the
+        method trusts (`_trusted_slots`) over `buffer_size`; all three NaN before the first
+        promotion. `stale_outcome_share`:
         cumulative share of IC-started outcomes dropped because the IC was replaced.
         `slot_lifetime_episodes`: mean fill-to-replacement life of every replaced slot so
         far, in episode lengths (NaN before the first replacement). `promote_rejected_total`:
@@ -306,23 +306,22 @@ class SlotBuffer(Visited):
         includes ring states the full check would reject: offers run only the cheap check,
         which differs from `is_valid` only on contact tasks (`arm`, `claw`)."""
         size = self._ic_size
-        entropy = 0.0
+        nan = float("nan")
+        draw = {"effective_pool_share": nan, "max_draw_prob": nan}
+        trusted = nan
         if size > 0:
-            p_task = self.ctx.p_task
-            p = self._probs(size) * (1.0 - p_task)
-            entropy = -float(torch.special.xlogy(p, p).sum())
-            entropy -= p_task * math.log(p_task) if p_task > 0 else 0.0
-        never = float((~self._ever[:size]).float().mean()) if size > 0 else float("nan")
+            draw = draw_concentration(self._draw_probs(size))
+            trusted = float(self._trusted_slots(size).float().mean())
         stale = self._versions.stale_share()
         lifetime = float("nan")
         if self._replaced_total > 0:
             per_episode = self._replaced_total * self.ctx.task.max_steps
             lifetime = self._lifetime_vsteps_total / per_episode
         return {
-            "sampling_entropy": entropy,
             "buffer_size": float(size),
             "ring_size": float(int(self._size)),
-            "never_succeeded_share": never,
+            **draw,
+            "trusted_share": trusted,
             "stale_outcome_share": stale,
             "slot_lifetime_episodes": lifetime,
             "promote_rejected_total": float(self._promote_rejected_total),
@@ -382,7 +381,6 @@ class SlotBuffer(Visited):
         self._ic_qvel[targets] = self._qvel[candidates]
         self._ic_extra[targets] = self._extra[candidates]
         self._versions.bump(targets)
-        self._ever[targets] = False
         self._score.forget(targets)
         self._on_promote(targets, candidates)
         self._after_promotion()
@@ -428,12 +426,6 @@ class SlotBuffer(Visited):
             order = order[torch.argsort(priority[order], stable=True)]
         return order[:quota]
 
-    def _track(self, outcomes: Outcomes) -> None:
-        successes = torch.zeros_like(self._ever, dtype=torch.long)
-        successes.index_add_(0, self._recorded_slots(outcomes), outcomes.success.long())
-        self._ever |= successes > 0
-        self._ever[self._ic_capacity] = False
-
     def _recorded_slots(self, outcomes: Outcomes) -> Tensor:
         """Each outcome's IC slot, or the spare row `ic_capacity` for rows scores ignore."""
         keep = outcomes.full & (outcomes.ic_ids >= 0)
@@ -443,6 +435,17 @@ class SlotBuffer(Visited):
 
     def _probs(self, size: int) -> Tensor:
         raise NotImplementedError
+
+    def _draw_probs(self, size: int) -> Tensor:
+        """`(size,)` the distribution `reset` draws filled slots from now (diagnostics only).
+        Default: `_probs(size)`."""
+        return self._probs(size)
+
+    def _trusted_slots(self, size: int) -> Tensor:
+        """`(size,)` bool: the filled slots whose score the method trusts (diagnostics only).
+        Default: the score's own trust."""
+        _, trusted = self._score.values(torch.arange(size, device=self.ctx.device))
+        return trusted
 
     def _eligible(self, size: int) -> Tensor:
         """`(size,)` bool: which filled slots may be replaced now. Default: all."""

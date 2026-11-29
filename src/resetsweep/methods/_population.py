@@ -38,7 +38,7 @@ Contract (train.py relies on it):
   `task.start_box` and accepted by `task.is_valid`, and (when `screen_seconds > 0`) passes
   a zero-action hold screen with `speed_max` = the largest |qvel| bound of `start_box`.
   Rejected children are redrawn up to `tries` times, then fall back to `task.sample_start`.
-- Replacing a slot bumps its version (`ICVersions`), clears its ever-succeeded bit and calls
+- Replacing a slot bumps its version (`ICVersions`), clears its outcome count and calls
   `score.forget`; outcomes and cells from episodes that started on the old IC become -1.
 
 Host syncs: `reset` adds none beyond `mix_task_start`'s. `update` syncs freely, but only
@@ -164,7 +164,6 @@ class PopulationMixin(MethodBase):
         self._extra = start.extra.clone()
         self._nq = self._qpos.shape[1]
         self._versions = ICVersions(k, ctx.num_envs, d, owner=self.name)
-        self._ever = torch.zeros(k + 1, dtype=torch.bool, device=d)
         # fresh full outcomes per slot since it was filled; row k collects ignored rows
         self._n_outcomes = torch.zeros(k + 1, dtype=torch.long, device=d)
         box = ctx.task.start_box
@@ -243,9 +242,9 @@ class PopulationMixin(MethodBase):
         return StartStates(self._qpos.clone(), self._qvel.clone(), self._extra.clone())
 
     def diagnostics(self) -> dict[str, float]:
-        """`buffer_size`: K. `sampling_entropy`: nats over the task-start atom (p_task) and
-        K equal IC atoms ((1 - p_task) / K each). `never_succeeded_share`: ICs with no
-        success since they entered the population. `stale_outcome_share`: cumulative share
+        """`buffer_size`: K. `trusted_share`: slots the score trusts over K (W4 section 11,
+        instrument 2); no draw concentration, since the draw is uniform over the population
+        (spec 5.3). `stale_outcome_share`: cumulative share
         of IC-started outcomes dropped because the IC was replaced. `replaced_total`:
         slots replaced so far (children and `replace` calls); `fallback_total`: children
         that fell back to a task start after `tries` rejected proposals.
@@ -258,14 +257,10 @@ class PopulationMixin(MethodBase):
         last counted skip: `plans_skipped_too_few_measured` (exploring, but fewer than 2
         slots with a fresh outcome) and `plans_skipped_score_plan_empty` (informative, but
         `_plan` returned None), summed in `plans_skipped`."""
-        p_task = self.ctx.p_task
-        entropy = -p_task * math.log(p_task) if p_task > 0 else 0.0
-        if p_task < 1:
-            entropy -= (1 - p_task) * math.log((1 - p_task) / self._k)
+        _, trusted = self._score.values(torch.arange(self._k, device=self.ctx.device))
         return {
-            "sampling_entropy": entropy,
             "buffer_size": float(self._k),
-            "never_succeeded_share": float((~self._ever[: self._k]).float().mean()),
+            "trusted_share": float(trusted.float().mean()),
             "stale_outcome_share": self._versions.stale_share(),
             "replaced_total": float(self._replaced_total),
             "fallback_total": float(self._fallback_total),
@@ -476,7 +471,6 @@ class PopulationMixin(MethodBase):
         self._qvel[slots] = states.qvel
         self._extra[slots] = states.extra
         self._versions.bump(slots)
-        self._ever[slots] = False
         self._n_outcomes[slots] = 0
         self._score.forget(slots)
         self._replaced_total += slots.numel()
@@ -486,8 +480,4 @@ class PopulationMixin(MethodBase):
         slot = torch.where(
             keep, outcomes.ic_ids, torch.full_like(outcomes.ic_ids, self._k)
         )
-        successes = torch.zeros_like(self._ever, dtype=torch.long)
-        successes.index_add_(0, slot, outcomes.success.long())
-        self._ever |= successes > 0
-        self._ever[self._k] = False
         self._n_outcomes.index_add_(0, slot, torch.ones_like(slot))

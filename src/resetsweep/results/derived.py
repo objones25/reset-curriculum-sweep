@@ -6,10 +6,14 @@ does not apply to the run's method: a value is never made up.
 
 Formulas checked against the code that logs their inputs:
 
-- **Effective pool share.** `ic/sampling_entropy` is, for the methods that draw from their
-  pool with unequal weights (`methods/_slots.py` `diagnostics`, used by `buffer_scored` and
-  `visited_count`; `methods/own_success.py` `diagnostics`; `phased` reports whichever of the
-  two is active), the entropy in nats over one atom for the task start (probability
+- **Effective pool share.** Runs since task 20 of the audit fixes log it directly as
+  `method/effective_pool_share` (`methods.base.draw_concentration`: `exp(H(q)) /
+  buffer_size` over the pool draw `q`, before `p_task`), and log no `ic/sampling_entropy`;
+  the logged value is read as it is. The old sweep's runs log only the entropy, from which
+  the same share is derived as follows. `ic/sampling_entropy` was, for the methods that
+  draw from their pool with unequal weights (before task 20: `methods/_slots.py`
+  `diagnostics`, used by `buffer_scored` and `visited_count`; `methods/own_success.py`
+  `diagnostics`; `phased` reports whichever of the two is active), the entropy in nats over one atom for the task start (probability
   `p_task`) and one per pool entry (`(1 - p_task) * q_i`, the `q_i` summing to 1):
 
       H = -p ln p - sum_i (1 - p) q_i ln((1 - p) q_i) = Hb(p) + (1 - p) H(q)
@@ -41,6 +45,7 @@ from resetsweep.scores.side_models import (
 )
 from resetsweep.sweep.arms import DENSE_TASKS
 
+LOGGED_POOL_SHARE: Final = "method/effective_pool_share"
 POOL_SHARE_METHODS: Final = frozenset(
     {"buffer_scored", "visited_count", "own_success", "phased"}
 )
@@ -141,10 +146,15 @@ def env_steps_per_s(run: RunRecord) -> float | None:
 
 
 def effective_pool_share(run: RunRecord) -> float | None:
-    """`exp((H - Hb(p_task)) / (1 - p_task)) / buffer_size` (module docstring), for
-    `POOL_SHARE_METHODS` only. None for an empty pool and for `p_task` = 1."""
+    """`method/effective_pool_share` when the run logged that key (since task 20; None when
+    it is NaN, an empty pool), else, for the old sweep's runs, `exp((H - Hb(p_task)) / (1 -
+    p_task)) / buffer_size` from `ic/sampling_entropy` (module docstring): None for an empty
+    pool and for `p_task` = 1. For `POOL_SHARE_METHODS` only."""
     if run.method not in POOL_SHARE_METHODS:
         return None
+    summary = _json(run.summary_json)
+    if LOGGED_POOL_SHARE in summary:
+        return _number(summary[LOGGED_POOL_SHARE])
     entropy = _logged(run, "ic/sampling_entropy")
     size = _logged(run, "method/buffer_size")
     p_task = _number(_json(run.method_kw).get("p_task", P_TASK_DEFAULT))

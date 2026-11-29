@@ -156,6 +156,22 @@ def test_effective_pool_share_only_for_the_methods_whose_draw_is_not_uniform():
     ) == pytest.approx(1.0)
 
 
+def test_effective_pool_share_is_read_as_logged_by_runs_after_task_20():
+    # Runs since task 20 log the share itself (`methods.base.draw_concentration`) and no
+    # entropy; it wins over an entropy when a summary has both.
+    summary = {"method/effective_pool_share": 0.3, "method/buffer_size": 64}
+    assert effective_pool_share(_run(summary=summary)) == pytest.approx(0.3)
+    both = {**summary, "ic/sampling_entropy": _entropy(0.5, [1 / 64] * 64)}
+    assert effective_pool_share(_run(summary=both)) == pytest.approx(0.3)
+    assert effective_pool_share(_run("ball", "rnd", summary=summary)) is None
+
+
+def test_effective_pool_share_is_none_for_a_new_run_with_an_empty_pool():
+    # Since task 20 an empty pool logs NaN (W&B: the text "NaN") and no entropy.
+    summary = {"method/effective_pool_share": "NaN", "method/buffer_size": 0}
+    assert effective_pool_share(_run(summary=summary)) is None
+
+
 @pytest.mark.parametrize(
     ("summary", "method_kw"),
     [

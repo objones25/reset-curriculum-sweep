@@ -122,6 +122,8 @@ class BufferScored(SlotBuffer):
         self._disc_count = torch.zeros(rows, device=d)
         self._disc_success = torch.zeros(rows, device=d)
         self._stamp = torch.zeros(rows, dtype=torch.long, device=d)  # C_i
+        # Ever succeeded since promoted, the rehearsal rule's first condition.
+        self._ever = torch.zeros(rows, dtype=torch.bool, device=d)
         self._episodes = 0  # c
 
     def reset(
@@ -140,6 +142,9 @@ class BufferScored(SlotBuffer):
         ids = torch.arange(self._ic_size, device=self.ctx.device)
         diag["rehearsal_candidates"] = float(self._forgotten(ids).sum())
         return diag
+
+    def _trusted_slots(self, size: int) -> Tensor:
+        return self._trusted(torch.arange(size, device=self.ctx.device))
 
     def _trusted(self, ids: Tensor) -> Tensor:
         _, score_trusted = self._score.values(ids)
@@ -200,6 +205,8 @@ class BufferScored(SlotBuffer):
         self._disc_count = decay * self._disc_count + n_new
         self._disc_success = decay * self._disc_success + s_new
         self._count += n_new.long()
+        self._ever |= s_new > 0
+        self._ever[self._ic_capacity] = False
 
     def _on_promote(self, targets: Tensor, candidates: Tensor) -> None:
         del candidates
@@ -207,6 +214,7 @@ class BufferScored(SlotBuffer):
         self._disc_count[targets] = 0.0
         self._disc_success[targets] = 0.0
         self._stamp[targets] = self._episodes
+        self._ever[targets] = False
 
 
 def _normalise_or(weights: Tensor, fallback: Tensor) -> Tensor:

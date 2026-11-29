@@ -4,12 +4,22 @@ from typing import Any
 
 import pytest
 import torch
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from outcomes_factory import MakeOutcomes
 
-from resetsweep.methods.base import METHODS, MethodContext, mix_task_start
+from resetsweep.methods.base import (
+    METHODS,
+    MethodContext,
+    draw_concentration,
+    mix_task_start,
+)
 from resetsweep.methods.point import Point
 from resetsweep.methods.proposal import Ball
 from resetsweep.methods.uniform import Uniform
+from resetsweep.scores.base import SCORES
+from resetsweep.sweep.pilot import PILOT_ARMS
+from resetsweep.train import score_capacity
 from resetsweep.types import ResetLedger, StartStates
 
 MakeCtx = Callable[..., MethodContext]
@@ -126,8 +136,7 @@ def test_diagnostics_have_required_keys(make_ctx: MakeCtx, cls: type) -> None:
 
     diag = method.diagnostics()
 
-    assert {"sampling_entropy", "buffer_size", "never_succeeded_share"} <= set(diag)
-    assert diag["sampling_entropy"] == 0.0
+    assert "buffer_size" in diag
     assert diag["buffer_size"] == 0.0
 
 
@@ -264,3 +273,138 @@ def test_replacing_slots_does_not_reset_the_wasted_share(
     out = ctx.resets.take()
     assert (out["episodes/pool_n"], out["resets/wasted_share"]) == (16, 0.5)
     assert math.isnan(out["episodes/task_success"])
+
+
+# --- the diagnostics contract (spec section 6) -------------------------------------------------
+
+METHODS.load("resetsweep.methods")
+SCORES.load("resetsweep.scores")
+
+
+def _build_any(name: str, make_ctx: MakeCtx) -> Any:
+    """`name` as the pilot runs it (`PILOT_ARMS`: its settings and score), on 8 envs."""
+    arm_kw, score_name, score_kw = PILOT_ARMS[name]
+    settings_kw = dict(arm_kw)
+    p_task = float(settings_kw.pop("p_task", 0.5))
+    num_envs = 8
+    score = None
+    if score_name is not None:
+        ctx = make_ctx(num_envs=num_envs)
+        capacity = score_capacity(
+            name, task=ctx.task, num_envs=num_envs, method_kw=settings_kw
+        )
+        score = SCORES.construct(
+            score_name, capacity=capacity, device="cpu", **dict(score_kw)
+        )
+    ctx = make_ctx(num_envs=num_envs, p_task=p_task, score=score)
+    return METHODS.construct(name, ctx, **settings_kw)
+
+
+@pytest.mark.parametrize("name", sorted(METHODS.names()))
+def test_no_method_reports_the_removed_keys(name: str, make_ctx: MakeCtx) -> None:
+    d = _build_any(name, make_ctx).diagnostics()
+
+    assert "buffer_size" in d
+    assert not {"sampling_entropy", "never_succeeded_share"} & d.keys()
+
+
+def _build_population(
+    method: str, make_ctx: MakeCtx, fixed_score: Callable[[int], Any], *, k: int
+) -> Any:
+    ctx = make_ctx(num_envs=4 * k, p_task=0.0, score=fixed_score(k))
+    return METHODS.construct(method, ctx)
+
+
+@pytest.mark.parametrize("method", ["ball", "genetic", "walk"])
+def test_population_methods_report_trusted_share(
+    method: str, make_ctx: MakeCtx, fixed_score: Callable[[int], Any]
+) -> None:
+    # review 1, coverage gap 3
+    m = _build_population(method, make_ctx, fixed_score, k=20)
+    m._score.trusted[:] = False
+    m._score.trusted[:5] = True
+
+    assert m.diagnostics()["trusted_share"] == 0.25
+    m._score.trusted[:] = False
+    assert m.diagnostics()["trusted_share"] == 0.0
+
+
+@pytest.mark.parametrize("method", ["ball", "genetic", "walk"])
+def test_population_methods_report_no_draw_concentration(
+    method: str, make_ctx: MakeCtx, fixed_score: Callable[[int], Any]
+) -> None:
+    # Their draw is uniform over the population (spec 5.3): the share would be 1 always.
+    d = _build_population(method, make_ctx, fixed_score, k=4).diagnostics()
+
+    assert not {"effective_pool_share", "max_draw_prob"} & d.keys()
+
+
+def test_draw_concentration() -> None:
+    assert draw_concentration(torch.full((8,), 1 / 8)) == {
+        "effective_pool_share": pytest.approx(1.0),
+        "max_draw_prob": pytest.approx(0.125),
+    }
+    d = draw_concentration(torch.tensor([0.5, 0.25, 0.25, 0.0]))
+    # exp(H) = exp(1.5 ln 2) = 2^1.5 = 2.828427; the zero entry adds nothing (0 log 0 = 0)
+    assert d["effective_pool_share"] == pytest.approx(2.828427 / 4, abs=1e-5)
+    assert d["max_draw_prob"] == pytest.approx(0.5)
+
+
+@settings(max_examples=50, deadline=None)
+@given(n=st.integers(min_value=1, max_value=4096))
+def test_draw_concentration_of_a_uniform_draw_is_the_whole_pool(n: int) -> None:
+    d = draw_concentration(torch.full((n,), 1.0 / n))
+
+    assert d["effective_pool_share"] == pytest.approx(1.0, rel=1e-5)
+    assert d["max_draw_prob"] == pytest.approx(1.0 / n, rel=1e-5)
+
+
+@settings(max_examples=50, deadline=None)
+@given(data=st.data(), n=st.integers(min_value=1, max_value=4096))
+def test_draw_concentration_of_a_one_hot_draw_is_one_entry(
+    data: st.DataObject, n: int
+) -> None:
+    probs = torch.zeros(n)
+    probs[data.draw(st.integers(min_value=0, max_value=n - 1))] = 1.0
+
+    d = draw_concentration(probs)
+
+    assert d["effective_pool_share"] == pytest.approx(1.0 / n, rel=1e-6)
+    assert d["max_draw_prob"] == 1.0
+
+
+@settings(max_examples=50, deadline=None)
+@given(
+    weights=st.lists(
+        st.floats(min_value=0.0, max_value=1.0), min_size=1, max_size=64
+    ).filter(lambda w: sum(w) > 1e-3)
+)
+def test_draw_concentration_lies_between_one_entry_and_the_whole_pool(
+    weights: list[float],
+) -> None:
+    p = torch.tensor(weights, dtype=torch.float64)
+    p = p / p.sum()
+
+    d = draw_concentration(p)
+
+    n = len(weights)
+    assert 1.0 / n - 1e-9 <= d["effective_pool_share"] <= 1.0 + 1e-9
+    assert d["max_draw_prob"] == pytest.approx(float(p.max()))
+
+
+@pytest.mark.parametrize(
+    "probs",
+    [
+        torch.tensor([0.5, 0.25]),  # sums to 0.75
+        torch.tensor([0.5, float("nan"), 0.5]),
+        torch.tensor([float("inf"), 0.0]),
+        torch.tensor([1.5, -0.5]),  # sums to 1, but one entry is negative
+        torch.zeros(0),
+        torch.full((2, 2), 0.25),  # not one-dimensional
+    ],
+)
+def test_draw_concentration_rejects_what_is_not_a_distribution(
+    probs: torch.Tensor,
+) -> None:
+    with pytest.raises(ValueError, match="draw_concentration"):
+        draw_concentration(probs)

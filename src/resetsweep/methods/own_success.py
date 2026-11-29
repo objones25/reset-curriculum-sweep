@@ -29,8 +29,8 @@ one, at most one per 2.0 episode lengths"). Once the table is full, a captured s
 stored only when `refresh_every_episodes * task.max_steps` vector steps (`interval_vsteps`,
 the decimal count rounded up; `vector_steps`, read from the step counter) have passed since
 the table last changed. It then takes the place of the trajectory stored longest ago: all
-`M` of that trajectory's slots get a version bump and `score.forget`, its success bits and
-frontier window are cleared, and its frontier restarts at the new trajectory's last state.
+`M` of that trajectory's slots get a version bump and `score.forget`, its frontier window
+is cleared, and its frontier restarts at the new trajectory's last state.
 At most one refresh per reset call, and with the mark set by it, at most one per interval.
 The mark is the vector step of the last store, a fill or a refresh, and it moves only when a
 store changes the table: a due success whose states are all invalid leaves it, so the next
@@ -57,7 +57,6 @@ inside the trajectory, and the window empties whenever the index moves.
 """
 
 import dataclasses
-import math
 from typing import Literal
 
 import torch
@@ -69,6 +68,7 @@ from resetsweep.methods.base import (
     TASK_START_IC_ID,
     MethodBase,
     MethodContext,
+    draw_concentration,
     mix_task_start,
     to_device,
 )
@@ -165,7 +165,6 @@ class OwnSuccess(MethodBase):
         self._qvel = torch.zeros(capacity, nv, device=d)
         self._extra = torch.zeros(capacity, ne, device=d)
         self._steps = torch.zeros(capacity, dtype=torch.long, device=d)
-        self._ever = torch.zeros(capacity + 1, dtype=torch.bool, device=d)
         self._versions = ICVersions(capacity, n_env, d, owner=self.name)
         self._n_traj = 0
         self._stored = torch.zeros(0, dtype=torch.long, device=d)  # filled slot ids
@@ -207,7 +206,6 @@ class OwnSuccess(MethodBase):
             fresh = self._versions.drop_stale(outcomes)
             if self._score is not None:
                 self._score.record(fresh)
-            self._track(fresh)
             if self._order == "frontier" and self._n_traj > 0:
                 self._move_frontiers(fresh)
         self.capture(env_ids, outcomes)
@@ -270,32 +268,42 @@ class OwnSuccess(MethodBase):
 
     def diagnostics(self) -> dict[str, float]:
         """`buffer_size`: stored states; `trajectories`: stored trajectories.
-        `sampling_entropy`: nats over the task-start atom (p_task) plus each candidate
-        ((1 - p_task) * draw weight); 0.0 while inert. `never_succeeded_share`: stored
-        states with no success from them yet (NaN while inert). `frontier_steps_to_reward`
+        `effective_pool_share` and `max_draw_prob`: `draw_concentration` of the draw over
+        every stored state (before p_task), a state that is not a candidate counting with
+        weight 0, so in frontier order the share is at most trajectories / stored states.
+        `trusted_share` (with a score only): stored states the score trusts over
+        `buffer_size`. All NaN while inert. `frontier_steps_to_reward`
         (frontier order, its key unchanged): mean steps-to-success of the frontier states
         (NaN while inert)."""
         n_stored = self._stored.numel()
-        entropy = 0.0
-        never = float("nan")
-        frontier_steps = float("nan")
+        nan = float("nan")
+        draw = {"effective_pool_share": nan, "max_draw_prob": nan}
+        trusted = nan
+        frontier_steps = nan
         if n_stored > 0:
-            p_task = self.ctx.p_task
-            p = self._weights(self._candidates()) * (1.0 - p_task)
-            entropy = -float(torch.special.xlogy(p, p).sum())
-            entropy -= p_task * math.log(p_task) if p_task > 0 else 0.0
-            never = float((~self._ever[self._stored]).float().mean())
+            draw = draw_concentration(self._stored_draw_probs())
+            if self._score is not None:
+                _, trusted_ids = self._score.values(self._stored)
+                trusted = float(trusted_ids.float().mean())
             front = self._frontier_slots()
             frontier_steps = float(self._steps[front].float().mean())
         diag = {
-            "sampling_entropy": entropy,
             "buffer_size": float(n_stored),
-            "never_succeeded_share": never,
+            **draw,
             "trajectories": float(self._n_traj),
         }
+        if self._score is not None:
+            diag["trusted_share"] = trusted
         if self._order == "frontier":
             diag["frontier_steps_to_reward"] = frontier_steps
         return diag
+
+    def _stored_draw_probs(self) -> Tensor:
+        """`(buffer_size,)` the draw's weight of each stored state, in `_stored` order."""
+        table = torch.zeros(self._capacity, device=self.ctx.device)
+        cands = self._candidates()
+        table[cands] = self._weights(cands)
+        return table[self._stored]
 
     @property
     def n_trajectories(self) -> int:
@@ -354,14 +362,13 @@ class OwnSuccess(MethodBase):
 
     def _clear(self, t: int) -> None:
         """Empty stored trajectory `t` before a refresh: outcomes of episodes started from
-        its slots become stale, and its score, success bits and frontier window restart."""
+        its slots become stale, and its score and frontier window restart."""
         slots = self._slots_of(t)
         self._versions.bump(slots)
         self._qpos[slots] = 0.0
         self._qvel[slots] = 0.0
         self._extra[slots] = 0.0
         self._steps[slots] = 0
-        self._ever[slots] = False
         if self._score is not None:
             self._score.forget(slots)
         self._frontier_window.forget(torch.tensor([t], device=self.ctx.device))
@@ -395,16 +402,6 @@ class OwnSuccess(MethodBase):
         )
         idx = cands[pick]
         return StartStates(self._qpos[idx], self._qvel[idx], self._extra[idx]), idx
-
-    def _track(self, outcomes: Outcomes) -> None:
-        keep = outcomes.full & (outcomes.ic_ids >= 0)
-        slot = torch.where(
-            keep, outcomes.ic_ids, torch.full_like(outcomes.ic_ids, self._capacity)
-        )
-        successes = torch.zeros_like(self._ever, dtype=torch.long)
-        successes.index_add_(0, slot, outcomes.success.long())
-        self._ever |= successes > 0
-        self._ever[self._capacity] = False
 
     def _move_frontiers(self, outcomes: Outcomes) -> None:
         ic = outcomes.ic_ids

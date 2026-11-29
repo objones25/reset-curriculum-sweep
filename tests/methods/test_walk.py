@@ -224,13 +224,8 @@ def test_walk_diagnostics_report_population(
 
     diag = method.diagnostics()
 
-    # entropy of {task: 0.5, each of 4 ICs: 0.125}
-    expected = -(
-        0.5 * torch.log(torch.tensor(0.5)) + 4 * 0.125 * torch.log(torch.tensor(0.125))
-    )
     assert diag["buffer_size"] == 4.0
-    assert diag["sampling_entropy"] == pytest.approx(float(expected))
-    assert diag["never_succeeded_share"] == pytest.approx(1.0)
+    assert diag["trusted_share"] == 1.0  # FixedScore trusts every slot
 
 
 def test_walk_high_parent_power_draws_every_parent_from_the_best_kept_ic(

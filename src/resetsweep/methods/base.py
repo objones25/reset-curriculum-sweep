@@ -14,6 +14,7 @@ below its fill, inert) and it goes to the task start without a `p_task` draw. `v
 pool rows keep ic id -1, so the ic id does not tell the source; the ledger does.
 """
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import ClassVar, Protocol
@@ -39,6 +40,9 @@ P_TASK_DEFAULT = 0.5
 P_TASK_SWEEP = (0.0, 0.2, 0.5, 0.8, 1.0)
 TASK_START_IC_ID = -1
 SPREAD_EPS = 1e-8
+# A float32 draw over 2**16 entries sums to 1 within about 1e-4; a real mistake (a missing
+# renormalisation, a dropped share) is off by far more.
+PROBS_SUM_ATOL = 1e-3
 
 DrawFn = Callable[[Tensor], tuple[StartStates, Tensor]]
 """A pool draw for the rows `mix_task_start` sends to the pool: given those rows' env ids
@@ -74,14 +78,14 @@ class MethodContext:
 class Method(Protocol):
     """Contract between a reset method and `VecEnv` / the training loop.
 
-    `diagnostics()` must return at least these keys (all floats):
-
-    - `sampling_entropy`: Shannon entropy in nats of the discrete distribution the next
-      reset draws from, over the method's pool entries plus one atom for "the task start
-      distribution". 0.0 for a method with no pool.
-    - `buffer_size`: number of states or ICs currently held in the method's pool (0 if none).
-    - `never_succeeded_share`: share of tracked pool entries with no recorded success; NaN
-      when the method tracks no per-entry outcomes.
+    `diagnostics()` returns floats and must contain `buffer_size`: the number of states or
+    ICs currently held in the method's pool (0 if none). A method whose pool draw is not
+    uniform (`buffer_scored`, `visited_count`, `own_success`) adds `draw_concentration` of
+    that draw over its pool, and `trusted_share`, the share of its pool its score trusts,
+    when it has a score; both NaN while the pool is empty. `ball`, `genetic` and `walk`
+    draw uniformly over their population, so they add `trusted_share` only (spec section
+    6; W4 section 11, instrument 2). Diagnostics only read state: they never draw from
+    `ctx.gen` or change what the method does next.
     """
 
     name: str
@@ -150,11 +154,7 @@ class MethodBase:
         return None
 
     def diagnostics(self) -> dict[str, float]:
-        return {
-            "sampling_entropy": 0.0,
-            "buffer_size": 0.0,
-            "never_succeeded_share": float("nan"),
-        }
+        return {"buffer_size": 0.0}
 
 
 def mix_task_start(
@@ -214,3 +214,29 @@ def to_device(states: StartStates, device: str) -> StartStates:
     return StartStates(
         states.qpos.to(device), states.qvel.to(device), states.extra.to(device)
     )
+
+
+def draw_concentration(probs: Tensor) -> dict[str, float]:
+    """How concentrated a pool draw is (spec section 6), for a 1-D distribution `probs` over
+    the `n` pool entries (before `p_task`): `effective_pool_share = exp(H(p)) / n`, with H
+    the entropy in nats and `0 log 0 = 0`, so 1.0 for a uniform draw and `1 / n` for a draw
+    on one entry; `max_draw_prob = max(p)`. Raises ValueError unless `probs` is a non-empty
+    1-D tensor of finite, non-negative entries summing to 1 within `PROBS_SUM_ATOL`. A few
+    host syncs (diagnostics only); it reads `probs` only."""
+    if probs.dim() != 1 or probs.numel() == 0:
+        raise ValueError(
+            f"draw_concentration needs a non-empty 1-D distribution, got {tuple(probs.shape)}"
+        )
+    p = probs.detach().double()
+    total = float(p.sum())
+    if not bool(torch.isfinite(p).all()) or bool((p < 0).any()):
+        raise ValueError("draw_concentration needs finite, non-negative probabilities")
+    if abs(total - 1.0) > PROBS_SUM_ATOL:
+        raise ValueError(
+            f"draw_concentration needs probabilities summing to 1, got {total}"
+        )
+    entropy = -float(torch.special.xlogy(p, p).sum())  # xlogy(0, 0) = 0
+    return {
+        "effective_pool_share": math.exp(entropy) / p.numel(),
+        "max_draw_prob": float(p.max()),
+    }

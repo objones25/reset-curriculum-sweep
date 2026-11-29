@@ -2239,3 +2239,27 @@ def test_an_arm_round_with_no_ok_run_has_no_first_reward_applicability(tmp_path:
     row = one_row(docs["arm_rounds"]["rows"], arm=WALK)
     assert row["seeds_ok"] == 0
     assert row["first_reward_applicable"] is None
+
+
+def test_arm_rounds_reads_runs_that_log_the_share_and_no_entropy(tmp_path):
+    # Since task 20 a run logs `method/effective_pool_share` and neither
+    # `ic/sampling_entropy` nor `ic/never_succeeded_share`: the export reads the share as
+    # logged and leaves the two old columns empty.
+    runs = [
+        _d(r, {"method/effective_pool_share": share, "method/buffer_size": 64})
+        for r, share in zip(
+            arm_runs("buffer_scored", "slope", [0.5, 0.6], method_kw=HALF),
+            (0.2, 0.4),
+            strict=True,
+        )
+    ]
+
+    row = one_row(
+        _derived_export(tmp_path, runs, {})["arm_rounds"]["rows"],
+        arm="maze/buffer_scored[p_task=0.5]/slope",
+    )
+
+    assert row["effective_pool_share"] == pytest.approx(0.3)
+    assert row["effective_pool_share_seeds"] == 2
+    for column in ("end_ic_sampling_entropy", "end_ic_never_succeeded_share"):
+        assert row[column] is None and row[f"{column}_seeds"] == 0

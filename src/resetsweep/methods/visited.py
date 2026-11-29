@@ -7,7 +7,6 @@ the full `task.is_valid` runs on the drawn rows (spec 5.7). Until the buffer hol
 (noted as `FALLBACK` on the reset ledger, not as a `p_task` draw).
 """
 
-import math
 from typing import Final
 
 import torch
@@ -170,23 +169,13 @@ class Visited(MethodBase):
         )
 
     def diagnostics(self) -> dict[str, float]:
-        """`buffer_size`: stored states. `sampling_entropy`: entropy in nats over one atom
-        (the task start, probability p_task) plus `buffer_size` equally likely states (each
-        (1 - p_task) / buffer_size); 0.0 while below `min_fill`. `never_succeeded_share` is NaN:
-        buffer slots are not tracked ICs. Entropy and size cover every stored state, including
-        ones the full check would reject at the draw (offers run only the cheap check, which
-        differs from `is_valid` only on contact tasks: `arm`, `claw`). `draw_fallback_total`: drawn rows served from the
-        task start because `task.is_valid` rejected all `DRAW_TRIES` of their draws."""
-        size = int(self._size)
-        if size < self._min_fill:
-            entropy = 0.0
-        else:
-            p = self.ctx.p_task
-            entropy = (1 - p) * math.log(size / (1 - p)) if p < 1 else 0.0
-            entropy -= p * math.log(p) if p > 0 else 0.0
+        """`buffer_size`: stored states, every one of them, including ones the full check
+        would reject at the draw (offers run only the cheap check, which differs from
+        `is_valid` only on contact tasks: `arm`, `claw`). No draw concentration: the draw
+        is uniform over the ring (spec section 6). `draw_fallback_total`: drawn rows served
+        from the task start because `task.is_valid` rejected all `DRAW_TRIES` of their
+        draws."""
         return {
-            "sampling_entropy": entropy,
-            "buffer_size": float(size),
-            "never_succeeded_share": float("nan"),
+            "buffer_size": float(int(self._size)),
             "draw_fallback_total": float(self._draw_fallback_total),
         }

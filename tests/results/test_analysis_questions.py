@@ -518,6 +518,22 @@ def test_diagnostics_trap_against_twin_and_ic_metrics():
     assert twin["sampling_entropy_iqm"] == pytest.approx(2.0)
 
 
+def test_ic_metrics_of_runs_that_no_longer_log_the_removed_keys_are_empty():
+    # Since task 20 runs log no `ic/never_succeeded_share` or `ic/sampling_entropy`: their
+    # columns are empty (no value, no NaN), not an error; the old sweep's runs still fill them.
+    new = {"ic/worst_group_success": 0.25}
+    runs = [
+        make_run("walk", "rnd", method_kw=HALF, task="maze_trap", seed=s, summary=new)
+        for s in (0, 1)
+    ]
+
+    (row,) = [r for r in diagnostics(arm_rounds(runs, None), runs) if r["kind"] == "ic"]
+
+    for metric in ("never_succeeded_share", "sampling_entropy"):
+        assert row[f"{metric}_iqm"] is None and row[f"{metric}_n"] == 0
+    assert row["worst_group_success_iqm"] == pytest.approx(0.25)
+
+
 # --- funnel and metric agreement ----------------------------------------------------------------
 
 
@@ -759,7 +775,9 @@ def test_analyse_refuses_a_live_format_2_report_before_writing_anything(tmp_path
         arms=[a for a in arm_space("rung0") if a.task == "maze"][:4],
         config=SchedulerConfig(rung_budgets=(1, 3, 9), tie_seed=0),
         state_dir=None,
-        arm_id_of=lambda arm, b: hashlib.sha256(f"{arm.label()}@{b}".encode()).hexdigest()[:16],
+        arm_id_of=lambda arm, b: hashlib.sha256(
+            f"{arm.label()}@{b}".encode()
+        ).hexdigest()[:16],
     )
     conn = _database(tmp_path, authoritative=True)
     with pytest.raises(UnsupportedReportFormatError) as e:

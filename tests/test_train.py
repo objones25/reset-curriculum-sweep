@@ -56,8 +56,6 @@ REQUIRED_KEYS = {
     "eval/return",
     "train/curriculum_return",
     "ic/worst_group_success",
-    "ic/never_succeeded_share",
-    "ic/sampling_entropy",
     "first_reward_step",
     "ppo/approx_kl",
     "ppo/clip_frac",
@@ -459,6 +457,27 @@ def test_run_result_auc_is_zero_when_never_successful() -> None:
     assert result.error is None
     assert result.auc == pytest.approx(0.0, abs=0)
     assert result.final_success == pytest.approx(0.0, abs=0)
+
+
+def _logged_keys(spec: RunSpec) -> set[str]:
+    torch.manual_seed(0)
+    sink = _Recorder()
+    run(spec, sink)
+    return sink.logged_keys()
+
+
+def test_logs_have_concentration_only_where_the_draw_is_not_uniform() -> None:
+    # spec section 6: sampling entropy and the never-succeeded share leave the logs
+    keys = _logged_keys(_spec(method="buffer_scored", score="random"))
+    assert {
+        "method/effective_pool_share",
+        "method/max_draw_prob",
+        "method/trusted_share",
+    } <= keys
+    assert not {"ic/sampling_entropy", "ic/never_succeeded_share"} & keys
+    ball = _logged_keys(_spec(method="ball", score="random"))
+    assert "method/effective_pool_share" not in ball and "method/trusted_share" in ball
+    assert not {"ic/sampling_entropy", "ic/never_succeeded_share"} & ball
 
 
 def test_run_logs_every_required_metric() -> None:
