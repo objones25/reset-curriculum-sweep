@@ -77,7 +77,11 @@ pods that calibrate differently agree. A family the pilot planned on the fallbac
 and lr, with the fallback's cost estimate. A family the pilot measured, but this calibration
 did not at its env count for any worker count, refuses (`calibration.UnmeasuredSettingsError`,
 `EXIT_GATE`) rather than being measured. A family whose groups the gate excluded needs
-nothing from this calibration (fix round 2). After sizing,
+nothing from this calibration (fix round 2). It is still calibrated, as every sparse family
+is: `calibration.choose_plan` counts every measured family in the worker-count cost, the
+largest overhead and the fallback's speed and lr, so calibrating the admitted families only
+would change their plan. Left as it is (final review); it costs calibration time only,
+within `CALIBRATION_CAP_USD`. After sizing,
 a gate whose budget exceeds the sweep's rung-1 budget (`rungs[1]`, owner decision D1) is
 stale too; the message names that budget, `SWEEP_R0_STEPS` (`sweep-launch --r0-steps`) and
 the spec's `budget_steps`.
