@@ -1697,6 +1697,27 @@ def test_a_changed_tie_seed_on_resume_is_refused(
     assert _saved_tie_seed(tmp_path) == 11
 
 
+def test_a_resume_whose_arm_ids_changed_is_a_state_mismatch(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # eval_n is hashed into every arm id: a resume with another value cannot match the state.
+    _run(_env(tmp_path, SWEEP_SMOKE="1"), clock, pool_factory)
+    n_before = len(_sweep_jobs(world))
+    assert n_before > 0
+
+    code = _run(_env(tmp_path, SWEEP_SMOKE="1", SWEEP_EVAL_N="32"), clock, pool_factory)
+
+    assert code == sweep_main.EXIT_STATE
+    errors = _errors(caplog)
+    assert "arm_id of" in errors and "changed from" in errors
+    assert "start a new state dir" in errors
+    assert len(_sweep_jobs(world)) == n_before  # nothing was issued
+
+
 # --- task 11: the learnability gate (spec 9.2) -------------------------------------------------
 
 

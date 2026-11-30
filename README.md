@@ -287,8 +287,9 @@ bootstrap's deadline, `SWEEP_DEADLINE_EPOCH`, having written the report); 128 + 
 after SIGTERM/SIGINT (workers killed, state saved, report written); 2 bad settings (a bad
 `SWEEP_PILOT` spec, or a `SWEEP_TIE_SEED` other than the saved one, included); 3 budget already spent, or calibration
 produced no usable measurement; 4 state dir made by another mode or arm set or on another commit
-(`REPO_REF`, recorded in `sweep_meta.json`; skipped when unset, as in local runs), or scheduler state
-without its calibration; 5 the rung-0 budget would be below `SWEEP_MIN_R0_STEPS` (the log names
+(`REPO_REF`, recorded in `sweep_meta.json`; skipped when unset, as in local runs), scheduler state
+without its calibration, or a resume whose settings (such as `SWEEP_EVAL_N` or `SWEEP_ROLLOUT_LEN`)
+change the saved arm ids; 5 the rung-0 budget would be below `SWEEP_MIN_R0_STEPS` (the log names
 the numbers and the knobs: fewer tasks, fewer arms, fewer seeds); 6 the device is the CPU on a
 RunPod pod (`RUNPOD_POD_ID` set); 7 the report was written with an `error` (the saved state
 contradicts its decision log); 8 the learnability gate refused the sweep (see "Pilots and the

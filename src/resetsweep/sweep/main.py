@@ -40,8 +40,9 @@ Steps:
    return `EXIT_SETTINGS` (2); a new sweep whose budget is already spent, or calibration
    with no usable measurement, returns `EXIT_NOTHING_TO_SPEND` (3); a state dir made by
    another mode, arm set or pilot spec or on another commit (`sweep_meta.json` records
-   `REPO_REF`; skipped when it is unset), or a scheduler state without its
-   calibration.json, returns `EXIT_STATE` (4); r0 below `SWEEP_MIN_R0_STEPS` returns
+   `REPO_REF`; skipped when it is unset), a scheduler state without its
+   calibration.json, or one whose arm ids the current RunSpec defaults do not reproduce
+   (`ArmIdChangedError`), returns `EXIT_STATE` (4); r0 below `SWEEP_MIN_R0_STEPS` returns
    `EXIT_R0_TOO_SMALL` (5); device "cpu" while `RUNPOD_POD_ID` is set (a pod whose GPU is
    not visible) returns `EXIT_CPU_ON_POD` (6); a report written with an `error` (the
    scheduler state contradicts its decision log or its seed counts) returns
@@ -257,6 +258,7 @@ from resetsweep.sweep.report import (
 from resetsweep.sweep.scheduler import (
     LIVE_STATUSES,
     STATE_FILE,
+    ArmIdChangedError,
     ArmState,
     ConflictingResultError,
     Job,
@@ -323,7 +325,9 @@ EXIT_SETTINGS: Final = (
 EXIT_NOTHING_TO_SPEND: Final = (
     3  # budget already spent, or calibration measured nothing
 )
-EXIT_STATE: Final = 4  # the state dir belongs to another mode, arm set or commit
+EXIT_STATE: Final = (
+    4  # the state dir belongs to another mode, arm set, commit or settings
+)
 EXIT_R0_TOO_SMALL: Final = 5  # r0 below SWEEP_MIN_R0_STEPS
 EXIT_CPU_ON_POD: Final = 6  # device "cpu" on a RunPod pod
 # The report was written, but the scheduler state contradicts itself (report.py `error`).
@@ -1978,7 +1982,16 @@ def _run_sweep(ctx: _Context, *, arms: list[Arm]) -> int:
         )
 
     if resuming:
-        scheduler = Scheduler.load(state, arm_id_of=arm_id_of)
+        try:
+            scheduler = Scheduler.load(state, arm_id_of=arm_id_of)
+        except ArmIdChangedError as e:
+            _log.error(
+                "state dir mismatch: %s (settings such as SWEEP_ROLLOUT_LEN or "
+                "SWEEP_EVAL_N, or the code, changed since the sweep started); resume with "
+                "the settings and commit it started with, or start a new state dir",
+                e,
+            )
+            return EXIT_STATE
         saved_seed = scheduler.config.tie_seed
         if settings.tie_seed is not None and settings.tie_seed != saved_seed:
             # A silent change would draw every later decision from another generator (G2).

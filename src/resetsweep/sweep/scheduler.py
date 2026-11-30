@@ -282,6 +282,10 @@ class UnknownJobResultError(ValueError):
     """A result for an (arm_id, seed) with no running job and no recorded result."""
 
 
+class ArmIdChangedError(ValueError):
+    """On resume, an arm's id under the current RunSpec defaults is not its saved id."""
+
+
 @dataclass(frozen=True)
 class Job:
     arm: Arm
@@ -1521,8 +1525,8 @@ class Scheduler:
     @classmethod
     def load(cls, state_dir: Path, *, arm_id_of: ArmIdOf) -> Scheduler:
         """Resume from `state_dir`. Raises ValueError for a state of another version (named),
-        if `arm_id_of` gives different ids than the saved ones, or if results.jsonl holds a
-        result the state cannot account for."""
+        ArmIdChangedError (a ValueError) if `arm_id_of` gives different ids than the saved
+        ones, and ValueError if results.jsonl holds a result the state cannot account for."""
         path = state_dir / STATE_FILE
         state = json.loads(path.read_text(encoding="utf-8"))
         version = state.get("version") if isinstance(state, dict) else None
@@ -1547,7 +1551,7 @@ class Scheduler:
         for i, rung, saved_id in state["arm_ids"]:
             self._register_id(i, rung)
             if self._id_at[(i, rung)] != saved_id:
-                raise ValueError(
+                raise ArmIdChangedError(
                     f"arm_id of {self._states[i].arm.label()}@rung{rung} changed from {saved_id} "
                     f"to {self._id_at[(i, rung)]}; the RunSpec defaults differ from the saved sweep"
                 )
