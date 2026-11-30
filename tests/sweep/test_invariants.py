@@ -37,13 +37,14 @@ from sweep_sim import (
     new_scheduler,
     planned_jobs_and_steps,
     qualities,
+    result_of,
     run_sweep,
     sim_arm_id,
     synthetic_arms,
 )
 
 from resetsweep.sweep.arms import Arm, GroupKey, arm_space, group_label
-from resetsweep.sweep.decisions import Decision
+from resetsweep.sweep.decisions import Decision, decision_to_json
 from resetsweep.sweep.scheduler import (
     LIVE_STATUSES,
     PROTECTED_METHODS,
@@ -255,6 +256,53 @@ def test_no_decision_of_a_gated_sweep_depends_on_arrival_order(
     # guard: the gate chose the variants, and a prune was at stake
     assert _PASSED in groups and _FAILED not in groups
     assert any(d.kind == "prune" for d in fifo.decisions())
+
+
+_BATCH_TASKS = ("arm_sparse", "cartpole_swingup_sparse", "pendulum_sparse")
+
+
+def _batch_sweep(arms: list[Arm]) -> tuple[Scheduler, list[list[Decision]]]:
+    """The simulated methods on the `_BATCH_TASKS` groups, driven in batches: issue every
+    pending job (`next_jobs(10**6)`), report them all in label order, repeat. Groups then
+    finish a rung together, so several close in one promotion pass (`drive`'s incremental
+    top-up never does). Returns the scheduler and the decisions each `next_jobs` call made."""
+    quality, _ = qualities(arms, seed=5)
+    world = World(quality=quality, gains=(0.3, 0.6, 1.0), noise_seed=5)
+    s = new_scheduler(arms, tie_seed=5)
+    per_call: list[list[Decision]] = []
+    for _ in range(1000):
+        n = len(s.decisions())
+        jobs = s.next_jobs(10**6)
+        per_call.append(list(s.decisions()[n:]))
+        if not jobs:
+            break
+        for job in sorted(jobs, key=lambda j: (j.arm.label(), j.rung, j.seed)):
+            s.report(result_of(world, s, job))
+    assert s.done()
+    return s, per_call
+
+
+def test_promotions_closed_in_one_pass_are_logged_in_group_label_order() -> None:  # G1
+    arms = [
+        a
+        for a in arm_space("rung0")
+        if a.task in _BATCH_TASKS
+        and (
+            a.method in PROTECTED_METHODS
+            or (a.method in SIM_METHODS and a.score in SIM_SCORES)
+        )
+    ]
+    s, per_call = _batch_sweep(arms)
+    together = 0
+    for made in per_call:
+        for rung in range(len(BUDGETS)):
+            groups = [d.group for d in made if d.kind == "promotion" and d.rung == rung]
+            together = max(together, len(groups))
+            assert groups == sorted(groups)
+    assert together >= 2  # guard: at least two groups closed one rung in one pass
+    reversed_s, _ = _batch_sweep(arms[::-1])
+    log = [decision_to_json(d) for d in s.decisions()]
+    assert [decision_to_json(d) for d in reversed_s.decisions()] == log
 
 
 # G1: dict and set iteration order
@@ -525,7 +573,8 @@ def test_no_sweep_exceeds_its_planned_budget(
     # `test_an_all_zero_sweep_uses_exactly_the_planned_totals`): the tolerance is under one
     # job (F9).
     assert jobs < planned_jobs + 1 and steps < planned_steps + BUDGETS[-1]
-    assert s.done()  # guard: the whole sweep ran
+    assert s.done()  # guard: the whole sweep ran, through a promotion above rung 0
+    assert any(d.kind == "promotion" and d.rung >= 1 for d in s.decisions())
 
 
 # --- G5: anchors are never behind ----------------------------------------------------------------
