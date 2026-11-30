@@ -15,6 +15,8 @@ import numpy as np
 import pytest
 from fixtures.runs import (
     HALF,
+    SEP8_HIGH,
+    SEP8_LOW,
     SEP_HIGH,
     SEP_LOW,
     arm_runs,
@@ -264,10 +266,28 @@ def test_statuses_meta_names_the_state_files_when_authoritative(tmp_path: Path):
     assert (best["verdict"], best["claim"]) == ("not tested", False)
     suggestive = _load(tmp_path / "out" / "leaderboard_r1.json")["rows"]
     row = one_row(suggestive, arm="maze/walk[p_task=0.5]/rnd")
-    assert (row["verdict"], row["claim"]) == (
-        "not tested",
-        False,
-    )  # round 2 never claims
+    # 3 paired seeds: no verdict at either round.
+    assert (row["verdict"], row["claim"]) == ("not tested", False)
+
+
+def test_a_finished_authoritative_verdict_is_a_claim_only_at_the_final_round(
+    tmp_path: Path,
+):
+    runs = [
+        *uniform_runs(SEP8_LOW, round=1),
+        *walk_runs("rnd", SEP8_HIGH, round=1),
+        *uniform_runs(SEP8_LOW),
+        *walk_runs("rnd", SEP8_HIGH),
+    ]
+    conn = _database(tmp_path / "c.sqlite", runs, authoritative=True, finished=True)
+    export_datasets(conn, tmp_path / "out")
+    board = _load(tmp_path / "out" / "leaderboard_r2.json")["rows"]
+    best = one_row(board, arm="maze/walk[p_task=0.5]/rnd")
+    assert (best["verdict"], best["claim"]) == ("better", True)
+    suggestive = _load(tmp_path / "out" / "leaderboard_r1.json")["rows"]
+    row = one_row(suggestive, arm="maze/walk[p_task=0.5]/rnd")
+    # Decided, but on the suggestive round (index 1): never a claim.
+    assert (row["verdict"], row["claim"]) == ("better", False)
 
 
 def test_dataset_meta_carries_function_source(exported):

@@ -316,9 +316,10 @@ def overall(
     the config is on the final leaderboard: `better` / `worse` only when they are claims
     (`is_claim`; both are None under inferred statuses and while the sweep is not finished:
     `sweep_finished` defaults to False), else `provisional_better` /
-    `provisional_worse`; `no_clear_difference`,
-    `no_signal`, `one_seed`, `too_few_seeds` (k = 2) and `not_compared` (`uniform` itself, or
-    an anchorless group). `k_by_group` is the seed count behind each.
+    `provisional_worse`; `no_clear_difference`, `no_signal`, `not_tested` (fewer than 8
+    paired seeds, spec 8.3) and `not_compared` (`uniform` itself, or an anchorless group).
+    `one_seed` and `too_few_seeds` are always 0 since spec 8.3 (the leaderboard no longer
+    gives those verdicts); they are kept because the dashboard reads them. `k_by_group` is the seed count behind each.
 
     `iqm_normalised` is the IQM over the `n_groups_scaled` groups where the config has a
     normalised score (anchored and scaled groups only; listed in `groups_scaled`), with

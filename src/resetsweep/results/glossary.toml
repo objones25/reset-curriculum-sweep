@@ -250,19 +250,20 @@ correction so it cannot dilute the arms that were tested. Needs at least 8 paire
 
 [concept.verdict_one_seed]
 title = "1 seed — no verdict"
-short = "Only one seed per side is available, so no test is possible."
+short = "A retired label: no longer given since the paired test, kept for the dashboard (its count is always 0)."
 explain = """
-Round 1 runs one seed per arm, so every round-1 comparison gets this label. The numbers
-are shown for description only.
+No longer given since the paired test (design spec 8.3): a comparison on fewer than 8
+paired seeds is "not tested". The label and its count column, always 0 now, are kept for
+the dashboard.
 """
 
 [concept.verdict_too_few_seeds]
 title = "fewer than 3 seeds — no verdict"
-short = "Two seeds per side: the exact test could never reject, so none is run."
+short = "A retired label: no longer given since the paired test, kept for the dashboard (its count is always 0)."
 explain = """
-With 2 values against 2 there are only 6 ways to split them, so the smallest possible
-two-sided p-value is 2/6, far above the 0.10 threshold. The comparison is shown without a
-verdict.
+No longer given since the paired test (design spec 8.3): a comparison on fewer than 8
+paired seeds is "not tested". The label and its count column, always 0 now, are kept for
+the dashboard.
 """
 
 [concept.verdict_not_tested]

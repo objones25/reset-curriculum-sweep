@@ -20,6 +20,7 @@ from result_factory import make_result
 
 from resetsweep.results.analysis import (
     arm_rounds,
+    check_against_report,
     cross_check,
     duplicate_training,
     leaderboards,
@@ -829,7 +830,7 @@ def test_all_zero_both_sides_is_no_signal():
     )
     row = _row(board, "visited")
     assert row["verdict"] == "no signal"
-    assert row["verdict_reason"] is None
+    assert row["verdict_reason"] == "every paired value is 0 on both sides"
     assert row["p_perm"] == 1.0  # shown, but no test was performed
     assert row["p_bh"] is None  # so it is not in the BH family
     assert row["prob_improvement"] == 0.5
@@ -1460,11 +1461,14 @@ def _group_state(
     return GroupState(group, state, rung, seeds_ok, planned)
 
 
-def _e2e_states() -> tuple[list[ArmState], dict[GroupKey, GroupState], list[Decision]]:
+def _e2e_states(
+    r2: Mapping[str, Sequence[float | None]] | None = None,
+) -> tuple[list[ArmState], dict[GroupKey, GroupState], list[Decision]]:
     """`maze` complete on the final round (3 planned seeds): uniform, ball, and a
     visited_count arm whose settings are not in key order, all with every seed; walk live
     there on 2 ok seeds; genetic pruned there on 1 ok seed; phased failed there with no ok
-    seed; point cut at rung 1.
+    seed; point cut at rung 1. `r2` replaces the final-round AUCs of `uniform`, `ball`,
+    `visited_count` or `walk`.
     `arm_sparse` partial at rung 1 (2 planned): uniform and visited with every seed, walk
     on the rung with no result yet."""
     vc = Arm(
@@ -1475,18 +1479,25 @@ def _e2e_states() -> tuple[list[ArmState], dict[GroupKey, GroupState], list[Deci
         "visit_count",
         (),
     )
+    final = {
+        "uniform": [0.2, 0.1, 0.3],
+        "ball": [0.5, 0.6, 0.7],
+        "visited_count": [0.4, 0.3, 0.5],
+        "walk": [0.45, 0.25],
+        **(r2 or {}),
+    }
     maze = [
         _state(
-            _arm("maze", "uniform"), "final", 2, {1: [0.1, 0.1], 2: [0.2, 0.1, 0.3]}
+            _arm("maze", "uniform"), "final", 2, {1: [0.1, 0.1], 2: final["uniform"]}
         ),
         _state(
-            _arm("maze", "ball", "rnd"), "final", 2, {1: [0.3, 0.3], 2: [0.5, 0.6, 0.7]}
+            _arm("maze", "ball", "rnd"), "final", 2, {1: [0.3, 0.3], 2: final["ball"]}
         ),
-        _state(vc, "final", 2, {1: [0.2, 0.2], 2: [0.4, 0.3, 0.5]}),
+        _state(vc, "final", 2, {1: [0.2, 0.2], 2: final["visited_count"]}),
         # walk is live on 2 of the 3 planned seeds (stopped by the budget mid-round): the
         # report leaves it unranked on its own 2 seeds, and the others keep their own 3.
         _state(
-            _arm("maze", "walk", "rnd"), "final", 2, {1: [0.3, 0.3], 2: [0.45, 0.25]}
+            _arm("maze", "walk", "rnd"), "final", 2, {1: [0.3, 0.3], 2: final["walk"]}
         ),
         _state(_arm("maze", "genetic", "rnd"), "pruned", 2, {1: [0.4, 0.4], 2: [0.99]}),
         _state(_arm("maze", "phased"), "failed", 2, {1: [0.2, 0.2], 2: [None, None]}),
@@ -1621,6 +1632,56 @@ def test_a_real_format_2_report_matches_the_leaderboards_built_from_the_same_run
         "match",
         0,
         6,
+    )
+
+
+@pytest.mark.parametrize(
+    "r2",
+    [
+        {"walk": [0.95, 0.9]},
+        {
+            "walk": [0.95, 0.9],
+            "ball": [0.1, 0.1, 0.1],
+            "visited_count": [0.05, 0.1, 0.15],
+        },
+    ],
+    ids=["short_arm_is_the_best", "short_arm_is_the_only_one_above_uniform"],
+)
+def test_a_short_arm_above_every_ranked_arm_sets_no_scale(r2: dict[str, list[float]]):
+    # The report scales by its ranked arms (every planned seed, report.py
+    # `_rank_and_normalise`); the final-round leaderboard must take its scale from the same
+    # set, so the short arm is not normalised and does not move anyone's score.
+    states, groups, log = _e2e_states(r2)
+    report = build_report(_Source(states, groups, log))
+    rows = arm_rounds(_e2e_records(states), _arm_status(states))
+    boards = [
+        row
+        for round in (0, 1, 2)
+        for row in leaderboards(rows, round=round, statuses_authoritative=True)
+    ]
+    check = check_against_report(boards, report)
+    assert (check.problems, check.arms_compared) == ((), 6)
+    maze = {r["method"]: r for r in boards if r["group"] == "maze" and r["round"] == 2}
+    assert maze["walk"]["iqm_k"] == max(r["iqm_k"] for r in maze.values())
+    assert maze["walk"]["normalised"] is None
+    if "ball" in r2:  # nothing ranked beats uniform: the group is unscaled
+        assert maze["uniform"]["group_flags"] == ["unscaled"]
+        assert {r["normalised"] for r in maze.values()} == {None}
+    else:
+        assert maze["ball"]["normalised"] == 1.0
+        assert maze["uniform"]["group_flags"] == []
+
+
+def test_an_early_round_scale_still_uses_every_arm():
+    # Rounds 0 and 1 are descriptive and have no report to match: every arm sets the scale.
+    g = _board(
+        round=1,
+        uniform={100: 0.1, 101: 0.1, 102: 0.1},
+        arms={"ball": {100: 0.5, 101: 0.5, 102: 0.5}, "walk": {100: 0.9}},
+    )
+    assert (_row(g, "walk")["normalised"], _row(g, "ball")["normalised"]) == (
+        1.0,
+        pytest.approx(0.5),
     )
 
 

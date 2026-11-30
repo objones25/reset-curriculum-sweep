@@ -78,6 +78,7 @@ VERDICT_TOO_FEW_SEEDS: Final = "fewer than 3 seeds — no verdict"
 # A leaderboard row below `MIN_PAIRED_SEEDS_FOR_VERDICT` paired seeds, and an untested
 # two-arm contrast or dense-task row.
 VERDICT_NOT_TESTED: Final = "not tested"
+NO_SIGNAL_REASON: Final = "every paired value is 0 on both sides"
 
 FLAG_ANCHORLESS: Final = "anchorless"
 FLAG_UNSCALED: Final = "unscaled"
@@ -319,7 +320,8 @@ def _by_seed(m: Mapping[str, Any]) -> dict[int, float]:
 
 def _power_1sd(diffs: Sequence[float]) -> float:
     """Simulated power for a true effect of one sd of the row's own differences, at their
-    count; 0.0 when they have no spread or fewer than two."""
+    count; 0.0 when they have no spread or fewer than two. The sign-flip test is
+    scale-free, so the value depends only on k (the count), not on the differences."""
     if len(diffs) < 2:
         return 0.0
     sd = float(np.std(diffs, ddof=1))
@@ -370,6 +372,7 @@ def _compare_with_uniform(
             # Nothing to test: the p-value is 1 by construction, and the arm stays out of
             # the BH family so it cannot dilute the arms that were tested.
             e["verdict"] = VERDICT_NO_SIGNAL
+            e["verdict_reason"] = NO_SIGNAL_REASON
         else:
             tested.append(e)
     if not tested:
@@ -436,6 +439,21 @@ def _entry(
     }
 
 
+def _scale_set(
+    pairs: Sequence[tuple[Row, Mapping[str, Any]]],
+    anchor: Mapping[str, Any],
+    *,
+    round: int,
+) -> list[Row]:
+    """The rows that set and receive the normalised scale. At the final round, as the
+    report ranks (`sweep.report._rank_and_normalise`): the arms with at least as many ok
+    seeds as `uniform`, so a short arm neither moves the scale nor gets a score. Earlier
+    rounds have no report to match: every arm."""
+    if round != FINAL_ROUND:
+        return [e for e, _ in pairs]
+    return [e for e, m in pairs if m["seeds_ok"] >= anchor["seeds_ok"]]
+
+
 def _group_board(
     group: str,
     members: Sequence[Mapping[str, Any]],
@@ -455,12 +473,14 @@ def _group_board(
         )
     flags: list[str] = []
     if anchors:
-        low = anchors[0][0]["iqm_k"]
-        high = max(e["iqm_k"] for e, _ in pairs)
-        if high <= low:  # uniform is the best arm: nothing to scale by
+        anchor_entry, anchor_member = anchors[0]
+        low = anchor_entry["iqm_k"]
+        scaled = _scale_set(pairs, anchor_member, round=round)
+        high = max(e["iqm_k"] for e in scaled)
+        if high <= low:  # uniform is the best scaled arm: nothing to scale by
             flags.append(FLAG_UNSCALED)
         else:
-            for e, _ in pairs:
+            for e in scaled:
                 e["normalised"] = normalise(e["iqm_k"], low=low, high=high)
         _compare_with_uniform(pairs, anchors[0])
     else:
@@ -506,9 +526,11 @@ def leaderboards(
     itself and in an anchorless group, `k`/`aucs_k` repeat `n_iqm`/`aucs_iqm` and the
     comparison fields are None.
 
-    `normalised` maps `uniform`'s `iqm_k` to 0 and the best `iqm_k` to 1. It is None in a
-    group flagged `anchorless` (no `uniform` among the members) or `unscaled` (no arm beats
-    `uniform`); `insufficient_seeds` flags a group where no comparison has k >= 2
+    `normalised` maps `uniform`'s `iqm_k` to 0 and the best `iqm_k` to 1. At the final
+    round the scale is set by, and given to, the arms with at least as many ok seeds as
+    `uniform` (the report's ranked set); an arm short of seeds there has `normalised` None.
+    It is None in a group flagged `anchorless` (no `uniform` among the members) or
+    `unscaled` (no arm of that set beats `uniform`); `insufficient_seeds` flags a group where no comparison has k >= 2
     (`uniform`'s own row does not count unless it is the only row).
 
     Against `uniform`, for every other arm of an anchored group with k >= 1:
@@ -522,8 +544,9 @@ def leaderboards(
     - ``"not tested"`` with ``"<k> paired seeds, 8 needed"`` when k is below
       `paired.MIN_PAIRED_SEEDS_FOR_VERDICT` (8): at 5 seeds the smallest p is 0.0625, so the
       sweep's own final round gives no verdict; `p_bh` stays None;
-    - ``"no signal"`` when k >= 8 and every compared value on both sides is 0: `p_perm` is
-      1.0 by construction and `p_bh` stays None;
+    - ``"no signal"`` when k >= 8 and every compared value on both sides is 0, with
+      ``"every paired value is 0 on both sides"``: `p_perm` is 1.0 by construction and
+      `p_bh` stays None;
     - otherwise `p_bh` is set, and the verdict is ``"better"``/``"worse"`` when
       ``p_bh <= 0.10`` (`inference.rejects`) by the sign of the mean difference, else
       ``"no clear difference"``; `verdict_reason` is None.

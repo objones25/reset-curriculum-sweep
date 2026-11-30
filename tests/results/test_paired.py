@@ -5,6 +5,7 @@ from collections.abc import Callable
 
 import numpy as np
 import pytest
+
 from resetsweep.results.paired import (
     MAX_PAIRED_SEEDS,
     MIN_PAIRED_SEEDS_FOR_VERDICT,
@@ -82,6 +83,12 @@ def test_unequal_variances_do_not_inflate_the_error_rate():  # the old test: 0.1
         a, b = rng.normal(0.5, 0.4, 8), rng.normal(0.5, 0.1, 8)
         rejections += sign_flip_p(list(a - b)) <= 0.05
     assert rejections / 2000 <= 0.07
+
+
+def test_a_p_value_equal_to_alpha_rejects():
+    # Five seeds of one sign give p = 2/32 = 0.0625 exactly: at alpha = 0.0625 every sample
+    # of a huge effect rejects, since the rule is p <= alpha.
+    assert paired_power(effect=5, sd_diff=0.1, n=5, alpha=0.0625) == 1.0
 
 
 def test_paired_power_is_deterministic_given_its_seed():
