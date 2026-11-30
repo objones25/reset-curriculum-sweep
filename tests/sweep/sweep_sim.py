@@ -5,7 +5,8 @@ A job's AUC is a pure function of (arm, rung, seed): ``quality(arm) * gains[rung
 seed-block effect and per-arm noise, each from its own `decision_rng` draw, and exactly 0 when
 ``quality * gain`` is 0, so an all-zero rung is all zero. `drive` reports results one at a time
 from a pool of jobs in flight, as the sweep loop receives them, so arrival order is something
-a test can vary.
+a test can vary. Run as a script, it prints `hash_seed_snapshot()` as JSON (task 27's
+hash-seed test runs it under two PYTHONHASHSEED values).
 
 The module is `sweep_sim`, not `sim`: `tests/sim/` exists, and with pytest's default import
 mode each test file's directory goes on `sys.path`, so a top-level `sim` would be ambiguous.
@@ -15,14 +16,20 @@ import hashlib
 import json
 import math
 import random
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final
 
+# Run as a script (the hash-seed test), tests/ is not on sys.path: `result_factory` is there.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from result_factory import make_result
 
 from resetsweep.sweep.arms import Arm, Kw, arm_space
+from resetsweep.sweep.decisions import decision_to_json
 from resetsweep.sweep.ladder import project_ladder
 from resetsweep.sweep.scheduler import (
     PROTECTED_METHODS,
@@ -341,3 +348,36 @@ def planned_jobs_and_steps(arms: list[Arm]) -> tuple[float, float]:
     jobs = sum(t * n for t, n in zip(totals, seeds, strict=True))
     steps = sum(t * n * b for t, n, b in zip(totals, seeds, BUDGETS, strict=True))
     return jobs, steps
+
+
+def hash_seed_snapshot() -> dict[str, Any]:
+    """One fixed sweep (tie seed 3, noise seed 3, gains (0.0, 0.6, 1.0), isolated training
+    failures at 0.05), FIFO arrival: every arm's label, rung, status and stop reason and every
+    decision, in the scheduler's own order; and, as the guard, the interpreter's iteration
+    order of a set of the arm labels. Two interpreters with different PYTHONHASHSEED must give
+    the same snapshot (G1: no decision follows dict or set order). Rung 0 is all zero, so its
+    promotion is the seeded no-evidence draw: the decision where an iteration order could pick
+    the winners. With gains (0.3, 0.6, 1.0) (task 27's brief) this sweep draws nowhere, and a
+    set-order bug in the draw left its snapshot unchanged (task 27 report)."""
+    arms = synthetic_arms()
+    quality, _ = qualities(arms, seed=3)
+    world = World(
+        quality=quality,
+        gains=(0.0, 0.6, 1.0),
+        noise_seed=3,
+        fail=isolated_failures(0.05, 3),
+    )
+    s = run_sweep(arms, world, tie_seed=3)
+    return {
+        "snapshot": {
+            "arms": [
+                [x.arm.label(), x.rung, x.status, x.stop_reason] for x in s.states()
+            ],
+            "decisions": [decision_to_json(d) for d in s.decisions()],
+        },
+        "set_order": list({arm.label() for arm in synthetic_arms()}),
+    }
+
+
+if __name__ == "__main__":
+    print(json.dumps(hash_seed_snapshot()))
