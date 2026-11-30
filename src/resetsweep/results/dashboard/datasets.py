@@ -67,7 +67,7 @@ from resetsweep.results.dashboard.history_curves import (
     with_shares,
 )
 from resetsweep.results.glossary import Glossary, load_glossary
-from resetsweep.results.records import RunRecord
+from resetsweep.results.records import RunRecord, summary_values
 from resetsweep.results.store import (
     iter_histories,
     read_curve_points,
@@ -151,6 +151,10 @@ _STATUSES_TEXT: Final[Mapping[bool, str]] = {
 }
 
 Row = dict[str, Any]
+
+
+class DashboardSchemaError(ValueError):
+    """The database holds runs the dashboard cannot label correctly."""
 
 
 @dataclass(frozen=True)
@@ -1617,6 +1621,13 @@ def _load(conn: sqlite3.Connection, wandb_project: str | None) -> _Inputs:
             "(`questions.analyse`) before the export"
         )
     runs = [*read_runs(conn, kind="sweep"), *read_runs(conn, kind="tuning")]
+    n_v2 = sum(summary_values(r).schema == "v2" for r in runs)
+    if n_v2:
+        raise DashboardSchemaError(
+            f"{n_v2} runs have schema v2 summaries: the dashboard reads the first sweep's "
+            "summary keys and would mislabel runs from this code; it is disabled for this "
+            "data until the dashboard rebuild (D3)"
+        )
     derived_values = _derive(tables, runs, read_curve_points(conn))
     return _Inputs(
         tables=tables,
@@ -1645,7 +1656,8 @@ def export_datasets(
     to its W&B page, ``https://forge.coreweave.com/wandb/<entity>/<project>/runs/<id>``
     (the id percent-encoded).
 
-    Raises ValueError when `wandb_project` is not two plain parts joined by one slash
+    Raises DashboardSchemaError (a ValueError) when any run's summary is schema v2, and
+    ValueError when `wandb_project` is not two plain parts joined by one slash
     (letters, digits, ``_``, ``.`` and ``-``; never ``.`` or ``..``), when the database has
     no snapshot row or no analysis tables (run the ingest and `questions.analyse` first),
     when the tables were computed from another snapshot or disagree with the sweep's own

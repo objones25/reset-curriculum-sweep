@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from fixtures.payloads import rung0_payload
 from fixtures.runs import (
     HALF,
     SEP8_HIGH,
@@ -27,6 +28,7 @@ from fixtures.runs import (
     walk_runs,
 )
 
+from resetsweep.results import cli
 from resetsweep.results.common import ROUND_NAMES, evidence_words
 from resetsweep.results.dashboard import datasets as ds
 from resetsweep.results.dashboard.datasets import (
@@ -34,6 +36,7 @@ from resetsweep.results.dashboard.datasets import (
     DATASET_IDS,
     FILE_BYTES_MAX,
     PAGE_FILES,
+    DashboardSchemaError,
     DatasetFile,
     export_datasets,
     page_text,
@@ -2290,3 +2293,37 @@ def test_arm_rounds_reads_runs_that_log_the_share_and_no_entropy(tmp_path):
     assert row["effective_pool_share_seeds"] == 2
     for column in ("end_ic_sampling_entropy", "end_ic_never_succeeded_share"):
         assert row[column] is None and row[f"{column}_seeds"] == 0
+
+
+# --- the dashboard reads the first sweep's summary keys -------------------------------------------
+
+_V2_REFUSAL = (
+    "the dashboard reads the first sweep's summary keys and would mislabel runs from "
+    "this code; it is disabled for this data until the dashboard rebuild (D3)"
+)
+
+
+def _with_one_v2_run(path: Path) -> sqlite3.Connection:
+    runs = _small_runs()
+    runs[0] = dataclasses.replace(
+        runs[0], summary_json=json.dumps(rung0_payload()["summary"])
+    )
+    return _database(path, runs)
+
+
+def test_export_refuses_a_database_with_a_v2_run(tmp_path: Path):
+    conn = _with_one_v2_run(tmp_path / "s.sqlite")
+    with pytest.raises(DashboardSchemaError, match=re.escape(_V2_REFUSAL)):
+        export_datasets(conn, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_cli_dashboard_refuses_a_database_with_a_v2_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    _with_one_v2_run(tmp_path / "s.sqlite").close()
+    out = tmp_path / "ds"
+    argv = ["dashboard", "--db", str(tmp_path / "s.sqlite"), "--out", str(out)]
+    assert cli.main(argv) == 1
+    assert _V2_REFUSAL in capsys.readouterr().err
+    assert not out.exists()

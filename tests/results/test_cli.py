@@ -30,11 +30,12 @@ _HISTORY = rung0_payload_with_history()["history"]
 
 
 def _payloads() -> list[dict[str, Any]]:
+    # The first sweep's summary keys (schema v1): the dashboard refuses schema v2.
     return [
-        rung0_payload(),
-        int_valued_kw_payload(),
-        final_round_payload(),
-        tuning_payload(),
+        as_first_sweep(rung0_payload()),
+        as_first_sweep(int_valued_kw_payload()),
+        as_first_sweep(final_round_payload()),
+        as_first_sweep(tuning_payload()),
         sweep_summary_payload(),
     ]
 

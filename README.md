@@ -329,7 +329,7 @@ least one finished). `report-tables` exits 1 when the report has no markers or a
 and the read commands exit 1 when the database does not exist yet.
 
 `analyse` rewrites every `res_*` table in one transaction and records the snapshot it used in
-`res_analysis_meta`. `dashboard` and `report-tables` exit 1 when that table is missing, when it
+`res_analysis_meta`. `dashboard` exits 1 on a database holding any schema v2 (new-sweep) run, which it would mislabel, until the dashboard rebuild (D3). `dashboard` and `report-tables` exit 1 when that table is missing, when it
 does not match the current snapshot (rerun `analyse` after every `ingest`), or when the analysis
 disagrees with the sweep's `report.json`. `analyse` exits 1 when state files are present but the
 last `ingest` did not apply them. `ingest` exits 1 with one line when W&B stays unreachable.
