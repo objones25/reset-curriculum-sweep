@@ -197,7 +197,8 @@ Settings `sweep-run` reads for this:
     whose `uniform` lacks a final seed is listed, not ranked. A smoke run's groups are listed,
     not ranked. If the saved state contradicts its decision log, the report is still written
     with an `error` at the top, and `sweep-run` / `sweep-report` exit 7. `sweep-results
-    analyse` does not read this report format (2) yet and says so.
+    analyse` cross-checks this report (format 2) against its own leaderboards and exits 1
+    when they disagree, cannot be compared or share no arm.
     To rebuild both from the saved state (no W&B, while no `sweep-run` uses the dir):
     `uv run sweep-report --state-dir /workspace/sweep`
   - `sweep_metrics.jsonl`: a local copy of every live sweep metric (also holds `sink_errors`
@@ -304,7 +305,7 @@ result tables, dashboard datasets and report tables. It keeps everything in one 
 `results/sweep-20261126-044842.sqlite` by default (`--db`). `results/` is gitignored.
 
 ```bash
-uv run sweep-results ingest         # W&B runs, then results/state/ if it exists (or --state-dir DIR)
+uv run sweep-results ingest --group sweep-20261126-044842   # W&B runs, then results/state/ if it exists (or --state-dir DIR)
 uv run sweep-results analyse        # result tables; exits 1 if the sweep's report.json disagrees
 uv run sweep-results dashboard      # dataset files and store_batch.json in results/datasets/ (--out)
 uv run sweep-results report-tables --report docs/results/<file>.md   # fill the table markers
@@ -312,7 +313,9 @@ uv run sweep-results report-tables --report docs/results/<file>.md   # fill the 
 
 `ingest` reads `WANDB_API_KEY` from `.env` (`--env-file`); the value is never printed or logged.
 It reads the project `objones25/reset-curriculum-sweep` at `https://api.forge.coreweave.com`
-(`--project`, `--base-url`) and group `sweep-20261126-044842` (`--group`). Without state files the
+(`--project`, `--base-url`) and the group named by `--group`, which has no default. A database
+holds one group: `ingest` refuses a `--db` that already holds another group (give a new sweep
+its own file, `--db results/<group>.sqlite`). Without state files the
 arm and run statuses are inferred from W&B and every table says so; copy the sweep's
 `results.jsonl`, `scheduler.json`, `sweep_meta.json` and `report.json` to `results/state/` and
 rerun `ingest` and `analyse` to make them authoritative. `dashboard` leaves the upload addresses

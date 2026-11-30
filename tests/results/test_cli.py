@@ -75,12 +75,38 @@ def test_cli_ingest_uses_load_secrets_and_never_prints_key(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     db = tmp_path / "s.sqlite"
-    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
     assert fakes == [(SENTINEL, "https://api.forge.coreweave.com")]
     out = capsys.readouterr()
     assert SENTINEL not in out.out + out.err + caplog.text
     assert "listed" in caplog.text
     assert connect(db).execute("SELECT COUNT(*) FROM runs").fetchone()[0] > 0
+
+
+def test_cli_ingest_requires_the_group(
+    tmp_path: Path, fakes: list[tuple[str, str]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    # No default: a default group was the first sweep's, read again without a word.
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["ingest", "--db", str(tmp_path / "s.sqlite")])
+    assert exc.value.code == 2
+    assert "--group" in capsys.readouterr().err
+    assert fakes == []  # W&B was not asked
+
+
+def test_cli_ingest_refuses_a_database_of_another_group(
+    tmp_path: Path, fakes: list[tuple[str, str]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "s.sqlite"
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
+    capsys.readouterr()
+
+    code = cli.main(["ingest", "--group", "sweep-20261201-000000", "--db", str(db)])
+
+    assert code == 1
+    err = capsys.readouterr().err
+    assert GROUP in err and "sweep-20261201-000000" in err and "--db" in err
+    assert len(fakes) == 1  # W&B was not asked for the other group
 
 
 def test_cli_missing_env_file_exits_1_naming_the_file(
@@ -92,7 +118,9 @@ def test_cli_missing_env_file_exits_1_naming_the_file(
         raise FileNotFoundError(f"no .env file at {path}")
 
     monkeypatch.setattr(cli, "load_secrets", boom)
-    assert cli.main(["ingest", "--db", str(tmp_path / "s.sqlite")]) == 1
+    assert (
+        cli.main(["ingest", "--group", GROUP, "--db", str(tmp_path / "s.sqlite")]) == 1
+    )
     assert "no .env file at" in capsys.readouterr().err
 
 
@@ -109,7 +137,7 @@ def test_cli_end_to_end_on_fixture(
         "# R\n<!-- table:headline -->\nstale\n<!-- /table -->\n<!-- table:cost -->\n<!-- /table -->\n",
         encoding="utf-8",
     )
-    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
     assert cli.main(["analyse", "--db", str(db)]) == 0
     assert "overall" in read_result_tables(connect(db))
     capsys.readouterr()
@@ -135,7 +163,7 @@ def test_cli_analyse_prints_the_duplicate_training_count(
         staticmethod(lambda: [as_first_sweep(p) for p in _payloads()]),
     )
     db = tmp_path / "s.sqlite"
-    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
     capsys.readouterr()
     assert cli.main(["analyse", "--db", str(db)]) == 0
     out = capsys.readouterr().out
@@ -161,7 +189,7 @@ def _analyse_with_report(
     from resetsweep.results.state_source import SweepState
 
     db = tmp_path / "s.sqlite"
-    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
     _mark_authoritative(
         db
     )  # a report is only checked against an authoritative analysis
@@ -252,7 +280,12 @@ def test_cli_ingest_applies_the_state_dir_and_logs_counts_only(
 ) -> None:
     caplog.set_level(logging.INFO)
     db, state = tmp_path / "s.sqlite", _write_state(tmp_path / "elsewhere")
-    assert cli.main(["ingest", "--db", str(db), "--state-dir", str(state)]) == 0
+    assert (
+        cli.main(
+            ["ingest", "--group", GROUP, "--db", str(db), "--state-dir", str(state)]
+        )
+        == 0
+    )
     assert _authoritative_flag(db)
     assert "runs_updated=" in caplog.text
     assert "examples" not in caplog.text
@@ -262,14 +295,16 @@ def test_cli_ingest_applies_the_state_dir_and_logs_counts_only(
         r.levelno == logging.WARNING and "keep their inferred status" in r.getMessage()
         for r in caplog.records
     )
-    assert cli.main(["ingest", "--db", str(db)]) == 0  # no results/state/ here
+    assert (
+        cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
+    )  # no results/state/ here
     assert not _authoritative_flag(db)
 
 
 def test_cli_ingest_picks_up_results_state_by_default(tmp_path: Path) -> None:
     db = tmp_path / "s.sqlite"
     _write_state(tmp_path / "results" / "state")
-    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
     assert _authoritative_flag(db)
 
 
@@ -294,7 +329,7 @@ def test_report_tables_reports_the_markers_it_filled_and_errors_on_none(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     db = tmp_path / "s.sqlite"
-    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
     assert cli.main(["analyse", "--db", str(db)]) == 0
     report = tmp_path / "r.md"
     report.write_text("<!-- table:overall -->\n<!-- /table -->\n", encoding="utf-8")
@@ -336,7 +371,7 @@ def test_ingest_then_a_read_command_without_analyse_refuses(
     command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     db = tmp_path / "s.sqlite"
-    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
     capsys.readouterr()
     assert cli.main(_read_commands(db, tmp_path)[command]) == 1
     err = capsys.readouterr().err
@@ -359,7 +394,7 @@ def test_read_commands_refuse_tables_of_an_earlier_snapshot(
     command: str, change: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     db = tmp_path / "s.sqlite"
-    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
     assert cli.main(["analyse", "--db", str(db)]) == 0
     with closing(connect(db)) as conn:  # what a later ingest does to the snapshot
         conn.execute(f"UPDATE snapshot SET {change}")  # test constants
@@ -381,7 +416,7 @@ def test_a_cross_check_mismatch_blocks_the_read_commands(
     from resetsweep.results.questions import analyse
 
     db = tmp_path / "s.sqlite"
-    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
     with closing(connect(db)) as conn:  # an analysis the sweep's own report contradicts
         analyse(conn, report=_EMPTY_REPORT)
         n = len(read_result_tables(conn)["cross_check"])
@@ -401,7 +436,7 @@ def test_report_table_captions_say_which_snapshot_they_come_from(
     tmp_path: Path,
 ) -> None:
     db = tmp_path / "s.sqlite"
-    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
     assert cli.main(["analyse", "--db", str(db)]) == 0
     report = tmp_path / "r.md"
     report.write_text(
@@ -438,7 +473,9 @@ def test_analyse_refuses_state_files_that_were_not_applied(
     (state_dir / "report.json").write_text(
         json.dumps({"rank_rung": 2, "groups": []}), encoding="utf-8"
     )
-    assert cli.main(["ingest", "--db", str(db)]) == 0  # no state dir: statuses inferred
+    assert (
+        cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
+    )  # no state dir: statuses inferred
     assert not _authoritative_flag(db)
     capsys.readouterr()
     assert cli.main(["analyse", "--db", str(db), "--state-dir", str(state_dir)]) == 1
@@ -457,7 +494,7 @@ def test_analyse_refuses_the_default_state_dir_too(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     db = tmp_path / "s.sqlite"
-    assert cli.main(["ingest", "--db", str(db)]) == 0
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
     _write_state(tmp_path / "results" / "state")  # copied in after the ingest
     assert cli.main(["analyse", "--db", str(db)]) == 1
     assert "state files found but not applied" in capsys.readouterr().err
@@ -485,7 +522,9 @@ def test_a_wandb_outage_is_one_line_and_exit_1(
 
     monkeypatch.setattr(cli, "ingest", down)
     caplog.set_level(logging.DEBUG)
-    assert cli.main(["ingest", "--db", str(tmp_path / "s.sqlite")]) == 1
+    assert (
+        cli.main(["ingest", "--group", GROUP, "--db", str(tmp_path / "s.sqlite")]) == 1
+    )
     out = capsys.readouterr()
     assert out.out == ""
     assert len(out.err.strip().splitlines()) == 1
@@ -504,7 +543,7 @@ def test_an_error_that_is_not_an_outage_still_raises(
 
     monkeypatch.setattr(cli, "ingest", broken)
     with pytest.raises(KeyError):
-        cli.main(["ingest", "--db", str(tmp_path / "s.sqlite")])
+        cli.main(["ingest", "--group", GROUP, "--db", str(tmp_path / "s.sqlite")])
 
 
 def test_requests_is_a_declared_pinned_dependency() -> None:

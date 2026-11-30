@@ -45,8 +45,9 @@ from resetsweep.results.wandb_source import (
 
 _log = logging.getLogger(__name__)
 
-GROUP_DEFAULT: Final = "sweep-20261126-044842"
-DB_DEFAULT: Final = Path("results") / f"{GROUP_DEFAULT}.sqlite"
+# The first sweep's database. `ingest` takes no default group: one would re-read the first
+# sweep without a word when a new one was meant (final review).
+DB_DEFAULT: Final = Path("results") / "sweep-20261126-044842.sqlite"
 STATE_DIR_DEFAULT: Final = Path("results/state")
 DATASETS_DIR_DEFAULT: Final = Path("results/datasets")
 PROJECT_DEFAULT: Final = "objones25/reset-curriculum-sweep"
@@ -91,7 +92,12 @@ def _parser() -> argparse.ArgumentParser:
     ing = sub.add_parser("ingest", help="read the W&B runs, then apply the state files")
     add_db(ing)
     add_state_dir(ing)
-    ing.add_argument("--group", default=GROUP_DEFAULT, help="W&B run group")
+    ing.add_argument(
+        "--group",
+        required=True,
+        help="W&B run group, e.g. sweep-20261126-044842 (the first sweep); a database "
+        "that holds another group is refused",
+    )
     ing.add_argument("--project", default=PROJECT_DEFAULT, help="W&B entity/project")
     ing.add_argument("--base-url", default=BASE_URL_DEFAULT, help="W&B server URL")
     ing.add_argument(
@@ -137,7 +143,22 @@ def _state_dir(given: Path | None) -> Path | None:
     return STATE_DIR_DEFAULT if STATE_DIR_DEFAULT.is_dir() else None
 
 
+def _refuse_other_group(db: Path, group: str) -> None:
+    """Raise ValueError when `db` already holds another group's runs: one database is one
+    sweep, and the --db default is the first sweep's."""
+    if not db.exists():
+        return
+    with closing(connect(db)) as conn:
+        snapshot = read_snapshot(conn)
+    if snapshot is not None and snapshot["group"] != group:
+        raise ValueError(
+            f"{db} holds group {snapshot['group']}, not {group}: pass --db "
+            f"results/{group}.sqlite (one database per sweep)"
+        )
+
+
 def _ingest(args: argparse.Namespace) -> int:
+    _refuse_other_group(args.db, args.group)  # before W&B is asked anything
     secrets = load_secrets(args.env_file)
     client = _make_client(secrets.wandb_api_key, args.base_url)
     args.db.parent.mkdir(parents=True, exist_ok=True)
