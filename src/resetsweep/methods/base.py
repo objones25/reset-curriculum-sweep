@@ -6,8 +6,15 @@ the training loop calls `update` once per PPO iteration and logs `diagnostics`.
 
 `ic_id` convention: `-1` marks a task-start row (from `task.sample_start`); scores ignore
 those rows. Ids `>= 0` name an initial condition a score may track.
+
+Reset sources (spec section 6): every `reset` notes each row's source on `ctx.resets` exactly
+once: `TASK` for a `p_task` draw to the task start (and every `uniform` reset), `POOL` for a
+row the method's pool serves, `FALLBACK` when the pool cannot serve the reset at all (empty,
+below its fill, inert) and it goes to the task start without a `p_task` draw. `visited`'s
+pool rows keep ic id -1, so the ic id does not tell the source; the ledger does.
 """
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import ClassVar, Protocol
@@ -19,21 +26,37 @@ from resetsweep.registry import make_registry
 from resetsweep.scores.base import Score
 from resetsweep.sim.rollouts import Rollouts
 from resetsweep.tasks.base import Task
-from resetsweep.types import Outcomes, RolloutStats, StartStates, StepCounter
+from resetsweep.types import (
+    Outcomes,
+    ResetLedger,
+    RolloutStats,
+    StartStates,
+    StepCounter,
+)
 
 METHODS = make_registry("method")
 
 P_TASK_DEFAULT = 0.5
 P_TASK_SWEEP = (0.0, 0.2, 0.5, 0.8, 1.0)
 TASK_START_IC_ID = -1
+SPREAD_EPS = 1e-8
+# A float32 draw over 2**16 entries sums to 1 within about 1e-4; a real mistake (a missing
+# renormalisation, a dropped share) is off by far more.
+PROBS_SUM_ATOL = 1e-3
 
-DrawFn = Callable[[int], tuple[StartStates, Tensor]]
+DrawFn = Callable[[Tensor], tuple[StartStates, Tensor]]
+"""A pool draw for the rows `mix_task_start` sends to the pool: given those rows' env ids
+(`k` of them, already noted POOL), it returns `k` states and their `k` ic ids. A draw that
+cannot serve some of them fills them from the task start and calls
+`ctx.resets.fell_back(those env ids)`."""
 
 
 @dataclass(frozen=True)
 class MethodContext:
     """Everything a method is built from. `p_task` is the share of resets sent to the
-    task's own start distribution; it must be in [0, 1]."""
+    task's own start distribution; it must be in [0, 1]. `resets` is the run's reset ledger;
+    the method notes the source of every reset on it. `VecEnv` checks that the ledger has
+    one row per env (method tests reset more rows than envs, on a larger ledger)."""
 
     task: Task
     num_envs: int
@@ -43,6 +66,7 @@ class MethodContext:
     rollouts: Rollouts
     counter: StepCounter
     p_task: float
+    resets: ResetLedger
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.p_task <= 1.0:
@@ -54,14 +78,14 @@ class MethodContext:
 class Method(Protocol):
     """Contract between a reset method and `VecEnv` / the training loop.
 
-    `diagnostics()` must return at least these keys (all floats):
-
-    - `sampling_entropy`: Shannon entropy in nats of the discrete distribution the next
-      reset draws from, over the method's pool entries plus one atom for "the task start
-      distribution". 0.0 for a method with no pool.
-    - `buffer_size`: number of states or ICs currently held in the method's pool (0 if none).
-    - `never_succeeded_share`: share of tracked pool entries with no recorded success; NaN
-      when the method tracks no per-entry outcomes.
+    `diagnostics()` returns floats and must contain `buffer_size`: the number of states or
+    ICs currently held in the method's pool (0 if none). A method whose pool draw is not
+    uniform (`buffer_scored`, `visited_count`, `own_success`) adds `draw_concentration` of
+    that draw over its pool, and `trusted_share`, the share of its pool its score trusts
+    (NaN without a score); all NaN while the pool is empty. `ball`, `genetic` and `walk`
+    draw uniformly over their population, so they add `trusted_share` only (spec section
+    6; W4 section 11, instrument 2). Diagnostics only read state: they never draw from
+    `ctx.gen` or change what the method does next.
     """
 
     name: str
@@ -130,24 +154,23 @@ class MethodBase:
         return None
 
     def diagnostics(self) -> dict[str, float]:
-        return {
-            "sampling_entropy": 0.0,
-            "buffer_size": 0.0,
-            "never_succeeded_share": float("nan"),
-        }
+        return {"buffer_size": 0.0}
 
 
 def mix_task_start(
     ctx: MethodContext, env_ids: Tensor, draw_fn: DrawFn
 ) -> tuple[StartStates, Tensor]:
     """Start states for `env_ids`: each row independently comes from `task.sample_start`
-    (with `ic_id = -1`) with probability `ctx.p_task`, otherwise from `draw_fn(k)`, which
-    returns `k` states and their `k` ic_ids. Row order follows `env_ids`.
+    (with `ic_id = -1`) with probability `ctx.p_task`, otherwise from `draw_fn`, given the
+    env ids of those `k` rows (`DrawFn`). Row order follows `env_ids`. Notes each row on
+    `ctx.resets` as `TASK` or `POOL` before `draw_fn` runs, so a draw that cannot serve its
+    rows can move them to fallback (`ResetLedger.fell_back`).
 
     Host-syncs once to size the two groups, which `VecEnv` already does on reset steps.
     """
     n = env_ids.numel()
     to_task = torch.rand(n, generator=ctx.gen, device=ctx.device) < ctx.p_task
+    ctx.resets.note(env_ids, torch.where(to_task, ResetLedger.TASK, ResetLedger.POOL))
     task_rows = to_task.nonzero(as_tuple=True)[0]
     other_rows = (~to_task).nonzero(as_tuple=True)[0]
     parts: list[StartStates] = []
@@ -159,7 +182,7 @@ def mix_task_start(
             torch.full((k,), TASK_START_IC_ID, dtype=torch.long, device=ctx.device)
         )
     if other_rows.numel() > 0:
-        states, ic_ids = draw_fn(other_rows.numel())
+        states, ic_ids = draw_fn(env_ids[other_rows])
         _check_draw(states, ic_ids, other_rows.numel())
         parts.append(states)
         ids.append(ic_ids)
@@ -167,6 +190,17 @@ def mix_task_start(
     inverse = torch.empty_like(order)
     inverse[order] = torch.arange(n, device=ctx.device)
     return StartStates.cat(parts).index(inverse), torch.cat(ids)[inverse]
+
+
+def spread_ok(lp: Tensor, trusted: Tensor, threshold: float) -> bool:
+    """Cull only when at least 2 ICs are trusted and their relative spread
+    `(max - min) / max(|median|, 1e-8)` reaches `threshold` (2503.19037 L298-312
+    analogue: no selection while all scores are near equal)."""
+    values = lp[trusted]
+    if values.numel() < 2:
+        return False
+    scale = max(abs(float(values.median())), SPREAD_EPS)
+    return float(values.max() - values.min()) / scale >= threshold
 
 
 def _check_draw(states: StartStates, ic_ids: Tensor, k: int) -> None:
@@ -180,3 +214,29 @@ def to_device(states: StartStates, device: str) -> StartStates:
     return StartStates(
         states.qpos.to(device), states.qvel.to(device), states.extra.to(device)
     )
+
+
+def draw_concentration(probs: Tensor) -> dict[str, float]:
+    """How concentrated a pool draw is (spec section 6), for a 1-D distribution `probs` over
+    the `n` pool entries (before `p_task`): `effective_pool_share = exp(H(p)) / n`, with H
+    the entropy in nats and `0 log 0 = 0`, so 1.0 for a uniform draw and `1 / n` for a draw
+    on one entry; `max_draw_prob = max(p)`. Raises ValueError unless `probs` is a non-empty
+    1-D tensor of finite, non-negative entries summing to 1 within `PROBS_SUM_ATOL`. A few
+    host syncs (diagnostics only); it reads `probs` only."""
+    if probs.dim() != 1 or probs.numel() == 0:
+        raise ValueError(
+            f"draw_concentration needs a non-empty 1-D distribution, got {tuple(probs.shape)}"
+        )
+    p = probs.detach().double()
+    total = float(p.sum())
+    if not bool(torch.isfinite(p).all()) or bool((p < 0).any()):
+        raise ValueError("draw_concentration needs finite, non-negative probabilities")
+    if abs(total - 1.0) > PROBS_SUM_ATOL:
+        raise ValueError(
+            f"draw_concentration needs probabilities summing to 1, got {total}"
+        )
+    entropy = -float(torch.special.xlogy(p, p).sum())  # xlogy(0, 0) = 0
+    return {
+        "effective_pool_share": math.exp(entropy) / p.numel(),
+        "max_draw_prob": float(p.max()),
+    }

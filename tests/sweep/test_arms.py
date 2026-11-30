@@ -3,7 +3,13 @@
 import pytest
 
 from resetsweep.methods import METHODS, P_TASK_SWEEP
-from resetsweep.sweep.arms import DENSE_TASKS, SPARSE_TASKS, Arm, arm_space
+from resetsweep.sweep.arms import (
+    DENSE_TASKS,
+    SPARSE_TASKS,
+    Arm,
+    arm_space,
+    variant_groups,
+)
 from resetsweep.train import TASKS
 
 POPULATION_AND_BUFFER = {"buffer_scored", "walk", "ball", "genetic"}
@@ -58,8 +64,18 @@ def test_steps_to_reward_only_with_own_success(rung0: list[Arm]) -> None:
     methods = {a.method for a in rung0 if a.score == "steps_to_reward"}
     assert methods == {"own_success"}
     own = [a for a in rung0 if a.method == "own_success" and a.task == "maze"]
-    assert sorted(str(a.score) for a in own) == ["None", "steps_to_reward"]
-    assert {_kw(a.method_kw)["order"] for a in own} == {"uniform"}
+    assert sorted(str(a.score) for a in own) == ["None", "None", "steps_to_reward"]
+
+
+def test_own_success_runs_uniform_steps_to_reward_and_frontier_at_rung0() -> None:
+    arms = [
+        a for a in arm_space("rung0") if a.task == "maze" and a.method == "own_success"
+    ]
+    assert sorted((str(a.score), dict(a.method_kw)["order"]) for a in arms) == [
+        ("None", "frontier"),
+        ("None", "uniform"),
+        ("steps_to_reward", "uniform"),
+    ]
 
 
 def test_visit_count_only_with_visited_count(rung0: list[Arm]) -> None:
@@ -165,10 +181,15 @@ def test_rung1_expand_has_no_inverted_dense_or_order_variants(rung0: list[Arm]) 
     expanded = arm_space("rung1_expand", survivors=survivors)
     assert [a for a in expanded if a.score == "inverted"] == []
     assert [a for a in expanded if a.task in DENSE_TASKS] == []
-    own_orders = {
-        _kw(a.method_kw)["order"] for a in expanded if a.method == "own_success"
-    }
-    assert own_orders == {"uniform"}
+    for arm in (a for a in expanded if a.method == "own_success"):
+        source = [
+            s
+            for s in survivors
+            if s.method == "own_success"
+            and s.score == arm.score
+            and _kw(s.method_kw)["order"] == _kw(arm.method_kw)["order"]
+        ]
+        assert source, arm.label()  # each expansion keeps its survivor's order
 
 
 def test_rung1_expand_p_task_variants(rung0: list[Arm]) -> None:
@@ -312,13 +333,14 @@ def test_unknown_stage_is_rejected() -> None:
 
 def test_rung0_arm_count_printed(rung0: list[Arm]) -> None:
     # Per task: uniform 1 + point 1 + visited 5 (P_TASK_SWEEP) + visited_count 6
-    # (2 post_reward x 3 count rules) + own_success 2 (None, steps_to_reward) + phased 1
-    # + 4 population/buffer methods x 12 scores = 48  ->  64 arms per task.
-    # 64 arms x 11 sparse tasks = 704.
-    per_task = 1 + 1 + 5 + 6 + 2 + 1 + 4 * 12
-    assert per_task == 64
+    # (2 post_reward x 3 count rules) + own_success 3 ((None, uniform), (steps_to_reward,
+    # uniform), (None, frontier); spec 5.4) + phased 1 + 4 population/buffer methods x 12
+    # scores = 48  ->  1 + 1 + 5 + 6 + 3 + 1 + 48 = 65 arms per task.
+    # 65 arms x 11 sparse tasks = 715.
+    per_task = 1 + 1 + 5 + 6 + 3 + 1 + 4 * 12
+    assert per_task == 65
     assert len(SPARSE_TASKS) == 11
-    assert len(rung0) == per_task * 11 == 704
+    assert len(rung0) == per_task * 11 == 715
     print(f"rung0 arms: {len(rung0)}")
 
 
@@ -376,3 +398,76 @@ def test_critic_value_never_runs_on_dense_tasks(rung0: list[Arm]) -> None:
     assert [a for a in on_dense if a.method == "walk"] == []
     # inverted(critic_value) still runs on the sparse task itself.
     assert {a.score for a in expanded if a.task == "maze"} == {"inverted"}
+
+
+# --- task 11: the learnability gate limits rung 0 and the task variants (spec 9.2) -------------
+
+
+def test_rung0_can_be_limited_to_tasks() -> None:
+    limited = arm_space("rung0", tasks=["maze", "pendulum_sparse"])
+
+    assert {a.task for a in limited} == {"maze", "pendulum_sparse"}
+    assert limited == [
+        a for a in arm_space("rung0") if a.task in {"maze", "pendulum_sparse"}
+    ]
+    assert arm_space("rung0", tasks=[]) == []
+    with pytest.raises(ValueError, match="pendulum_dense"):
+        arm_space("rung0", tasks=["pendulum_dense"])
+    with pytest.raises(ValueError, match="no_such_task"):
+        arm_space("rung0", tasks=["no_such_task"])
+
+
+def test_the_order_of_tasks_does_not_change_the_arms() -> None:
+    assert arm_space("rung0", tasks=["pendulum_sparse", "maze"]) == arm_space(
+        "rung0", tasks=["maze", "pendulum_sparse"]
+    )
+
+
+def test_only_admitted_variants_are_expanded() -> None:
+    ball = next(
+        a for a in arm_space("rung0") if a.task == "maze_trap" and a.method == "ball"
+    )
+
+    out = arm_space(
+        "rung1_expand",
+        survivors=[ball],
+        variants=[("maze_trap", (("trap_scale", 0.5),))],
+    )
+    none = arm_space("rung1_expand", survivors=[ball], variants=[])
+    every = arm_space("rung1_expand", survivors=[ball])
+
+    assert {a.task_kw for a in out if a.task_kw} == {(("trap_scale", 0.5),)}
+    assert not any(a.task_kw for a in none)
+    assert {a.task_kw for a in every if a.task_kw} == {
+        (("trap_scale", 0.5),),
+        (("trap_scale", 2.0),),
+    }
+    # the p_task variants do not depend on the task variants admitted
+    assert [a for a in none] == [a for a in every if not a.task_kw]
+
+
+def test_an_unknown_variant_group_is_refused() -> None:
+    ball = next(
+        a for a in arm_space("rung0") if a.task == "maze_trap" and a.method == "ball"
+    )
+    with pytest.raises(ValueError, match="trap_scale"):
+        arm_space(
+            "rung1_expand",
+            survivors=[ball],
+            variants=[("maze_trap", (("trap_scale", 9.0),))],
+        )
+
+
+def test_tasks_and_variants_belong_to_their_stage() -> None:
+    with pytest.raises(ValueError, match="tasks"):
+        arm_space("rung1_expand", survivors=[], tasks=["maze"])
+    with pytest.raises(ValueError, match="variants"):
+        arm_space("rung0", variants=[])
+
+
+def test_variant_groups_are_the_task_variants() -> None:
+    assert variant_groups() == (
+        ("maze", (("lanes", 5),)),
+        ("maze_trap", (("trap_scale", 0.5),)),
+        ("maze_trap", (("trap_scale", 2.0),)),
+    )

@@ -133,6 +133,11 @@ class _Ramp:
         high = self.start_box.high.to(x.device) + pad
         return ((x >= low) & (x <= high)).all(dim=1) & torch.isfinite(x).all(dim=1)
 
+    def cheap_valid(self, states: StartStates) -> Tensor:
+        """`is_valid` itself (`tasks.base.CheckedCheaply`): it runs no simulator, and the plain
+        start box would drop carts against a stop, which `is_valid` accepts."""
+        return self.is_valid(states)
+
     def eval_states(self, n: int, seed: int) -> StartStates:
         return self.sample_start(n, torch.Generator().manual_seed(seed))
 

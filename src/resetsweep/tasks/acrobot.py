@@ -9,7 +9,12 @@ import torch
 from torch import Tensor
 
 from resetsweep.sim.batch import BatchSim
-from resetsweep.tasks.base import TASKS, wrap_columns
+from resetsweep.tasks.base import (
+    ACTION_COST_DEFAULT,
+    TASKS,
+    checked_action_cost,
+    wrap_columns,
+)
 from resetsweep.types import Box, StartStates
 
 # Two 1 kg capsules of 0.5 m, so the tip reaches 1.0 m from the pivot. Gravity on the second link
@@ -43,7 +48,6 @@ _MAX_STEPS = 200
 _HOLD_STEPS = 10  # 0.5 s above the target
 # Tip height above the pivot needed for success; the most it can reach is 2 * LINK_LENGTH_M = 1.0.
 _TARGET_HEIGHT_M = 0.75
-_ACTION_COST = 0.01
 _START_NOISE = 0.1
 _MAX_SPEED_RAD_S = 10.0
 _PI = 3.141592653589793
@@ -72,7 +76,8 @@ class _Acrobot:
     extra_dim = 0
     name: str
 
-    def __init__(self) -> None:
+    def __init__(self, *, action_cost: float = ACTION_COST_DEFAULT) -> None:
+        self.action_cost = checked_action_cost(action_cost)
         self.start_box = Box(
             torch.tensor([-_PI, -_PI, -_MAX_SPEED_RAD_S, -_MAX_SPEED_RAD_S]),
             torch.tensor([_PI, _PI, _MAX_SPEED_RAD_S, _MAX_SPEED_RAD_S]),
@@ -115,9 +120,8 @@ class _Acrobot:
         # A local generator: never touches the global torch RNG.
         return self.sample_start(n, torch.Generator().manual_seed(seed))
 
-    @staticmethod
-    def _action_cost(action: Tensor) -> Tensor:
-        return _ACTION_COST * action.square().sum(dim=1)
+    def _action_cost(self, action: Tensor) -> Tensor:
+        return self.action_cost * action.square().sum(dim=1)
 
 
 @TASKS.register("acrobot_swingup_sparse")

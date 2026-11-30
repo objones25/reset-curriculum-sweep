@@ -53,7 +53,8 @@ class PendulumSwingup:
 
 @dataclass
 class _FixedStartMethod:
-    """Reset rule that hands out `states` (one row, tiled) or draws from the task's own `sample_start`."""
+    """Reset rule that hands env `i` row `i % n` of `states` (one row: tiled) or draws from the
+    task's own `sample_start`."""
 
     task: Task
     gen: torch.Generator
@@ -66,7 +67,7 @@ class _FixedStartMethod:
         n = env_ids.numel()
         if self.states is None:
             return self.task.sample_start(n, self.gen), env_ids.clone()
-        return self.states.index(torch.zeros(n, dtype=torch.long)), env_ids.clone()
+        return self.states.index(env_ids % self.states.n), env_ids.clone()
 
     def offer_visited(
         self,
@@ -93,7 +94,7 @@ def run_first_episode(
 ) -> Outcomes:
     """Run `policy` through VecEnv for exactly one full episode from every env's first start.
 
-    Starts come from `start` (one row, tiled) or `task.sample_start`. `reset_all` staggers the
+    Starts come from `start` (env `i` gets row `i % n`; one row is tiled) or `task.sample_start`. `reset_all` staggers the
     episode clocks, so they are zeroed here: every env's first episode is then a whole one.
     Returns the outcomes recorded when that episode ends, the env's own held-success flags.
     """

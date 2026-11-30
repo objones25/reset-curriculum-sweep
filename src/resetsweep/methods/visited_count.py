@@ -6,7 +6,9 @@ with probability proportional to the `visit_count` score's lp, 1 / sqrt(count + 
 - `neighbour`: visit-ring states within `radius` of the IC, on state features standardised
   by running mean and std (2609.08642 L257-260 counts this way for goals). The IC's own copy
   in the ring, when still there, counts too, so a state seen once has count 1. Counting
-  against the ring keeps the count a density of what the policy visits.
+  against the ring keeps the count a density of what the policy visits. The ring holds
+  states that passed only the cheap check (`tasks.base.cheap_valid`), so on contact tasks
+  (`arm`, `claw`) the density includes states `is_valid` would reject as starts.
 - `lineage_depth`: the number of restarts along the chain from the task start to the episode
   the state was visited in (a state visited in an episode that began at the task start has
   depth 0; one visited after restarting from a depth-d IC has depth d + 1). A ring entry
@@ -19,8 +21,11 @@ with probability proportional to the `visit_count` score's lp, 1 / sqrt(count + 
 - `embedding`: ring neighbours within `radius` in the embedding of an internal
   `step_distance` model (2407.08464), trained on consecutive visited states of one episode.
 
-Cost: counts are recomputed right after each promotion (every `update_every` updates),
-never in `reset`. A neighbour count is chunked `torch.cdist` of the IC table against the
+Promotion and its interval follow `SlotBuffer` (spec 5.2): at most once every
+`promote_every_episodes` episode lengths, every slot eligible, the lowest draw probability
+first with ties in a random order.
+
+Cost: counts are recomputed right after each promotion, never in `reset`. A neighbour count is chunked `torch.cdist` of the IC table against the
 ring on device, O(ic_capacity * ring) per recompute. `reset` draws by inverse CDF from a
 table rebuilt at the same time, O(k log ic_capacity) for k resetting envs; the IC table
 itself only changes at promotion, so the draw table never points at a replaced state.
@@ -35,6 +40,7 @@ from torch import Tensor
 
 from resetsweep.methods._slots import (
     IC_CAPACITY_DEFAULT,
+    PROMOTE_EVERY_EPISODES_DEFAULT,
     PROMOTE_FRAC_DEFAULT,
     SlotBuffer,
 )
@@ -71,7 +77,7 @@ class VisitedCount(SlotBuffer):
     mean standard deviation of the ring's x and y. Embedding mode logs the step-distance
     training time as `side/wall_ms_per_update`.
 
-    `offer_visited` adds no host sync of its own (beyond `task.is_valid`, as in `Visited`).
+    `offer_visited` adds no host sync of its own and runs no simulator (as in `Visited`).
     `slot_probs()` is the distribution the score implies now; `reset` draws from the table
     built at the last recompute (after the first reward the learnability factor can move lp
     between recomputes).
@@ -88,7 +94,7 @@ class VisitedCount(SlotBuffer):
         min_fill: int | None = None,
         count: CountRule = "neighbour",
         radius: float = 0.5,
-        update_every: int = 1,
+        promote_every_episodes: float = PROMOTE_EVERY_EPISODES_DEFAULT,
         ic_capacity: int = IC_CAPACITY_DEFAULT,
         promote_frac: float = PROMOTE_FRAC_DEFAULT,
     ) -> None:
@@ -107,7 +113,7 @@ class VisitedCount(SlotBuffer):
             min_fill=min_fill,
             ic_capacity=ic_capacity,
             promote_frac=promote_frac,
-            update_every=update_every,
+            promote_every_episodes=promote_every_episodes,
         )
         self._visit_score: VisitCount = score
         self._rule: CountRule = count
@@ -156,8 +162,9 @@ class VisitedCount(SlotBuffer):
         if self._path_distance is not None:
             diag["across_wall_neighbour_share"] = self._across_share
         if self._step_model is not None:
-            wall_ms = self._step_model.extra_metrics()["wall_ms_per_update"]
-            diag["side/wall_ms_per_update"] = wall_ms
+            side = self._step_model.extra_metrics()
+            diag["side/wall_ms_per_update"] = side["wall_ms_per_update"]
+            diag["side/loss"] = side["loss"]  # NaN until the first observe_transitions
         return diag
 
     def _after_promotion(self) -> None:
@@ -202,6 +209,13 @@ class VisitedCount(SlotBuffer):
     def _probs(self, size: int) -> Tensor:
         lp, _ = self._visit_score.values(torch.arange(size, device=self.ctx.device))
         return lp / lp.sum()
+
+    def _draw_probs(self, size: int) -> Tensor:
+        """The table `reset` draws from: the one built at the last recompute, which the
+        learnability factor can leave behind `slot_probs()` (class docstring)."""
+        if self._cdf is None or self._cdf.numel() != size:
+            return self._probs(size)
+        return torch.diff(self._cdf, prepend=self._cdf.new_zeros(1)) / self._cdf[-1]
 
     def _on_write(
         self, env_ids: Tensor, slot: Tensor, qpos: Tensor, qvel: Tensor, extra: Tensor

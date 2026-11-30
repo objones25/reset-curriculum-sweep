@@ -5,48 +5,21 @@ and the oracle `~/.claude/skills/robot-learning-expert/scripts/run_stats.py` agr
 inputs (same seed, same draw order, so the intervals match exactly, not just approximately).
 """
 
-import math
-
 import numpy as np
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from resetsweep.sweep import stats
 from resetsweep.sweep.stats import (
     bootstrap_ci,
     iqm,
     normalise,
-    rung0_key,
     stratified_bootstrap_ci,
 )
-from resetsweep.train import RunResult
 
 NAN = float("nan")
 FINITE = st.floats(min_value=-1e6, max_value=1e6, allow_nan=False, allow_infinity=False)
-
-
-def _run(
-    *,
-    auc: float = 0.0,
-    reached: bool = False,
-    steps: int | None = None,
-    ever: float = NAN,
-    status: str = "ok",
-) -> RunResult:
-    return RunResult(
-        arm_id="a",
-        seed=0,
-        status=status,  # type: ignore[arg-type]
-        error=None if status == "ok" else "boom",
-        auc=auc,
-        final_success=0.0,
-        reached_reward=reached,
-        steps_to_first_reward=steps,
-        ever_succeeded_share=ever,
-        env_steps_train=0,
-        env_steps_extra={},
-        wall_s=0.0,
-    )
 
 
 # --- iqm ---------------------------------------------------------------------------------------
@@ -198,125 +171,9 @@ def test_normalise_rejects_nan_inputs() -> None:
         normalise(NAN, low=0.0, high=1.0)
 
 
-# --- rung0_key ---------------------------------------------------------------------------------
+# --- the rung-0 key is gone (spec section 4.3) -------------------------------------------------
 
 
-def test_rung0_key_field_order_and_values() -> None:
-    runs = [
-        _run(auc=0.2, reached=True, steps=100, ever=0.5),
-        _run(auc=0.4, reached=False, steps=None, ever=0.25),
-        _run(auc=0.6, reached=True, steps=300, ever=0.75),
-    ]
-    # iqm of 3 runs = mean 0.4; share reached 2/3; median steps of (100, inf, 300) = 300; ever mean 0.5
-    assert rung0_key(runs) == pytest.approx((0.4, 2 / 3, -300.0, 0.5))
-
-
-def test_rung0_key_breaks_zero_auc_ties_by_reached_reward_then_steps() -> None:
-    none = [_run(), _run(), _run()]
-    some = [_run(reached=True, steps=900), _run(), _run()]
-    fast = [_run(reached=True, steps=100), _run(reached=True, steps=100), _run()]
-    slow = [_run(reached=True, steps=900), _run(reached=True, steps=900), _run()]
-    assert rung0_key(none) < rung0_key(some) < rung0_key(slow) < rung0_key(fast)
-
-
-def test_rung0_key_breaks_remaining_tie_by_ever_succeeded_share() -> None:
-    low = [_run(ever=0.1), _run(ever=0.1)]
-    high = [_run(ever=0.4), _run(ever=0.4)]
-    assert rung0_key(low) < rung0_key(high)
-
-
-def test_rung0_key_auc_dominates_later_components() -> None:
-    better_auc = [_run(auc=0.2)]
-    better_tiebreaks = [_run(auc=0.1, reached=True, steps=1, ever=1.0)]
-    assert rung0_key(better_tiebreaks) < rung0_key(better_auc)
-
-
-def test_rung0_key_never_reached_means_infinite_steps() -> None:
-    key = rung0_key([_run(steps=None), _run(steps=None)])
-    assert key[2] == -math.inf
-
-
-def test_rung0_key_nan_ever_succeeded_ranks_below_any_finite_value() -> None:
-    no_info = rung0_key([_run(ever=NAN), _run(ever=NAN)])
-    zero = rung0_key([_run(ever=0.0), _run(ever=0.0)])
-    assert no_info[3] == -math.inf
-    assert no_info < zero
-    assert not any(math.isnan(c) for c in no_info)
-
-
-def test_rung0_key_ever_succeeded_averages_only_finite_entries() -> None:
-    assert rung0_key([_run(ever=NAN), _run(ever=0.5)])[3] == pytest.approx(0.5)
-
-
-def test_rung0_key_is_a_total_order_over_mixed_nan_inputs() -> None:
-    keys = [
-        rung0_key([_run(ever=NAN)]),
-        rung0_key([_run(ever=0.0)]),
-        rung0_key([_run(ever=0.3, reached=True, steps=5)]),
-        rung0_key([_run(steps=None)]),
-    ]
-    assert sorted(keys) == sorted(keys, reverse=True)[::-1]
-    for a in keys:
-        for b in keys:
-            assert a < b or a == b or a > b
-
-
-def test_rung0_key_ignores_failed_runs() -> None:
-    ok = [_run(auc=0.5)]
-    with_failed = ok + [_run(auc=99.0, status="failed")]
-    assert rung0_key(with_failed) == rung0_key(ok)
-
-
-def test_rung0_key_raises_when_no_ok_runs() -> None:
-    with pytest.raises(ValueError, match="no ok runs"):
-        rung0_key([_run(status="failed")])
-    with pytest.raises(ValueError, match="no ok runs"):
-        rung0_key([])
-
-
-def test_rung0_key_rejects_nan_auc() -> None:
-    with pytest.raises(ValueError, match="non-finite"):
-        rung0_key([_run(auc=NAN)])
-
-
-# --- group keys: NaN ever_succeeded_share is neutral (final-review I4) ---------------------------
-
-
-def test_group_keys_drop_ever_succeeded_when_any_arm_has_no_ics() -> None:
-    from resetsweep.sweep.stats import rung0_group_keys
-
-    keys = rung0_group_keys(
-        {
-            "uniform": [_run(ever=NAN)],
-            "walk_low": [_run(ever=0.1)],
-            "walk_high": [_run(ever=0.9)],
-        }
-    )
-
-    # Same AUC, reward share and steps: without the dropped component all three tie.
-    assert (
-        keys["uniform"]
-        == keys["walk_low"]
-        == keys["walk_high"]
-        == (0.0, 0.0, -math.inf)
-    )
-
-
-def test_group_keys_keep_ever_succeeded_when_every_arm_has_it() -> None:
-    from resetsweep.sweep.stats import rung0_group_keys
-
-    keys = rung0_group_keys({"low": [_run(ever=0.1)], "high": [_run(ever=0.9)]})
-
-    assert keys["low"] < keys["high"]
-    assert keys["high"] == pytest.approx((0.0, 0.0, -math.inf, 0.9))
-
-
-def test_group_keys_still_order_by_earlier_components_with_nan_present() -> None:
-    from resetsweep.sweep.stats import rung0_group_keys
-
-    keys = rung0_group_keys(
-        {"none": [_run(ever=NAN)], "reached": [_run(ever=0.1, reached=True, steps=5)]}
-    )
-
-    assert keys["none"] < keys["reached"]
-    assert not any(math.isnan(c) for k in keys.values() for c in k)
+def test_stats_keeps_no_rung0_key() -> None:
+    # Ranking is on the mean AUC alone (`selection.mean_score`); no caller may keep the old key.
+    assert not {"rung0_key", "rung0_group_keys"} & set(dir(stats))

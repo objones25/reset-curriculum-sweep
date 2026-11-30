@@ -6,11 +6,14 @@ import pytest
 import torch
 from controllers import SamplingPlanner, first_episode_success
 
+from resetsweep.methods.base import MethodContext
+from resetsweep.methods.visited import Visited
 from resetsweep.sim.batch import BatchSim
 from resetsweep.sim.dynamics import step_task
+from resetsweep.sim.rollouts import Rollouts
 from resetsweep.tasks.arm import GOAL_RADIUS_M, GOAL_XY, PUCK_RADIUS_M
 from resetsweep.tasks.base import TASKS, Task
-from resetsweep.types import StartStates
+from resetsweep.types import ResetLedger, StartStates, StepCounter
 
 TASKS.load("resetsweep.tasks")
 
@@ -276,3 +279,32 @@ def test_arm_sparse_solvable_by_scripted_controller() -> None:
     )
 
     assert int(success.sum()) >= math.ceil(0.75 * n)
+
+
+def test_arm_offers_do_not_build_the_cpu_contact_sim() -> None:
+    # Spec 5.7: offers run the cheap check; the contact pass runs only where a state becomes
+    # a start. Before, the first offer built the contact check's CPU sim.
+    task = _task()
+    counter = StepCounter(budget=10**9)
+    gen = torch.Generator().manual_seed(0)
+    ctx = MethodContext(
+        task=task,
+        num_envs=8,
+        device="cpu",
+        gen=gen,
+        score=None,
+        rollouts=Rollouts(task, device="cpu", counter=counter, gen=gen, nworld_max=8),
+        counter=counter,
+        p_task=0.5,
+        resets=ResetLedger(8, "cpu"),
+    )
+    m = Visited(ctx, capacity=64)
+
+    for _ in range(5):
+        s = task.sample_start(8, torch.Generator().manual_seed(0))
+        m.offer_visited(
+            torch.arange(8), s.qpos, s.qvel, s.extra, torch.zeros(8, dtype=torch.long)
+        )
+
+    assert m.diagnostics()["buffer_size"] == 40.0
+    assert task._contacts._sim is None  # pyright: ignore[reportAttributeAccessIssue] # the arm task's private contact check

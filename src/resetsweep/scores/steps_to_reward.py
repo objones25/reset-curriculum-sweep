@@ -1,22 +1,28 @@
-"""S6: steps-to-reward along a stored successful trajectory (backward order)."""
+"""S6: steps-to-reward along a stored successful trajectory (backward order). Since spec 5.4
+the tag is steps to success: `own_success` captures only successful episodes, and tags each
+stored state with the steps from it to the step success was first held."""
 
 import torch
 from torch import Tensor
 
-from resetsweep.scores.base import SCORES, BaseScore, median_fill
+from resetsweep.scores.base import RANK_BETA_DEFAULT, SCORES, BaseScore, median_fill
 from resetsweep.types import Outcomes
 
 
 @SCORES.register("steps_to_reward")
 class StepsToReward(BaseScore):
-    """lp = -steps, so the IC closest to the reward ranks first (Backplay's backward order;
-    reset_curriculum_shortlist.md section 4, item 6).
+    """lp = -steps, so the IC closest to the success ranks first (Backplay's backward order;
+    reset_curriculum_shortlist.md section 4, item 6). The name keeps the shortlist's
+    "steps_to_reward"; the steps counted are steps to the first held success.
 
-    `own_success` calls `set_steps(ic_ids, steps)` for ICs cut from a successful trajectory.
-    Only those ICs are trusted; the rest get the median of the trusted ones.
+    `own_success` calls `set_steps(ic_ids, steps)` for ICs cut from a successful trajectory,
+    and `forget` for the slots of a trajectory it refreshes. Only ICs with steps are
+    trusted; the rest get the median of the trusted ones.
     """
 
-    def __init__(self, *, capacity: int, device: str, beta: float = 0.1) -> None:
+    def __init__(
+        self, *, capacity: int, device: str, beta: float = RANK_BETA_DEFAULT
+    ) -> None:
         if capacity <= 0:
             raise ValueError(f"capacity must be positive, got {capacity}")
         self._set_beta(beta)

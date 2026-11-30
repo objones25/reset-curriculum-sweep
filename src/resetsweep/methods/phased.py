@@ -1,6 +1,6 @@
 """M9 `phased`: the shortlist's section 1 item 5 "suggested build" (ours): restart from
-visited states weighted by visit count until reward appears, then along the agent's own
-successful trajectories with a success-band score.
+visited states weighted by visit count until the agent has stored enough successes, then
+along its own successful trajectories with a success-band score.
 
 Composition, not inheritance: it builds an inner `visited_count` (with its own
 `visit_count` score) and an inner `own_success` (with its own `success_band(form="pq")`
@@ -8,12 +8,17 @@ score) through `METHODS` and `SCORES`, so the arm's score stays None.
 
 Contract for train.py:
 
-- Before the first outcome with `reached_reward`, every call goes to `visited_count`;
-  `own_success` still gets every `offer_visited` and is told about every reset
-  (`capture`), so the first successful trajectory is stored even though `visited_count`
-  drew its start.
-- The switch happens inside the `reset` call that receives that outcome; that call and all
-  later ones go to `own_success`. `phase` (0 or 1) tells train.py which is active.
+- Until the switch, every call goes to `visited_count`; `own_success` still gets every
+  `offer_visited` and is told about every reset (`capture`), so successful trajectories are
+  stored even though `visited_count` drew the starts. `own_success` captures on success,
+  not on reward (spec 5.4).
+- The switch (spec 5.5) happens inside the `reset` call after which `own_success` holds at
+  least `min_trajectories` trajectories and at least `min_explore_episodes` episode lengths
+  of training have passed (`interval_vsteps`, counted in vector steps from the start of the
+  run). It is one-way. That call and all later ones go to `own_success`, which is never
+  inert at that point. A reward without success never switches, and with fewer than
+  `min_trajectories` successes the method stays in its first phase for good. `phase` (0 or
+  1) tells train.py which is active.
 - `ic_states()`, `update()` and `score` forward to the active inner method. After a
   switch, `ic_states()` returns a different table (`visited_count`'s `IC_CAPACITY_DEFAULT`
   rows before, `own_success.table_capacity(task)` rows after) and `score` a different
@@ -27,21 +32,25 @@ Contract for train.py:
 - Outcomes: phased remembers the phase each env's episode started in and sets ic id -1 on
   outcomes of episodes from the other phase before forwarding, so a `visited_count` slot
   id (up to 1023) never indexes `own_success`'s smaller table. The rewarded outcome that
-  triggers the switch is one of these; `own_success` still captures its trajectory, since
-  capture keys on the env (stamped -1 by `capture`), not on the ic id.
+  triggers the switch is one of these; if it succeeded, `own_success` still captures its
+  trajectory, since capture keys on the env (stamped -1 by `capture`), not on the ic id.
 - As with every IC method, the method drives the active score (`record`,
   `observe_rollout`); train.py must not call those itself.
 """
 
 import dataclasses
-import math
 
 import torch
 from torch import Tensor
 
-from resetsweep.methods._slots import IC_CAPACITY_DEFAULT
+from resetsweep.methods._slots import IC_CAPACITY_DEFAULT, interval_vsteps, vector_steps
 from resetsweep.methods.base import METHODS, MethodBase, MethodContext
-from resetsweep.methods.own_success import Order, OwnSuccess, table_capacity
+from resetsweep.methods.own_success import (
+    MAX_TRAJECTORIES_DEFAULT,
+    Order,
+    OwnSuccess,
+    table_capacity,
+)
 from resetsweep.methods.visited_count import CountRule, VisitedCount
 from resetsweep.scores.base import SCORES, Score
 from resetsweep.scores.success_band import SuccessBand
@@ -53,11 +62,11 @@ _PHASES = 2  # the phase epoch is packed into episode versions as 2 * v + phase
 
 @METHODS.register("phased")
 class Phased(MethodBase):
-    """`visited_count` until the first reward, then `own_success`; see the module docstring.
+    """`visited_count` until `min_trajectories` successes are stored and `min_explore_episodes`
+    episode lengths have passed, then `own_success`; see the module docstring.
 
     Diagnostics are the active inner method's, plus `phase` (0.0 or 1.0), `switch_step`
-    (the total step count at the switch; NaN before) and `first_reward_step` (the same
-    value, since the switch is the first reward).
+    (the total step count at the switch; NaN before) and `trajectories_stored`.
     """
 
     name = "phased"
@@ -70,13 +79,25 @@ class Phased(MethodBase):
         count: CountRule = "neighbour",
         radius: float = 0.5,
         order: Order = "frontier",
+        min_trajectories: int = 4,
+        min_explore_episodes: float = 2.0,
     ) -> None:
+        if not 1 <= min_trajectories <= MAX_TRAJECTORIES_DEFAULT:
+            raise ValueError(
+                f"min_trajectories must be in [1, {MAX_TRAJECTORIES_DEFAULT}] (the table "
+                f"holds that many), got {min_trajectories}"
+            )
+        min_explore_vsteps = interval_vsteps(
+            min_explore_episodes, ctx.task.max_steps, name="min_explore_episodes"
+        )
         if ctx.score is not None:
             raise ValueError(
                 "phased builds its own scores (visit_count, then success_band pq); "
                 f"ctx.score must be None, got {type(ctx.score).__name__}"
             )
         super().__init__(ctx)
+        self._min_trajectories = min_trajectories
+        self._min_explore_vsteps = min_explore_vsteps
         explore_score = SCORES.construct(
             "visit_count", capacity=IC_CAPACITY_DEFAULT, device=ctx.device
         )
@@ -140,21 +161,23 @@ class Phased(MethodBase):
     def reset(
         self, env_ids: Tensor, outcomes: Outcomes | None
     ) -> tuple[StartStates, Tensor]:
-        if (
-            self._phase == 0
-            and outcomes is not None
-            and bool(outcomes.reached_reward.any())
-        ):
-            self._phase = 1
-            self._switch_step = float(self.ctx.counter.total)
+        if self._phase == 0:
+            self._exploit.capture(env_ids, outcomes)
+            if self._ready_to_switch():
+                self._phase = 1
+                self._switch_step = float(self.ctx.counter.total)
         if outcomes is not None:
             outcomes = self._same_phase(outcomes)
         self._env_phase[env_ids] = self._phase
         if self._phase == 1:
             return self._exploit.reset(env_ids, outcomes)
-        starts = self._explore.reset(env_ids, outcomes)
-        self._exploit.capture(env_ids, outcomes)
-        return starts
+        return self._explore.reset(env_ids, outcomes)
+
+    def _ready_to_switch(self) -> bool:
+        return (
+            self._exploit.n_trajectories >= self._min_trajectories
+            and vector_steps(self.ctx) >= self._min_explore_vsteps
+        )
 
     def _same_phase(self, outcomes: Outcomes) -> Outcomes:
         """`outcomes` with ic id -1 for episodes that started in the other phase: their ic
@@ -194,8 +217,10 @@ class Phased(MethodBase):
         diag = self._active().diagnostics()
         diag["phase"] = float(self._phase)
         diag["switch_step"] = self._switch_step
-        if not math.isnan(self._switch_step):
-            diag["first_reward_step"] = self._switch_step
+        diag["trajectories_stored"] = float(self._exploit.n_trajectories)
+        diag.pop(
+            "first_reward_step", None
+        )  # visited_count's; the switch is not a reward
         return diag
 
     def _active(self) -> VisitedCount | OwnSuccess:

@@ -14,7 +14,7 @@ import torch
 from torch import Tensor
 
 from resetsweep.sim.batch import BatchSim
-from resetsweep.tasks.base import TASKS
+from resetsweep.tasks.base import ACTION_COST_DEFAULT, TASKS, checked_action_cost
 from resetsweep.tasks.contacts import InterpenetrationCheck
 from resetsweep.types import Box, StartStates
 
@@ -45,7 +45,6 @@ _ARM_START_NOISE_RAD = 0.15
 # were measured to sag up to 1.3 cm, and the soft-contact time constant cannot go below twice
 # the timestep, so the contacts cannot be made stiffer.
 PENETRATION_TOL_M = 0.02
-_ACTION_COST = 0.01
 _MJCF = f"""
 <mujoco model="arm_push">
   <compiler angle="radian"/>
@@ -101,7 +100,8 @@ class _Arm:
     name: str
     dense_sibling: str
 
-    def __init__(self) -> None:
+    def __init__(self, *, action_cost: float = ACTION_COST_DEFAULT) -> None:
+        self.action_cost = checked_action_cost(action_cost)
         arm_q = _ARM_RANGE_RAD + _JOINT_MARGIN
         puck_q = _PUCK_RANGE_M + _JOINT_MARGIN
         spin_q = _PUCK_SPIN_RANGE_RAD + _JOINT_MARGIN
@@ -172,6 +172,9 @@ class _Arm:
         # A local generator: never touches the global torch RNG.
         return self.sample_start(n, torch.Generator().manual_seed(seed))
 
+    def _action_cost(self, action: Tensor) -> Tensor:
+        return self.action_cost * action.square().sum(dim=1)
+
 
 def _hand_xy(qpos: Tensor) -> Tensor:
     """Hand (tip of link 3) position `(n, 2)` by planar forward kinematics, on qpos' device."""
@@ -188,17 +191,13 @@ def _puck_to_goal_m(qpos: Tensor) -> Tensor:
     return (qpos[:, 3:5] - goal).norm(dim=1)
 
 
-def _action_cost(action: Tensor) -> Tensor:
-    return _ACTION_COST * action.square().sum(dim=1)
-
-
 @TASKS.register("arm_sparse")
 class ArmSparse(_Arm):
     name = "arm_sparse"
     dense_sibling = "arm_dense"
 
     def reward(self, sim: BatchSim, extra: Tensor, action: Tensor) -> Tensor:
-        return self.success_now(sim, extra).float() - _action_cost(action)
+        return self.success_now(sim, extra).float() - self._action_cost(action)
 
 
 @TASKS.register("arm_dense")
@@ -209,4 +208,4 @@ class ArmDense(_Arm):
     def reward(self, sim: BatchSim, extra: Tensor, action: Tensor) -> Tensor:
         hand_to_puck = (sim.qpos[:, 3:5] - _hand_xy(sim.qpos)).norm(dim=1)
         shaped = -(hand_to_puck + _puck_to_goal_m(sim.qpos))
-        return shaped + self.success_now(sim, extra).float() - _action_cost(action)
+        return shaped + self.success_now(sim, extra).float() - self._action_cost(action)

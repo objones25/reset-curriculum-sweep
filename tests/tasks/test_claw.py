@@ -80,25 +80,48 @@ def test_disc_holds_its_angle_without_contact() -> None:
     assert float(sim.qpos[0, 4]) == pytest.approx(0.5, abs=1e-4)
 
 
+GOAL_OFFSETS_RAD = [
+    0.0,
+    0.9 * GOAL_TOL_RAD,
+    -0.9 * GOAL_TOL_RAD,
+    1.5 * GOAL_TOL_RAD,
+    -GOAL_ANGLE_RAD,  # back at angle 0
+]
+
+
+@pytest.fixture(scope="module")
+def held_at_offset() -> dict[float, list[bool]]:
+    """Held-success flag of one idle episode from the disc at `GOAL_ANGLE_RAD + offset`, for
+    every offset in one batched run (its worlds are independent). Read-only."""
+    task = _task()
+    n = len(GOAL_OFFSETS_RAD)
+    start = _states(
+        [[0.0, 0.3, *OPEN_FINGERS, GOAL_ANGLE_RAD + o] for o in GOAL_OFFSETS_RAD]
+    )
+    outcomes = run_first_episode(
+        task, lambda env, _obs: torch.zeros(n, ACT_DIM), start, num_envs=n, seed=0
+    )
+    return {
+        o: outcomes.success[i : i + 1].tolist() for i, o in enumerate(GOAL_OFFSETS_RAD)
+    }
+
+
 @pytest.mark.parametrize(
     ("offset_rad", "expected"),
     [
-        (0.0, True),
-        (0.9 * GOAL_TOL_RAD, True),
-        (-0.9 * GOAL_TOL_RAD, True),
-        (1.5 * GOAL_TOL_RAD, False),
-        (-GOAL_ANGLE_RAD, False),  # back at angle 0
+        (GOAL_OFFSETS_RAD[0], True),
+        (GOAL_OFFSETS_RAD[1], True),
+        (GOAL_OFFSETS_RAD[2], True),
+        (GOAL_OFFSETS_RAD[3], False),
+        (GOAL_OFFSETS_RAD[4], False),
     ],
 )
-def test_success_at_goal_angle_held(offset_rad: float, expected: bool) -> None:
-    task = _task()
-    start = _states([[0.0, 0.3, *OPEN_FINGERS, GOAL_ANGLE_RAD + offset_rad]])
+def test_success_at_goal_angle_held(
+    offset_rad: float, expected: bool, held_at_offset: dict[float, list[bool]]
+) -> None:
+    success = held_at_offset[offset_rad]
 
-    outcomes = run_first_episode(
-        task, lambda env, _obs: torch.zeros(1, ACT_DIM), start, seed=0
-    )
-
-    assert outcomes.success.tolist() == [expected]
+    assert success == [expected]
 
 
 def test_sample_starts_do_not_already_succeed() -> None:

@@ -1,0 +1,718 @@
+<meta name="dash-one-writer">
+<meta name="dash-form" content="freeform">
+<style>
+.rs { --rs-max: 1240px; --rs-tint: color-mix(in srgb, var(--color-fg) 4%, var(--color-bg)); --rs-hair: var(--color-border-line);
+  font-family: var(--font-anthropic-sans); font-size: var(--cds-font-size-body); color: var(--color-fg); line-height: 1.55;
+  max-width: var(--rs-max); margin: 0 auto; }
+.rs a { color: inherit; }
+
+.rs-head { display: grid; gap: var(--cds-gap-md); padding-block: var(--cds-pad-lg) var(--cds-pad-md); }
+.rs-kicker { margin: 0; font-size: var(--cds-font-size-caption); letter-spacing: 0.08em; text-transform: uppercase; color: var(--color-fg-muted); display: flex; flex-wrap: wrap; gap: var(--cds-gap-xs) var(--cds-gap-md); }
+.rs-kicker span + span::before { content: ""; display: inline-block; width: 4px; height: 4px; border-radius: 50%; background: var(--color-border-line); margin-right: var(--cds-gap-md); vertical-align: middle; }
+.rs-title { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: clamp(1.9rem, 1.2rem + 2.4vw, 2.9rem); line-height: 1.1; letter-spacing: -0.015em; margin: 0; text-wrap: balance; }
+.rs-lede { margin: 0; max-width: 64ch; font-size: calc(var(--cds-font-size-body) * 1.12); color: var(--color-fg); text-wrap: pretty; }
+.rs-lede .rs-v { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: 1.15em; }
+.rs-banner { display: grid; grid-template-columns: auto 1fr; gap: var(--cds-gap-xs) var(--cds-gap-md); align-items: start; margin: 0;
+  padding: var(--cds-pad-sm) var(--cds-pad-md); border-radius: var(--cds-radius); font-size: var(--cds-font-size-caption); color: var(--color-fg-muted);
+  background: color-mix(in srgb, var(--color-warn) 9%, var(--color-bg)); border: 1px solid color-mix(in srgb, var(--color-warn) 35%, var(--color-bg)); max-width: 110ch; }
+.rs-banner-label { grid-row: span 2; align-self: start; color: var(--color-warn); font-weight: var(--cds-font-weight-medium); white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+.rs-banner-label::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--color-warn); }
+.rs-banner > span { grid-column: 2; }
+
+.rs-tabs { position: sticky; top: 0; z-index: 3; display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; margin: var(--cds-gap-sm) 0 var(--cds-gap-lg);
+  padding: 4px; background: color-mix(in srgb, var(--color-panel) 88%, transparent); backdrop-filter: blur(8px);
+  border: 1px solid var(--rs-hair); border-radius: calc(var(--cds-radius) + 4px); }
+.rs-tab { font: inherit; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); background: none; border: 0; border-radius: var(--cds-radius); padding: 7px 14px; cursor: pointer; white-space: nowrap; transition: background-color var(--cds-dur-slow) var(--cds-ease-out), color var(--cds-dur-slow) var(--cds-ease-out); }
+.rs-tab:hover { color: var(--color-fg); background: var(--rs-tint); }
+.rs-tab:focus-visible { outline: 2px solid var(--color-fg-muted); outline-offset: 1px; }
+.rs-tab-on, .rs-tab-on:hover { color: var(--color-bg); background: var(--color-fg); font-weight: var(--cds-font-weight-medium); }
+
+.rs-section { display: grid; gap: 0; scroll-margin-top: 72px; }
+.rs-h2 { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: calc(var(--cds-font-size-heading) * 1.25); line-height: 1.2; letter-spacing: -0.01em; margin: var(--cds-gap-xl) 0 var(--cds-gap-xs); text-wrap: balance; }
+.rs-section > .rs-h2:first-child, .rs-intro .rs-h2 { margin-top: 0; }
+.rs-h3 { font-size: var(--cds-font-size-heading); font-weight: var(--cds-font-weight-medium); margin: var(--cds-gap-xl) 0 var(--cds-gap-xs); text-wrap: balance; }
+.rs-sub { margin: 0 0 var(--cds-gap-md); max-width: 75ch; color: var(--color-fg-muted); }
+.rs-p { margin: 0 0 var(--cds-gap-sm); max-width: 72ch; }
+.rs-note { margin: var(--cds-gap-xs) 0 var(--cds-gap-md); max-width: 80ch; color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+.rs-v { font-variant-numeric: tabular-nums; font-weight: var(--cds-font-weight-medium); }
+.rs-how { margin: 0 0 var(--cds-gap-md); max-width: 80ch; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+.rs-how > summary { cursor: pointer; width: fit-content; list-style: none; display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px 2px 8px; border-radius: 999px; border: 1px solid var(--rs-hair); color: var(--color-fg-muted); }
+.rs-how > summary::-webkit-details-marker { display: none; }
+.rs-how > summary::before { content: "i"; font-family: var(--font-anthropic-serif); font-style: italic; width: 15px; height: 15px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 11px; background: var(--rs-tint); color: var(--color-fg); }
+.rs-how > summary:hover { color: var(--color-fg); border-color: var(--color-fg-muted); }
+.rs-how[open] > summary { margin-bottom: var(--cds-gap-xs); }
+.rs-how > p { margin: 0; padding: var(--cds-pad-sm) var(--cds-pad-md); border-left: 2px solid var(--rs-hair); line-height: 1.6; }
+
+.rs-intro { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: var(--cds-gap-xl); align-items: start; padding-block: var(--cds-pad-sm) var(--cds-pad-lg); border-bottom: 1px solid var(--rs-hair); }
+@media (max-width: 860px) { .rs-intro { grid-template-columns: 1fr; } }
+.rs-funnel { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; margin: 0; }
+.rs-step { position: relative; padding: var(--cds-pad-md) var(--cds-pad-md) var(--cds-pad-md) var(--cds-pad-lg); min-width: 0; background: var(--color-panel); border: 1px solid var(--rs-hair); border-left: 0; }
+.rs-step:first-child { border-left: 1px solid var(--rs-hair); border-radius: var(--cds-radius) 0 0 var(--cds-radius); padding-left: var(--cds-pad-md); }
+.rs-step:last-child { border-radius: 0 var(--cds-radius) var(--cds-radius) 0; background: color-mix(in srgb, var(--color-ok) 7%, var(--color-panel)); }
+.rs-step:not(:last-child)::after { content: ""; position: absolute; right: -9px; top: 50%; width: 16px; height: 16px; transform: translateY(-50%) rotate(45deg); background: inherit; border-top: 1px solid var(--rs-hair); border-right: 1px solid var(--rs-hair); z-index: 1; }
+.rs-step-name { margin: 0; font-size: var(--cds-font-size-caption); letter-spacing: 0.06em; text-transform: uppercase; color: var(--color-fg-muted); }
+.rs-step-value { margin: 2px 0 0; font-family: var(--font-anthropic-serif); font-size: var(--cds-font-size-title); line-height: 1.15; font-variant-numeric: tabular-nums; }
+.rs-step-value small { font-family: var(--font-anthropic-sans); font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); margin-left: 4px; }
+.rs-step-sub { margin: var(--cds-gap-xs) 0 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+.rs-step-tag { margin: var(--cds-gap-sm) 0 0; }
+@media (max-width: 560px) { .rs-funnel { grid-template-columns: 1fr; } .rs-step, .rs-step:first-child, .rs-step:last-child { border: 1px solid var(--rs-hair); border-top: 0; border-radius: 0; padding-left: var(--cds-pad-md); } .rs-step:first-child { border-top: 1px solid var(--rs-hair); border-radius: var(--cds-radius) var(--cds-radius) 0 0; } .rs-step:last-child { border-radius: 0 0 var(--cds-radius) var(--cds-radius); } .rs-step:not(:last-child)::after { display: none; } }
+
+.rs-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); margin: var(--cds-gap-lg) 0 0; border-top: 1px solid var(--rs-hair); border-bottom: 1px solid var(--rs-hair); }
+.rs-stat { padding: var(--cds-pad-md) var(--cds-pad-md) var(--cds-pad-md) 0; min-width: 0; }
+.rs-stat + .rs-stat { padding-left: var(--cds-pad-md); border-left: 1px solid var(--rs-hair); }
+.rs-stat-label { margin: 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+.rs-stat-value { margin: 2px 0 0; font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.rs-stat-sub { margin: var(--cds-gap-xs) 0 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+@media (max-width: 640px) { .rs-stat + .rs-stat { border-left: 0; padding-left: 0; border-top: 1px solid var(--rs-hair); } }
+
+.rs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--cds-gap-md); margin: 0 0 var(--cds-gap-lg); }
+.rs-card { background: var(--color-panel); border: 1px solid var(--rs-hair); border-radius: var(--cds-radius); padding: var(--cds-pad-lg); min-width: 0; }
+.rs-card-label { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); margin: 0 0 var(--cds-gap-xs); }
+.rs-card-value { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); margin: 0; overflow-wrap: anywhere; }
+.rs-card-sub { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); margin: var(--cds-gap-xs) 0 0; }
+
+.rs-controls { display: flex; flex-wrap: wrap; align-items: end; gap: var(--cds-gap-md); margin: 0 0 var(--cds-gap-md); padding: var(--cds-pad-sm) var(--cds-pad-md); background: var(--rs-tint); border-radius: var(--cds-radius); }
+.rs-control { display: flex; flex-direction: column; gap: 4px; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); min-width: 0; }
+.rs-control .dash-select { max-width: 100%; background-color: var(--color-bg); }
+.rs-checks { display: flex; flex-wrap: wrap; gap: var(--cds-gap-sm) var(--cds-gap-md); border: 0; padding: 0; margin: 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+.rs-check { display: inline-flex; align-items: center; gap: var(--cds-gap-xs); color: var(--color-fg); }
+
+.rs-chart { position: relative; min-height: 180px; margin: 0 0 var(--cds-gap-sm); }
+.rs-chart-short { min-height: 120px; }
+.rs-chart-map { min-height: 420px; overflow-x: auto; padding: var(--cds-pad-md); background: var(--color-panel); border: 1px solid var(--rs-hair); border-radius: var(--cds-radius); }
+.rs-plot { position: relative; }
+.rs-svg { display: block; overflow: visible; }
+.rs-svg text { font-family: var(--font-anthropic-sans); font-size: var(--cds-font-size-caption); fill: var(--color-fg); }
+.rs-svg .rs-axis text, .rs-svg .rs-dim { fill: var(--cds-text-secondary); font-size: var(--cds-font-size-caption); font-family: var(--font-anthropic-sans); }
+.rs-svg .rs-axis line, .rs-svg .rs-axis path { stroke: var(--cds-chart-axis); }
+.rs-svg .rs-halo { paint-order: stroke; stroke: var(--color-bg); stroke-width: 4px; stroke-linejoin: round; }
+.rs-svg .rs-gridline { stroke: var(--cds-chart-grid); }
+.rs-svg .rs-hit { fill: transparent; cursor: default; }
+.rs-svg .rs-focus:focus { outline: none; }
+.rs-svg .rs-focus:focus-visible { outline: 2px solid var(--color-fg-muted); outline-offset: 1px; }
+.rs-svg .rs-strong { font-weight: var(--cds-font-weight-medium); }
+.rs-svg .rs-col { font-weight: var(--cds-font-weight-medium); }
+.rs-svg .rs-cellnum { font-variant-numeric: tabular-nums; font-size: 11px; }
+.rs-tip { position: absolute; z-index: 4; pointer-events: none; max-width: 300px; background: var(--cds-surface-popover); border: 1px solid var(--cds-border); box-shadow: var(--cds-shadow-popover); border-radius: var(--cds-radius); padding: var(--cds-pad-sm) var(--cds-pad-md); font-size: var(--cds-font-size-caption); color: var(--color-fg); line-height: 1.45; }
+.rs-tip > div:first-child { font-weight: var(--cds-font-weight-medium); margin-bottom: 2px; }
+.rs-tip-dim { color: var(--cds-text-secondary); }
+.rs-legend { display: flex; flex-wrap: wrap; align-items: center; gap: var(--cds-gap-xs) var(--cds-gap-md); list-style: none; padding: 0; margin: 0 0 var(--cds-gap-sm); font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+.rs-legend-item { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
+.rs-sw { display: inline-block; width: 12px; height: 12px; border-radius: 50%; flex: none; }
+.rs-sw-line { width: 16px; height: 0; border-radius: 0; border-top: 2px solid var(--color-fg-muted); }
+.rs-sw-dash { border-top-style: dashed; }
+.rs-sw-box { border-radius: 3px; }
+.rs-sw-ring { background: none; border: 1.5px solid var(--color-fg); border-radius: 3px; }
+.rs-sw-dot { width: 6px; height: 6px; background: var(--color-fg-muted); margin: 3px; }
+.rs-ramp { display: inline-flex; align-items: center; gap: 6px; }
+.rs-ramp-bar { width: 96px; height: 10px; border-radius: 3px; display: inline-block; }
+
+.rs-tablewrap { overflow: auto; max-height: 34rem; min-height: 4rem; margin: 0 0 var(--cds-gap-sm); border: 1px solid var(--rs-hair); border-radius: var(--cds-radius); background: var(--color-bg); }
+.rs-table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: var(--cds-font-size-caption); font-variant-numeric: tabular-nums; }
+.rs-table th { position: sticky; top: 0; z-index: 1; background: var(--color-panel); text-align: left; font-weight: var(--cds-font-weight-medium); color: var(--color-fg-muted); font-size: 11px; letter-spacing: 0.04em; text-transform: uppercase; padding: 9px var(--cds-pad-sm); border-bottom: 1px solid var(--rs-hair); vertical-align: bottom; white-space: normal; min-width: 4.5em; line-height: 1.3; }
+.rs-table td { padding: 9px var(--cds-pad-sm); border-bottom: 1px solid color-mix(in srgb, var(--rs-hair) 70%, transparent); vertical-align: top; line-height: 1.45; }
+.rs-table tbody tr:last-child td { border-bottom: 0; }
+.rs-table tbody tr:hover td { background: var(--rs-tint); }
+.rs-table td:first-child { font-weight: var(--cds-font-weight-medium); }
+.rs-table .rs-num { text-align: right; white-space: nowrap; }
+.rs-table th.rs-num { text-align: right; }
+.rs-table .rs-wide { min-width: 16em; }
+.rs-table th[data-fmt="config"] { min-width: 19em; }
+.rs-table th[data-fmt="flags"] { min-width: 15em; }
+.rs-table th[data-fmt="verdict"] { min-width: 11em; }
+.rs-table .rs-rowmsg { color: var(--color-fg-muted); font-weight: 400; padding: var(--cds-pad-md); }
+.rs-row-on td { background: color-mix(in srgb, var(--color-fg) 7%, var(--color-bg)); }
+
+.rs-arm { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; font-weight: 400; }
+.rs-chip { display: inline-flex; align-items: baseline; gap: 4px; padding: 1px 7px; border-radius: 5px; font-weight: var(--cds-font-weight-medium); white-space: nowrap; }
+.rs-chip a { text-decoration: none; }
+.rs-chip a:hover { text-decoration: underline; text-underline-offset: 2px; }
+.rs-chip-m { background: color-mix(in srgb, var(--color-fg) 9%, var(--color-bg)); }
+.rs-chip-s { box-shadow: inset 0 0 0 1px var(--rs-hair); }
+.rs-kw { color: var(--color-fg-muted); font-size: 11px; font-weight: 400; white-space: normal; overflow-wrap: anywhere; }
+.rs-task { font-weight: var(--cds-font-weight-medium); }
+.rs-task-kw { color: var(--color-fg-muted); font-weight: 400; }
+
+.rs-g { color: inherit; text-decoration: underline dotted; text-decoration-color: var(--color-fg-muted); text-underline-offset: 3px; }
+.rs-g:hover { text-decoration-style: solid; }
+.rs-linkbtn { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-align: left; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.rs-tag { display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 1px 9px; font-size: 11px; color: var(--color-fg-muted); white-space: nowrap; background: var(--rs-tint); }
+.rs-tag a { text-decoration: none; }
+.rs-tag-ok { color: var(--color-ok); background: color-mix(in srgb, var(--color-ok) 12%, var(--color-bg)); }
+.rs-tag-bad { color: var(--color-bad); background: color-mix(in srgb, var(--color-bad) 12%, var(--color-bg)); }
+.rs-tag-warn { color: var(--color-warn); background: color-mix(in srgb, var(--color-warn) 12%, var(--color-bg)); }
+.rs-tag-ok::before, .rs-tag-bad::before, .rs-tag-warn::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.rs-msg { color: var(--color-fg-muted); margin: var(--cds-gap-sm) 0; }
+
+.rs-gloss { margin: 0 0 var(--cds-gap-lg); display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: var(--cds-gap-md); }
+.rs-gloss-entry { padding: var(--cds-pad-md); border: 1px solid var(--rs-hair); border-radius: var(--cds-radius); background: var(--color-panel); scroll-margin-top: 5rem; min-width: 0; }
+.rs-gloss-term { font-family: var(--font-anthropic-serif); font-size: var(--cds-font-size-heading); margin: 0 0 4px; }
+.rs-gloss-short { margin: 0; }
+.rs-gloss-more { margin: var(--cds-gap-xs) 0 0; color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+.rs-gloss-hit { outline: 2px solid var(--color-fg); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) { .rs-tab { transition: none; } }
+@media print {
+  .rs-tabs { display: none; }
+  .rs-section { break-before: page; }
+  .rs-section-first { break-before: auto; }
+  .rs-tablewrap { max-height: none; overflow: visible; }
+  .rs-table th { position: static; }
+  .rs-how > p { display: block; }
+}
+.rs-status-line { margin: 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+.rs-banner { display: block; padding: var(--cds-pad-xs) var(--cds-pad-md); }
+.rs-banner > span { margin-left: 4px; }
+.rs-banner-label { display: inline-flex; }
+.rs-sw-hollow { background: none; box-shadow: inset 0 0 0 1.5px var(--color-fg-muted); }
+.rs-sw-tick { width: 3px; height: 14px; border-radius: 1px; background: var(--color-fg); }
+.rs-sw-tick-open { background: none; box-shadow: inset 0 0 0 1px var(--color-fg); width: 5px; }
+.rs-chart-field { min-height: 520px; }
+.rs-svg .rs-row-hit { fill: transparent; cursor: pointer; }
+.rs-svg .rs-row-hit:hover { fill: var(--rs-tint); }
+.rs-svg .rs-family { font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; fill: var(--cds-text-secondary); }
+.rs-figure { margin: 0 0 var(--cds-gap-lg); padding: var(--cds-pad-md); border: 1px solid var(--rs-hair); border-radius: var(--cds-radius); background: var(--color-panel); overflow-x: auto; }
+.rs-diagram { width: 100%; min-width: 560px; height: auto; }
+.rs-diagram .rs-dg-track { stroke: var(--cds-chart-axis); stroke-width: 2; stroke-dasharray: 2 6; stroke-linecap: round; }
+.rs-diagram .rs-dg-start { fill: var(--color-fg); }
+.rs-diagram .rs-dg-alt { fill: var(--color-panel); stroke: var(--color-fg); stroke-width: 2; }
+.rs-diagram .rs-dg-goal { fill: none; stroke: var(--color-fg); stroke-width: 2; stroke-linejoin: round; }
+.rs-diagram .rs-dg-label { font-weight: var(--cds-font-weight-medium); }
+.rs-diagram .rs-dg-note { fill: var(--cds-text-secondary); }
+.rs-tested { display: grid; gap: var(--cds-gap-md); margin: 0 0 var(--cds-gap-md); }
+.rs-family-block { display: grid; gap: 0; }
+.rs-family-name { margin: 0 0 4px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--color-fg-muted); }
+.rs-entry { border-top: 1px solid var(--rs-hair); scroll-margin-top: 5rem; }
+.rs-family-block .rs-entry:last-child { border-bottom: 1px solid var(--rs-hair); }
+.rs-entry > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: minmax(9rem, 13rem) minmax(0, 1fr) auto; gap: var(--cds-gap-md); align-items: baseline; padding: 10px 4px; }
+.rs-entry > summary::-webkit-details-marker { display: none; }
+.rs-entry > summary::after { content: "+"; color: var(--color-fg-muted); font-size: 16px; line-height: 1; }
+.rs-entry[open] > summary::after { content: "−"; }
+.rs-entry > summary:hover { background: var(--rs-tint); }
+.rs-entry > summary:focus-visible { outline: 2px solid var(--color-fg-muted); outline-offset: -2px; }
+.rs-entry-name { font-weight: var(--cds-font-weight-medium); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+.rs-entry-short { color: var(--color-fg); min-width: 0; }
+.rs-entry-body { display: grid; gap: 6px; margin: 0 0 var(--cds-gap-md); padding: 0 4px 0 calc(min(13rem, 30%) + var(--cds-gap-md)); max-width: 92ch; }
+.rs-entry-body p { margin: 0; color: var(--color-fg); }
+.rs-entry-body b { font-weight: var(--cds-font-weight-medium); }
+.rs-entry-body .rs-entry-source { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+@media (max-width: 640px) { .rs-entry > summary { grid-template-columns: 1fr auto; } .rs-entry-short { grid-column: 1; } .rs-entry-body { padding-left: 4px; } }
+.rs-gloss-hit > summary, .rs-gloss-hit.rs-entry { background: var(--rs-tint); }
+.rs-taskcard { margin: 0 0 var(--cds-gap-md); padding: var(--cds-pad-md) var(--cds-pad-lg); border: 1px solid var(--rs-hair); border-radius: var(--cds-radius); background: var(--color-panel); display: grid; gap: 6px; min-height: 4rem; }
+.rs-taskcard-title { margin: 0; font-family: var(--font-anthropic-serif); font-size: var(--cds-font-size-heading); }
+.rs-taskcard p { margin: 0; max-width: 90ch; }
+.rs-taskcard b { font-weight: var(--cds-font-weight-medium); }
+.rs-taskcard .rs-taskcard-meta { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+.rs-q { display: grid; gap: var(--cds-gap-sm); padding: var(--cds-pad-lg) 0; border-top: 1px solid var(--rs-hair); max-width: 90ch; }
+.rs-q-title { margin: 0; font-family: var(--font-anthropic-serif); font-weight: 400; font-size: calc(var(--cds-font-size-heading) * 1.1); }
+.rs-q-answer { margin: 0; font-size: calc(var(--cds-font-size-body) * 1.06); line-height: 1.6; }
+.rs-q-answer .rs-v { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: 1.12em; }
+.rs-q-detail { margin: 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+.rs-q-evidence { margin: 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); padding-left: var(--cds-pad-sm); border-left: 2px solid color-mix(in srgb, var(--color-warn) 55%, var(--color-bg)); }
+.rs-tablewrap-small { max-width: 760px; min-height: 0; }
+.rs-retired { display: none !important; }
+.rs-audit { margin: 0; padding: var(--cds-pad-md) var(--cds-pad-lg); border-radius: var(--cds-radius); background: color-mix(in srgb, var(--color-bad) 10%, var(--color-bg)); border: 1px solid color-mix(in srgb, var(--color-bad) 45%, var(--color-bg)); max-width: 110ch; display: grid; gap: 6px; }
+.rs-audit-title { margin: 0; color: var(--color-bad); font-weight: var(--cds-font-weight-medium); }
+.rs-audit p { margin: 0; }
+.rs-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 0 3px; border-radius: 3px; background: var(--rs-tint); }
+.rs-seen, .rs-limits { margin: 0; padding-left: 1.2em; display: grid; gap: 6px; }
+.rs-seen li::marker, .rs-limits li::marker { color: var(--color-fg-muted); }
+</style>
+<div class="rs">
+<header class="rs-head" id="head">
+<h1 class="rs-title" id="page-title">Reset-curriculum sweep results</h1>
+<div class="rs-audit" id="audit-banner" role="alert"><p class="rs-audit-title">These results are not valid.</p><p>An audit on 28 November 2026 found that the sweep's selection procedure cut most arms by their position in a list or after a single lucky seed, that one method (buffer_scored) is broken and three others often behaved like plain PPO, and that six of the seventeen task groups carry no information. Which arms reached the final round therefore says almost nothing about which are better. The front-runner table is hidden. The rest of the page is kept for reference until it is rebuilt from the audit's findings.</p></div>
+<p class="rs-lede rs-retired" id="lede-none">No conclusions yet. <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups_with_leader" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="groups" data-row="0" data-fmt="int">—</b> task groups have a front-runner, <b class="rs-v dash-skeleton" data-draw="headline" data-source="headline" data-field="leaders_one_seed" data-row="0" data-fmt="int">—</b> of them on a single run. A result needs 3 seeds per arm.</p>
+<p class="rs-lede rs-retired" id="lede-findings" hidden>In <b class="rs-v" data-draw="headline" data-source="headline" data-field="groups_with_finding" data-row="0" data-fmt="int">—</b> of <b class="rs-v" data-draw="headline" data-source="headline" data-field="groups" data-row="0" data-fmt="int">—</b> task groups an arm beats plain PPO as a finding. In <b class="rs-v" data-draw="headline" data-source="headline" data-field="groups_with_unconfirmed" data-row="0" data-fmt="int">—</b> more, one looks better but is not a finding yet.</p>
+<div class="rs-banner" id="provisional-banner" role="status"><b class="rs-banner-label">Provisional results.</b> <span id="banner-inferred">Arm statuses are inferred from the W&amp;B export, so no "better" or "worse" on this page is a finding: each is labelled <a class="rs-g" href="#reference" data-g="concept:provisional">provisional</a>.</span> <span id="banner-unfinished">The sweep was not finished at snapshot <b class="rs-v" data-draw="snap" data-source="snapshot" data-field="taken_at" data-row="0" data-fmt="date">—</b>, and any findings can still change as the sweep adds seeds; verdicts say provisional (sweep unfinished).</span></div>
+</header>
+<nav class="rs-tabs" id="tabs" aria-label="Sections">
+<button type="button" class="rs-tab rs-tab-on" data-tab="summary" aria-current="page">Summary</button>
+<button type="button" class="rs-tab" data-tab="tested">What was tested</button>
+<button type="button" class="rs-tab" data-tab="task">Results by task</button>
+<button type="button" class="rs-tab" data-tab="analysis">Analysis</button>
+<button type="button" class="rs-tab" data-tab="data">Data and health</button>
+<button type="button" class="rs-tab" data-tab="reference">Reference</button>
+</nav>
+
+<section class="rs-section rs-section-first" id="summary">
+<div class="rs-intro" id="intro">
+<div>
+<h2 class="rs-h2" id="summary-title">What this sweep asks</h2>
+<p class="rs-p">When PPO trains in simulation, every episode normally starts from the task's own start state. A <a class="rs-g" href="#reference" data-g="concept:reset_curriculum">reset curriculum</a> picks other start states during training, such as states the agent has already reached, to learn sparse-reward tasks faster. Every policy is still tested from the task's own start.</p>
+<p class="rs-p">The sweep tried <b class="rs-v dash-skeleton" data-draw="counts" data-source="counts" data-field="methods" data-row="0" data-fmt="int">—</b> methods for picking start states, most paired with one of <b class="rs-v dash-skeleton" data-draw="counts" data-source="counts" data-field="scores" data-row="0" data-fmt="int">—</b> scores that rank candidate starts, on <b class="rs-v dash-skeleton" data-draw="counts" data-source="counts" data-field="groups" data-row="0" data-fmt="int">—</b> task groups. Each is compared with plain PPO, the <a class="rs-g" href="#tested" data-g="method:uniform">uniform</a> control. <button type="button" class="rs-linkbtn" data-tab="tested">What was tested</button> explains each one.</p>
+</div>
+<div class="rs-funnel" id="overview-rounds" aria-label="How the sweep narrowed the field">
+<div class="rs-step" id="tile-round-1"><p class="rs-step-name">Round 1</p><p class="rs-step-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="arms_round_1" data-row="0" data-fmt="int">—</span><small>arms</small></p><p class="rs-step-sub">Every arm, 1 seed, short training.</p></div>
+<div class="rs-step" id="tile-round-2"><p class="rs-step-name">Round 2</p><p class="rs-step-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="arms_round_2" data-row="0" data-fmt="int">—</span><small>arms</small></p><p class="rs-step-sub">The best go on: up to 3 seeds, 3× longer.</p></div>
+<div class="rs-step" id="tile-final-round"><p class="rs-step-name">Final round</p><p class="rs-step-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="arms_final_round" data-row="0" data-fmt="int">—</span><small>arms</small></p><p class="rs-step-sub">Up to 5 seeds, 9× longer. Only this round can settle anything.</p></div>
+</div>
+</div>
+
+<h2 class="rs-h2" id="field-title">Every arm's result, task by task</h2>
+<p class="rs-sub">Each dot is one arm's <a class="rs-g" href="#reference" data-g="metric:auc">AUC</a> in the final round: 0 means it never succeeded, 1 that it succeeded from the start. Hollow dots rest on a single run. The boxes on the right count seeds per arm, out of the 5 planned. Select a row to open that task.</p>
+<ul class="rs-legend" id="field-legend">
+<li class="rs-legend-item"><span class="rs-sw" data-swatch="0"></span>an arm, 3 or more seeds</li>
+<li class="rs-legend-item"><span class="rs-sw rs-sw-hollow"></span>an arm, 1 run</li>
+<li class="rs-legend-item"><span class="rs-sw rs-sw-tick"></span>plain PPO (uniform)</li>
+<li class="rs-legend-item"><span class="rs-sw rs-sw-tick rs-sw-tick-open"></span>one fixed start (point)</li>
+</ul>
+<div class="rs-chart rs-chart-field dash-skeleton" id="field-chart" data-draw="field-strip" data-source="leaderboard_r2 glossary"></div>
+
+<h2 class="rs-h2 rs-retired" id="leaders-title">Front-runner on each task</h2>
+<p class="rs-sub rs-retired">The highest-scoring arm in each task group's final round, and how far it is above plain PPO. On one run a front-runner is the arm to watch, not a winner.</p>
+<div class="rs-tablewrap rs-retired dash-skeleton"><table class="rs-table" id="leaders-table" data-source="leaderboard_r2" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="config" data-fmt="leader">Front-runner</th>
+<th data-field="iqm_k" data-fmt="auc" class="rs-num">AUC</th>
+<th data-field="raw_diff_vs_uniform" data-fmt="signed" class="rs-num">Above plain PPO</th>
+<th data-field="n_iqm" data-fmt="int" class="rs-num">Seeds</th>
+</tr></thead><tbody data-draw="tbl-leaders"></tbody></table></div>
+</section>
+
+<section class="rs-section" id="tested" hidden>
+<h2 class="rs-h2" id="tested-title">What was tested</h2>
+<p class="rs-sub">Every training run is one method, usually with one score, on one task. Select a row for details.</p>
+<figure class="rs-figure" id="tested-diagram">
+<svg class="rs-svg rs-diagram" viewBox="-70 6 900 128" role="img" aria-label="A task's start state on the left and its goal on the right. Plain PPO starts every training episode at the task start. A reset curriculum may start training episodes from other states along the way. Every policy is evaluated from the task start.">
+<line x1="60" y1="66" x2="700" y2="66" class="rs-dg-track"></line>
+<circle cx="60" cy="66" r="9" class="rs-dg-start"></circle>
+<path d="M700 46 v40 M700 46 l22 8 l-22 8" class="rs-dg-goal"></path>
+<circle cx="250" cy="66" r="6" class="rs-dg-alt"></circle>
+<circle cx="380" cy="66" r="6" class="rs-dg-alt"></circle>
+<circle cx="520" cy="66" r="6" class="rs-dg-alt"></circle>
+<text x="60" y="34" text-anchor="middle" class="rs-dg-label">task start</text>
+<text x="60" y="104" text-anchor="middle" class="rs-dg-note">plain PPO starts here</text>
+<text x="60" y="122" text-anchor="middle" class="rs-dg-note">every policy is tested here</text>
+<text x="385" y="34" text-anchor="middle" class="rs-dg-label">states chosen by a reset curriculum</text>
+<text x="385" y="104" text-anchor="middle" class="rs-dg-note">training episodes may start here instead</text>
+<text x="711" y="104" text-anchor="middle" class="rs-dg-label">goal</text>
+<text x="711" y="122" text-anchor="middle" class="rs-dg-note">reward, often only here</text>
+</svg>
+</figure>
+<h3 class="rs-h3" id="tested-methods-title">Methods: where the next episode starts</h3>
+<div class="rs-tested dash-skeleton" id="tested-methods" data-draw="tested-list" data-kind="method" data-source="glossary"></div>
+<h3 class="rs-h3" id="tested-scores-title">Scores: how candidate starts are ranked</h3>
+<div class="rs-tested dash-skeleton" id="tested-scores" data-draw="tested-list" data-kind="score" data-source="glossary"></div>
+<h3 class="rs-h3" id="tested-tasks-title">Tasks</h3>
+<div class="rs-tested dash-skeleton" id="tested-tasks" data-draw="tested-list" data-kind="task" data-source="glossary"></div>
+<h3 class="rs-h3" id="matrix-title">Which method was run with which score</h3>
+<p class="rs-sub">Each cell is a method and score pair, shaded by the furthest round any of its arms reached; the second line says in how many task groups it ran in the final round. Reaching a round is not evidence of being better: one seed decided the cut.</p>
+<div class="rs-controls" id="matrix-controls">
+<label class="rs-control">Task group<select class="dash-select" data-draw="group-select" data-param="mx_group" data-all="All task groups" data-source="funnel" aria-label="Task group for the coverage grid"></select></label>
+</div>
+<ul class="rs-legend" id="matrix-legend"><li class="rs-legend-item"><span class="rs-sw rs-sw-box" data-swatch="0" data-heat="0"></span>furthest: Round 1</li><li class="rs-legend-item"><span class="rs-sw rs-sw-box" data-swatch="0" data-heat="1"></span>furthest: Round 2</li><li class="rs-legend-item"><span class="rs-sw rs-sw-box" data-swatch="0" data-heat="2"></span>furthest: Final round</li></ul>
+<div class="rs-chart dash-skeleton" id="matrix-chart" data-draw="heatmap" data-source="matrix_cells"></div>
+</section>
+
+<section class="rs-section" id="task" hidden>
+<h2 class="rs-h2" id="task-title">Results by task</h2>
+<div class="rs-controls" id="task-controls">
+<label class="rs-control">Task group<select class="dash-select" data-draw="group-select" data-param="task_group" data-source="funnel leaderboard_r2" aria-label="Task group"></select></label>
+<label class="rs-control">Round<select class="dash-select" data-param="task_round" aria-label="Round"><option value="2">Final round</option><option value="1">Round 2</option><option value="0">Round 1</option></select></label>
+<label class="rs-control">Arms shown in the plot<select class="dash-select" data-param="task_top" aria-label="Arms shown in the plot"><option value="15">Top 15 and the controls</option><option value="40">Top 40 and the controls</option><option value="all">All arms</option></select></label>
+</div>
+<div class="rs-taskcard dash-skeleton" id="task-card" data-draw="task-card" data-source="glossary funnel leaderboard_r2"></div>
+<p class="rs-note" id="task-evidence-2" data-evidence="2">Final round: up to 5 seeds per arm, every arm compared on the same seeds (<a class="rs-g" href="#reference" data-g="concept:common_seeds">common seeds</a>).</p>
+<p class="rs-note" id="task-evidence-1" data-evidence="1" hidden>Round 2: up to 3 seeds per arm, each arm on its own seeds. Suggestive only.</p>
+<p class="rs-note" id="task-evidence-0" data-evidence="0" hidden>Round 1: 1 seed per arm. It shows what was cut, not what is better.</p>
+<p class="rs-note" id="task-flags-line">Note on this task group: <b data-draw="task-flags" data-source="task_board" data-field="group_flags" data-row="0">—</b>. When no arm beats plain PPO, the order below names no front-runner.</p>
+<h3 class="rs-h3" id="forest-title">Every arm against plain PPO</h3>
+<p class="rs-sub">Large dot: the arm's AUC (the IQM over its seeds). Bar: its 95% interval, which needs at least 2 seeds. Small dots: single seeds. The vertical line is plain PPO.</p>
+<ul class="rs-legend" id="forest-legend"><li class="rs-legend-item"><span class="rs-sw" data-swatch="0"></span>an arm</li><li class="rs-legend-item"><span class="rs-sw" data-swatch="1"></span>a control</li><li class="rs-legend-item"><span class="rs-sw" data-swatch="muted"></span>one seed</li><li class="rs-legend-item"><span class="rs-sw rs-sw-line"></span>95% interval</li></ul>
+<div class="rs-chart dash-skeleton" id="forest-chart" data-draw="forest" data-source="task_board"></div>
+<h3 class="rs-h3" id="board-title">The same arms in detail</h3>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="board-table" data-source="task_board" data-row-key="row_id"><thead><tr>
+<th data-field="rank" data-fmt="int" class="rs-num">Rank</th>
+<th data-field="config" data-fmt="config">Arm</th>
+<th data-field="iqm_k" data-fmt="auc" class="rs-num">AUC</th>
+<th data-field="ci_low" data-fmt="interval" class="rs-num">95% interval</th>
+<th data-field="raw_diff_vs_uniform" data-fmt="signed" class="rs-num">Above plain PPO</th>
+<th data-field="n_iqm" data-fmt="int" class="rs-num">Seeds</th>
+<th data-field="verdict" data-fmt="verdict">Verdict</th>
+<th data-field="iqm_final_success" data-fmt="auc" class="rs-num">Success at the end</th>
+</tr></thead><tbody data-draw="tbl-board"></tbody></table></div>
+<h3 class="rs-h3" id="curves-title">Learning curves: the top three arms and the controls</h3>
+<p class="rs-sub">Success rate from the task's own start, against training steps. Thin lines rest on one run. A band shows the 95% interval where an arm has at least 5 seeds. Curves use all of an arm's finished seeds, so their seed count can be higher than the table's, which compares arms on common seeds.</p>
+<div class="rs-chart dash-skeleton" id="curves-chart" data-draw="curves" data-source="curves task_board"></div>
+</section>
+
+<section class="rs-section" id="analysis" hidden>
+<h2 class="rs-h2" id="analysis-title">Analysis</h2>
+<p class="rs-sub">The questions the sweep was built to answer, each with what the data says at this snapshot and how much it can say.</p>
+
+<article class="rs-q" id="q-evidence">
+<h3 class="rs-q-title">Where the evidence stands</h3>
+<p class="rs-q-answer"><b class="rs-v dash-skeleton" data-draw="calc-value" data-source="evidence_summary" data-field="groups_ready" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="evidence_summary" data-field="groups" data-row="0" data-fmt="int">—</b> task groups have the 3 final-round seeds per arm that a result needs. The final round has <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="evidence_summary" data-field="runs_per_arm" data-row="0" data-fmt="num1">—</b> runs per arm so far, of 5 planned.</p>
+<p class="rs-q-evidence">Until then, the answers below describe single runs: they say where to look, not what is true.</p>
+</article>
+
+<article class="rs-q" id="q-help">
+<h3 class="rs-q-title">1. Does choosing start states help at all?</h3>
+<p class="rs-q-answer">Plain PPO never succeeded on <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="help_summary" data-field="uniform_zero" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="help_summary" data-field="groups" data-row="0" data-fmt="int">—</b> task groups. On <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="help_summary" data-field="curriculum_only" data-row="0" data-fmt="int">—</b> of those, at least one curriculum run did. On <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="help_summary" data-field="none_learned" data-row="0" data-fmt="int">—</b>, nothing succeeded at all.</p>
+<p class="rs-q-detail">Task groups where only a curriculum run succeeded: <span data-draw="calc-list" data-source="help_summary" data-field="curriculum_only_groups" data-row="0">—</span>.</p>
+<p class="rs-q-detail">Nothing succeeded on: <span data-draw="calc-list" data-source="help_summary" data-field="none_learned_groups" data-row="0">—</span>.</p>
+<p class="rs-q-evidence">The chart on the Summary tab shows every arm. Most of these runs are single seeds, so a success could be luck.</p>
+</article>
+
+<article class="rs-q" id="q-score">
+<h3 class="rs-q-title">2. Does the score matter, or only the method?</h3>
+<p class="rs-q-answer">Each scored arm is compared with the same method using the <a class="rs-g" href="#tested" data-g="score:random">random</a> score. In the final round, <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="score_summary" data-field="tested" data-row="2" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="score_summary" data-field="pairs" data-row="2" data-fmt="int">—</b> such pairs had enough seeds to test. In Round 2 (suggestive only), <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="score_summary" data-field="tested" data-row="1" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="score_summary" data-field="pairs" data-row="1" data-fmt="int">—</b> could be tested.</p>
+<div class="rs-tablewrap rs-tablewrap-small dash-skeleton"><table class="rs-table" id="score-summary-table" data-source="score_summary" data-row-key="row_id"><thead><tr>
+<th data-field="round_name" data-fmt="text">Round</th>
+<th data-field="pairs" data-fmt="int" class="rs-num">Pairs</th>
+<th data-field="tested" data-fmt="int" class="rs-num">Tested</th>
+<th data-field="better" data-fmt="int" class="rs-num">Score ahead</th>
+<th data-field="worse" data-fmt="int" class="rs-num">Score behind</th>
+<th data-field="no_clear_difference" data-fmt="int" class="rs-num">No clear difference</th>
+<th data-field="no_signal" data-fmt="int" class="rs-num">Both never succeeded</th>
+</tr></thead><tbody data-draw="tbl-score-summary"></tbody></table></div>
+<p class="rs-q-evidence">"Ahead" and "behind" are provisional until the sweep ends. A pair is tested only with at least 3 seeds on each side; Round 1 has 1 seed, so none of its pairs are tested.</p>
+</article>
+
+<article class="rs-q" id="q-trap">
+<h3 class="rs-q-title">3. Do methods waste resets on hopeless starts?</h3>
+<p class="rs-q-answer"><a class="rs-g" href="#tested" data-g="task:maze_trap">maze_trap</a> has a pit no episode can escape; <a class="rs-g" href="#tested" data-g="task:maze_trap_twin">maze_trap_twin</a> is the same maze with an escapable pit. Of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="trap_summary" data-field="configs" data-row="0" data-fmt="int">—</b> configurations run on both in the final round, <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="trap_summary" data-field="twin_learned" data-row="0" data-fmt="int">—</b> succeeded at all on the twin and <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="trap_summary" data-field="trap_learned" data-row="0" data-fmt="int">—</b> on the trap.</p>
+<p class="rs-q-evidence">The trap test needs the twin to be learnable. Where nothing succeeds on the twin, this question cannot be answered at this training budget.</p>
+</article>
+
+<article class="rs-q" id="q-dense">
+<h3 class="rs-q-title">4. Does a curriculum hurt where none is needed?</h3>
+<p class="rs-q-answer">The three dense sanity tasks reward progress at every step, so plain PPO should learn them without help. Its own AUC there: <span data-draw="calc-list" data-source="dense_summary" data-field="uniform_aucs" data-row="0">—</span>. A finalist "doesn't hurt" if it stays within <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="dense_summary" data-field="margin_abs" data-row="0" data-fmt="num2">—</b> AUC of plain PPO; <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="dense_summary" data-field="tested" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="dense_summary" data-field="arms" data-row="0" data-fmt="int">—</b> finalist arms had enough seeds to test that.</p>
+<p class="rs-q-evidence">Where plain PPO's own AUC is low, it did not learn the task in the budget, and the task does not work as a check that a curriculum is harmless.</p>
+</article>
+
+<article class="rs-q" id="q-pruning">
+<h3 class="rs-q-title">5. Did the early rounds cut the right arms?</h3>
+<p class="rs-q-answer">Round 1 ranked arms on one short run each. In <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="pruning_summary" data-field="same" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="pruning_summary" data-field="comparable" data-row="0" data-fmt="int">—</b> task groups where both can be named, the Round 1 leader is still the final-round front-runner.</p>
+<p class="rs-q-evidence">An arm cut in Round 1 never ran again, so whether it would have done better later is unknown.</p>
+</article>
+
+<article class="rs-q rs-retired" id="q-seen-once">
+<h3 class="rs-q-title">Seen once, not yet tested</h3>
+<p class="rs-q-answer">Single runs that stand out. Each will be tested when the final round has 3 seeds per arm.</p>
+<ul class="rs-seen" data-draw="seen-once" data-source="leaderboard_r2"></ul>
+</article>
+
+<article class="rs-q" id="q-limits">
+<h3 class="rs-q-title">What could change these conclusions</h3>
+<ul class="rs-limits">
+<li>Each task group is tested separately; nothing is corrected across all 17 at once.</li>
+<li>A method's top arm is picked after the fact from all its settings, which favours methods run with more settings.</li>
+<li>Round 1 cut arms on a single run, so a good arm may have been cut by bad luck.</li>
+</ul>
+</article>
+</section>
+
+<section class="rs-section" id="data" hidden>
+<h2 class="rs-h2" id="data-title">Data and health</h2>
+<p class="rs-sub">Every arm and run, the comparison tables behind the Analysis, and what the sweep cost.</p>
+<div class="rs-stats" id="overview-tiles">
+<div class="rs-stat" id="tile-runs"><p class="rs-stat-label">Sweep runs in this snapshot</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="runs_sweep" data-row="0" data-fmt="int">—</span></p><p class="rs-stat-sub"><span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_ok" data-row="0" data-fmt="int">—</span> ok, <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_not_ok" data-row="0" data-fmt="int">—</span> not ok, <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_running" data-row="0" data-fmt="int">—</span> still running. <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="duplicate_runs" data-row="0" data-fmt="int">—</span> duplicate runs of a seed that was run again are set aside: the latest ok run is the one used.</p></div>
+<div class="rs-stat" id="tile-groups"><p class="rs-stat-label">Task groups</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="task_groups" data-row="0" data-fmt="int">—</span></p><p class="rs-stat-sub">A <a class="rs-g" href="#reference" data-g="concept:task_group">task group</a> is a task with its settings.</p></div>
+<div class="rs-stat" id="tile-spend"><p class="rs-stat-label">Spent on sweep runs so far</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="sweep_spend_usd" data-row="0" data-fmt="usd">—</span></p><p class="rs-stat-sub">Total logged <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="spent_usd" data-row="0" data-fmt="usd">—</span>, minus tuning.</p></div>
+<div class="rs-stat" id="tile-tuning"><p class="rs-stat-label">Spent on tuning before the sweep</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="tuning_usd" data-row="0" data-fmt="usd">—</span></p><p class="rs-stat-sub"><span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_tuning" data-row="0" data-fmt="int">—</span> tuning runs. They are in no result here.</p></div>
+</div>
+<h2 class="rs-h2" id="explorer-title">Group and filter the arms</h2>
+<div class="rs-controls" id="explorer-controls">
+<label class="rs-control">Round (required)<select class="dash-select" data-param="ex_round" aria-label="Round (required)"><option value="">Choose a round…</option><option value="2">Final round</option><option value="1">Round 2</option><option value="0">Round 1</option></select></label>
+<label class="rs-control">Task group<select class="dash-select" data-draw="group-select" data-param="ex_group" data-all="All task groups" data-source="funnel" aria-label="Filter by task group"></select></label>
+<label class="rs-control">Method<select class="dash-select" data-draw="method-select" data-param="ex_method" data-source="overall" aria-label="Filter by method"></select></label>
+<label class="rs-control">Score<select class="dash-select" data-draw="score-select" data-param="ex_score" data-source="overall" aria-label="Filter by score"></select></label>
+</div>
+<fieldset class="rs-checks" id="explorer-by"><legend>Group the arms by</legend>
+<label class="rs-check"><input type="checkbox" data-param-list="ex_by" value="group">task group</label>
+<label class="rs-check"><input type="checkbox" data-param-list="ex_by" value="method">method</label>
+<label class="rs-check"><input type="checkbox" data-param-list="ex_by" value="score">score</label>
+<label class="rs-check"><input type="checkbox" data-param-list="ex_by" value="config">method and score with their settings</label>
+</fieldset>
+<p class="rs-banner" id="explorer-need-round">Choose a round to see results. Rounds train for different lengths, so their results are never combined.</p>
+<details class="rs-how"><summary>How to read this</summary><p>The unit is the arm. Each row summarises the arms of the chosen round that fall in one group: how many there are, the IQM and the median of their normalised scores (uniform = 0 and the leading arm of the arm's own task group = 1, for the arms that have a score), how their verdicts against uniform are spread, and the leading arm. These summaries have no confidence interval: a group mixes different arms, often from different tasks that each have their own scale, and no way to resample such a mix was fixed before the results were seen. Intervals are in the Task view (per arm) and under Questions (per configuration). A group's top arm is picked after the fact, so it flatters the group.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="explorer-groups-table" data-source="explorer_groups" data-row-key="row_id"><thead><tr>
+<th data-field="group_key" data-fmt="pick">Group (select to list its arms)</th>
+<th data-field="round_name" data-fmt="text">Round</th>
+<th data-field="n_arms" data-fmt="int" class="rs-num">Arms</th>
+<th data-field="n_scored" data-fmt="int" class="rs-num">Arms with a normalised score</th>
+<th data-field="iqm_normalised" data-fmt="num" class="rs-num">IQM normalised</th>
+<th data-field="median_normalised" data-fmt="num" class="rs-num">Median normalised</th>
+<th data-field="n_better" data-fmt="int" class="rs-num">Better (finding)</th>
+<th data-field="n_better_unconfirmed" data-fmt="int" class="rs-num">Better (not a finding)</th>
+<th data-field="n_worse" data-fmt="int" class="rs-num">Worse (finding)</th>
+<th data-field="n_worse_unconfirmed" data-fmt="int" class="rs-num">Worse (not a finding)</th>
+<th data-field="n_no_clear_difference" data-fmt="int" class="rs-num">No clear difference</th>
+<th data-field="n_no_signal" data-fmt="int" class="rs-num">No signal</th>
+<th data-field="n_no_verdict" data-fmt="int" class="rs-num">Too few seeds for a verdict</th>
+<th data-field="n_not_compared" data-fmt="int" class="rs-num">Not compared</th>
+<th data-field="best_arm" data-fmt="text">Leading arm</th>
+<th data-field="best_normalised" data-fmt="num" class="rs-num">Its normalised score</th>
+</tr></thead><tbody data-draw="tbl-explorer-groups"></tbody></table></div>
+<h3 class="rs-h3" id="explorer-arms-title">Arms in the selected group</h3>
+<p class="rs-note" id="explorer-pick-note">Selected group: <b data-draw="explorer-pick">—</b>. Select an arm to list its runs.</p>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="explorer-arms-table" data-source="arm_rounds" data-row-key="row_id"><thead><tr>
+<th data-field="arm" data-fmt="pickarm">Arm (select to list its runs)</th>
+<th data-field="seeds_ok" data-fmt="int" class="rs-num">Ok seeds</th>
+<th data-field="seeds_total" data-fmt="int" class="rs-num">Seeds run</th>
+<th data-field="iqm_auc" data-fmt="auc" class="rs-num">IQM AUC</th>
+<th data-field="ci_low" data-fmt="auc" class="rs-num">95% low</th>
+<th data-field="ci_high" data-fmt="auc" class="rs-num">95% high</th>
+<th data-field="aucs_ok" data-fmt="list">AUC of each ok seed</th>
+<th data-field="normalised" data-fmt="num" class="rs-num">Normalised</th>
+<th data-field="verdict" data-fmt="verdict">Verdict vs uniform</th>
+<th data-field="iqm_final_success" data-fmt="auc" class="rs-num">IQM final success</th>
+<th data-field="status" data-fmt="text">Arm status</th>
+</tr></thead><tbody data-draw="tbl-explorer-arms"></tbody></table></div>
+<h3 class="rs-h3" id="explorer-runs-title">Runs of the selected arm in this round</h3>
+<p class="rs-note" id="explorer-arm-note">Selected arm: <b data-draw="explorer-arm">—</b>. A seed of 1000 or more is a retry of the seed left after dropping the thousands.</p>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="explorer-runs-table" data-source="runs" data-row-key="row_id"><thead><tr>
+<th data-field="seed" data-fmt="int" class="rs-num">Seed</th>
+<th data-field="status" data-fmt="text">Status</th>
+<th data-field="auc" data-fmt="auc" class="rs-num">AUC</th>
+<th data-field="final_success" data-fmt="auc" class="rs-num">Final success</th>
+<th data-field="reached_reward" data-fmt="bool">Reached reward</th>
+<th data-field="steps_to_first_reward" data-fmt="compact" class="rs-num">Env steps to first reward</th>
+<th data-field="env_steps_total" data-fmt="compact" class="rs-num">Env steps charged</th>
+<th data-field="wall_s" data-fmt="seconds" class="rs-num">Wall time</th>
+<th data-field="error" data-fmt="text">Error</th>
+<th data-field="wandb_url" data-fmt="link">W&amp;B run</th>
+</tr></thead><tbody data-draw="tbl-explorer-runs"></tbody></table></div>
+<h2 class="rs-h2" id="questions-title">Comparison tables</h2>
+<div class="rs-controls" id="questions-controls">
+<label class="rs-control">Task group, for the panels that list one<select class="dash-select" data-draw="group-select" data-param="q_group" data-all="All task groups" data-source="funnel" aria-label="Task group for the question panels"></select></label>
+<label class="rs-control">Round, for the diagnostic panels<select class="dash-select" data-param="q_round" aria-label="Round for the diagnostic panels"><option value="2">Final round</option><option value="1">Round 2</option><option value="0">Round 1</option></select></label>
+</div>
+
+<h3 class="rs-h3" id="q2-title">In general: which configurations do well across task groups?</h3>
+<details class="rs-how"><summary>How to read this</summary><p>One row per <a class="rs-g" href="#reference" data-g="concept:configuration">configuration</a> (an arm without its task) that reached the final round somewhere, best first. The score is the IQM, over the task groups counted beside it, of the final-round normalised score. Its 95% interval resamples seeds inside every arm and then task groups; it is shown exactly as computed, and can be very wide when a group's leading arm barely beats uniform. Verdict columns count task groups. "Finding" columns stay empty until the arm statuses are authoritative and the sweep has finished.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="overall-table" data-source="overall" data-row-key="row_id"><thead><tr>
+<th data-field="config" data-fmt="config">Configuration</th>
+<th data-field="n_groups_run" data-fmt="int" class="rs-num">Task groups run</th>
+<th data-field="n_groups_final" data-fmt="int" class="rs-num">Groups in the final round</th>
+<th data-field="n_groups_scaled" data-fmt="int" class="rs-num">Groups in the score</th>
+<th data-field="iqm_normalised" data-fmt="num" class="rs-num">IQM normalised score</th>
+<th data-field="ci_low" data-fmt="num" class="rs-num">95% low</th>
+<th data-field="ci_high" data-fmt="num" class="rs-num">95% high</th>
+<th data-field="better" data-fmt="int" class="rs-num">Better (finding)</th>
+<th data-field="worse" data-fmt="int" class="rs-num">Worse (finding)</th>
+<th data-field="provisional_better" data-fmt="int" class="rs-num">Better (provisional)</th>
+<th data-field="provisional_worse" data-fmt="int" class="rs-num">Worse (provisional)</th>
+<th data-field="no_clear_difference" data-fmt="int" class="rs-num">No clear difference</th>
+<th data-field="no_signal" data-fmt="int" class="rs-num">No signal</th>
+<th data-field="one_seed" data-fmt="int" class="rs-num">1 seed, no verdict</th>
+<th data-field="too_few_seeds" data-fmt="int" class="rs-num">Fewer than 3 seeds, no verdict</th>
+<th data-field="ci_note" data-fmt="text" class="rs-wide">Note on the interval</th>
+</tr></thead><tbody data-draw="tbl-overall"></tbody></table></div>
+
+<h3 class="rs-h3" id="q3-method-title">Method effect: the best and the median configuration of each method</h3>
+<details class="rs-how"><summary>How to read this</summary><p>Final round. For each task group and method, how many of its configurations ran and how far they got, then the best and the median over those in the final round, each on the group's common seed count. The best of several settings is an optimistic pick. Where the note says no arm beats uniform, or there is no uniform, no leading arm is named.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="method-effect-table" data-source="method_effect" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="method" data-fmt="method">Method</th>
+<th data-field="n_configs" data-fmt="int" class="rs-num">Configurations run</th>
+<th data-field="furthest_round_0" data-fmt="int" class="rs-num">Furthest round: Round 1</th>
+<th data-field="furthest_round_1" data-fmt="int" class="rs-num">Furthest round: Round 2</th>
+<th data-field="n_final" data-fmt="int" class="rs-num">In the final round</th>
+<th data-field="k" data-fmt="int" class="rs-num">Seeds per arm</th>
+<th data-field="best_arm" data-fmt="bestarm">Leading arm</th>
+<th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Best IQM AUC</th>
+<th data-field="best_normalised" data-fmt="num" class="rs-num">Best normalised</th>
+<th data-field="median_iqm_auc" data-fmt="auc" class="rs-num">Median IQM AUC</th>
+<th data-field="median_normalised" data-fmt="num" class="rs-num">Median normalised</th>
+<th data-field="group_flags" data-fmt="flags">Note on the group</th>
+</tr></thead><tbody data-draw="tbl-method-effect"></tbody></table></div>
+
+<h3 class="rs-h3" id="q3-score-title">Score effect, inside each method that takes a score</h3>
+<details class="rs-how"><summary>How to read this</summary><p>A score is read inside one method, so the method's own effect does not get mixed in. Each row is one score in one method on one task group: how far it got, and its best final-round arm with that arm's comparison against uniform.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="score-effect-table" data-source="score_effect" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="method" data-fmt="method">Method</th>
+<th data-field="score_label" data-fmt="score">Score</th>
+<th data-field="n_arms" data-fmt="int" class="rs-num">Arms</th>
+<th data-field="furthest_round_name" data-fmt="text">Furthest round</th>
+<th data-field="n_final" data-fmt="int" class="rs-num">Arms in the final round</th>
+<th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Best IQM AUC</th>
+<th data-field="best_n_iqm" data-fmt="int" class="rs-num">Seeds</th>
+<th data-field="best_normalised" data-fmt="num" class="rs-num">Best normalised</th>
+<th data-field="best_raw_diff_vs_uniform" data-fmt="signed" class="rs-num">AUC minus uniform's</th>
+<th data-field="best_p_bh" data-fmt="p" class="rs-num">Adjusted p</th>
+<th data-field="best_verdict" data-fmt="verdict">Verdict vs uniform</th>
+<th data-field="group_flags" data-fmt="flags">Note on the group</th>
+</tr></thead><tbody data-draw="tbl-score-effect"></tbody></table></div>
+
+<h3 class="rs-h3" id="q4-title">Does the score matter, and do the settings?</h3>
+<div class="rs-controls" id="contrast-controls">
+<label class="rs-control">Comparison<select class="dash-select" data-param="q_family" aria-label="Comparison"><option value="score_vs_random">A real score against the random score</option><option value="score_vs_inverted">A score against the same score inverted</option><option value="p_task">p_task values against the default</option><option value="method_setting">Other method settings</option></select></label>
+</div>
+<details class="rs-how"><summary>How to read this</summary><p>Each row compares two arms of one task group that differ in one thing, A against B, in the highest round where both have at least 3 ok seeds. If a real score does not beat the <a class="rs-g" href="#reference" data-g="score:random">random</a> score, the gain comes from the method, not the score. The <a class="rs-g" href="#reference" data-g="score:inverted">inverted</a> control exists only in the final round. <a class="rs-g" href="#reference" data-g="setting:p_task">p_task</a> is the share of episodes that start from the task's own start. The test and the correction are the same as against uniform, within each comparison family. Pairs with too few seeds are listed as not tested, with the reason.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="contrasts-table" data-source="contrasts" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="method" data-fmt="method">Method</th>
+<th data-field="contrast" data-fmt="text">What differs</th>
+<th data-field="a_value" data-fmt="text">A</th>
+<th data-field="b_value" data-fmt="text">B</th>
+<th data-field="round_name" data-fmt="text">Round</th>
+<th data-field="k" data-fmt="int" class="rs-num">Seeds compared</th>
+<th data-field="a_iqm" data-fmt="auc" class="rs-num">A: IQM AUC</th>
+<th data-field="b_iqm" data-fmt="auc" class="rs-num">B: IQM AUC</th>
+<th data-field="mean_diff" data-fmt="signed" class="rs-num">Mean AUC, A minus B</th>
+<th data-field="prob_improvement" data-fmt="pct" class="rs-num">P(A better)</th>
+<th data-field="p_bh" data-fmt="p" class="rs-num">Adjusted p</th>
+<th data-field="verdict" data-fmt="verdict">Verdict, A vs B</th>
+<th data-field="reason" data-fmt="text" class="rs-wide">Why not tested</th>
+</tr></thead><tbody data-draw="tbl-contrasts"></tbody></table></div>
+
+<h3 class="rs-h3" id="q5-variants-title">Task variants side by side</h3>
+<details class="rs-how"><summary>How to read this</summary><p>One configuration on the variants of one task (maze lanes, trap scale), for the round chosen above. Descriptive: each variant has its own uniform and its own 0-to-1 scale, so normalised scores sit side by side and are not on one scale.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="variants-table" data-source="task_variants" data-row-key="row_id"><thead><tr>
+<th data-field="task" data-fmt="task">Task</th>
+<th data-field="config" data-fmt="config">Configuration</th>
+<th data-field="group" data-fmt="text">Variant</th>
+<th data-field="round_name" data-fmt="text">Round</th>
+<th data-field="iqm_k" data-fmt="auc" class="rs-num">IQM AUC</th>
+<th data-field="n_iqm" data-fmt="int" class="rs-num">Seeds</th>
+<th data-field="normalised" data-fmt="num" class="rs-num">Normalised</th>
+<th data-field="raw_diff_vs_uniform" data-fmt="signed" class="rs-num">AUC minus uniform's</th>
+<th data-field="p_bh" data-fmt="p" class="rs-num">Adjusted p</th>
+<th data-field="verdict" data-fmt="verdict">Verdict vs uniform</th>
+</tr></thead><tbody data-draw="tbl-variants"></tbody></table></div>
+
+<h3 class="rs-h3" id="q6-trap-title">The trap maze against its escapable twin</h3>
+<details class="rs-how"><summary>How to read this</summary><p><a class="rs-g" href="#reference" data-g="task:maze_trap">maze_trap</a> has a region the agent cannot leave; <a class="rs-g" href="#reference" data-g="task:maze_trap_twin">maze_trap_twin</a> is the same maze with an exit. A configuration that does much worse on the trap than on the twin may be spending its starts inside the trap. Descriptive: the two are different tasks with independent seeds, and nothing is tested. For the round chosen above.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="trap-table" data-source="diagnostics" data-row-key="row_id"><thead><tr>
+<th data-field="config" data-fmt="text">Configuration</th>
+<th data-field="round_name" data-fmt="text">Round</th>
+<th data-field="trap_iqm_auc" data-fmt="auc" class="rs-num">Trap: IQM AUC</th>
+<th data-field="trap_n_ok" data-fmt="int" class="rs-num">Trap: seeds</th>
+<th data-field="twin_iqm_auc" data-fmt="auc" class="rs-num">Twin: IQM AUC</th>
+<th data-field="twin_n_ok" data-fmt="int" class="rs-num">Twin: seeds</th>
+<th data-field="diff_trap_minus_twin" data-fmt="signed" class="rs-num">Trap minus twin</th>
+</tr></thead><tbody data-draw="tbl-trap"></tbody></table></div>
+
+<h3 class="rs-h3" id="q6-ic-title">What the start states looked like on the diagnostic mazes</h3>
+<details class="rs-how"><summary>How to read this</summary><p>Three numbers each run logs at its end, as the IQM over the ok runs counted beside each. Never succeeded: the share of the method's tracked start states with no recorded success. Sampling entropy: how spread out the choice of the next start state is (in nats; 0 means one state). Worst quarter: the mean success of the quarter of start states that did worst. Descriptive only. For the round chosen above.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="ic-table" data-source="diagnostics" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="config" data-fmt="config">Configuration</th>
+<th data-field="round_name" data-fmt="text">Round</th>
+<th data-field="n_ok" data-fmt="int" class="rs-num">Ok runs</th>
+<th data-field="never_succeeded_share_iqm" data-fmt="pct" class="rs-num">Never succeeded</th>
+<th data-field="never_succeeded_share_n" data-fmt="int" class="rs-num">Runs with a value</th>
+<th data-field="sampling_entropy_iqm" data-fmt="num" class="rs-num">Sampling entropy</th>
+<th data-field="sampling_entropy_n" data-fmt="int" class="rs-num">Runs with a value</th>
+<th data-field="worst_group_success_iqm" data-fmt="auc" class="rs-num">Worst quarter success</th>
+<th data-field="worst_group_success_n" data-fmt="int" class="rs-num">Runs with a value</th>
+</tr></thead><tbody data-draw="tbl-ic"></tbody></table></div>
+
+<h3 class="rs-h3" id="q7-title">Do the finalists hurt on tasks that need no curriculum?</h3>
+<details class="rs-how"><summary>How to read this</summary><p>Final round, dense-reward tasks, where uniform already learns. "Doesn't hurt" needs the whole 95% interval of the mean AUC difference from uniform to stay at or above the margin of −0.05, fixed in advance; "hurts" needs it wholly below; anything else is inconclusive.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="dense-table" data-source="dense_check" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="config" data-fmt="config">Arm</th>
+<th data-field="k" data-fmt="int" class="rs-num">Seeds compared</th>
+<th data-field="iqm_k" data-fmt="auc" class="rs-num">IQM AUC</th>
+<th data-field="mean_diff_vs_uniform" data-fmt="signed" class="rs-num">Mean AUC minus uniform's</th>
+<th data-field="ci_low" data-fmt="signed" class="rs-num">95% low</th>
+<th data-field="ci_high" data-fmt="signed" class="rs-num">95% high</th>
+<th data-field="margin" data-fmt="signed" class="rs-num">Margin</th>
+<th data-field="verdict" data-fmt="verdict">Verdict</th>
+<th data-field="reason" data-fmt="text" class="rs-wide">Why not tested</th>
+</tr></thead><tbody data-draw="tbl-dense"></tbody></table></div>
+
+<h3 class="rs-h3" id="q8-title">How good was the pruning?</h3>
+<details class="rs-how"><summary>How to read this</summary><p>Per task group, the rank correlation (Spearman, −1 to 1) between the arms' IQM AUC in two rounds, over the arms that ran in both, counted beside it. Only arms that were kept appear in the later round, so this cannot show how pruned arms would have done. Then whether the Round 1 leader is also the final-round leader, and how much uniform varies from seed to seed in the final round (standard deviation of its AUC).</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="pruning-table" data-source="pruning_audit" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="spearman_r0_r1" data-fmt="num" class="rs-num">Round 1 vs Round 2</th>
+<th data-field="n_r0_r1" data-fmt="int" class="rs-num">Arms in both</th>
+<th data-field="spearman_r0_r2" data-fmt="num" class="rs-num">Round 1 vs Final round</th>
+<th data-field="n_r0_r2" data-fmt="int" class="rs-num">Arms in both</th>
+<th data-field="spearman_r1_r2" data-fmt="num" class="rs-num">Round 2 vs Final round</th>
+<th data-field="n_r1_r2" data-fmt="int" class="rs-num">Arms in both</th>
+<th data-field="leader_same" data-fmt="bool">Round 1 leader leads the final round</th>
+<th data-field="leader_reason" data-fmt="text" class="rs-wide">Why that is unknown</th>
+<th data-field="uniform_sd_final" data-fmt="auc" class="rs-num">Uniform's seed spread</th>
+<th data-field="uniform_n_final" data-fmt="int" class="rs-num">Uniform's seeds</th>
+</tr></thead><tbody data-draw="tbl-pruning"></tbody></table></div>
+
+<h3 class="rs-h3" id="agreement-title">Do AUC and final success rank the finalists alike?</h3>
+<details class="rs-how"><summary>How to read this</summary><p>AUC, the headline, rewards learning fast; final success looks only at the end. Per task group with at least 3 finalists: the rank correlation between the two over the same seeds, the top arm by each, and whether they disagree.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="agreement-table" data-source="metric_agreement" data-row-key="row_id"><thead><tr>
+<th data-field="group" data-fmt="group">Task group</th>
+<th data-field="n_arms" data-fmt="int" class="rs-num">Finalists</th>
+<th data-field="k" data-fmt="int" class="rs-num">Seeds per arm</th>
+<th data-field="spearman" data-fmt="num" class="rs-num">Rank correlation</th>
+<th data-field="top_by_auc" data-fmt="text">Top arm by AUC</th>
+<th data-field="top_by_final_success" data-fmt="text">Top arm by final success</th>
+<th data-field="disagree" data-fmt="bool">Tops disagree</th>
+<th data-field="reason" data-fmt="text" class="rs-wide">Why there is no correlation</th>
+</tr></thead><tbody data-draw="tbl-agreement"></tbody></table></div>
+<h2 class="rs-h2" id="cost-title">Cost and run health</h2>
+<details class="rs-how"><summary>How to read this</summary><p>Money and worker time add up over all three rounds; this is the one place where rounds are summed. Worker time is the sum of the runs' own wall time. The dollar figure is approximate: the sweep's spend so far, split by each row's share of the timed worker time, so a run without a wall time (failed or still running) is not counted and idle time is spread pro rata.</p></details>
+<h3 class="rs-h3" id="cost-method-title">Worker time by method</h3>
+<div class="rs-chart dash-skeleton" id="cost-method-chart" data-draw="cost-bars" data-kind="method" data-source="cost"></div>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="cost-method-table" data-source="cost" data-row-key="row_id"><thead><tr>
+<th data-field="key" data-fmt="method">Method</th>
+<th data-field="n_runs" data-fmt="int" class="rs-num">Runs</th>
+<th data-field="n_runs_timed" data-fmt="int" class="rs-num">Runs with a wall time</th>
+<th data-field="worker_s" data-fmt="hours" class="rs-num">Worker time</th>
+<th data-field="worker_share" data-fmt="pct" class="rs-num">Share of worker time</th>
+<th data-field="attributed_usd" data-fmt="usd" class="rs-num">Approximate spend</th>
+<th data-field="env_steps_total" data-fmt="compact" class="rs-num">Env steps charged</th>
+<th data-field="env_steps_walk" data-fmt="compact" class="rs-num">of which walks</th>
+<th data-field="env_steps_screen" data-fmt="compact" class="rs-num">of which screening</th>
+<th data-field="env_steps_scout" data-fmt="compact" class="rs-num">of which scouting</th>
+<th data-source="cost_shares" data-field="extra_step_share" data-fmt="pct" class="rs-num">Share of steps not spent training</th>
+<th data-field="steps_per_s_median" data-fmt="compact" class="rs-num">Median env steps per second</th>
+<th data-field="n_steps_per_s" data-fmt="int" class="rs-num">Runs with a speed</th>
+</tr></thead><tbody data-draw="tbl-cost-method"></tbody></table></div>
+<h3 class="rs-h3" id="cost-score-title">Worker time by score</h3>
+<p class="rs-note">"-" is a method that takes no score. Scores that train a side model (see the Glossary) do extra work at every update; the median env steps per second shows what that costs here.</p>
+<div class="rs-chart dash-skeleton" id="cost-score-chart" data-draw="cost-bars" data-kind="score" data-source="cost"></div>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="cost-score-table" data-source="cost" data-row-key="row_id"><thead><tr>
+<th data-field="key" data-fmt="scorekey">Score</th>
+<th data-field="n_runs" data-fmt="int" class="rs-num">Runs</th>
+<th data-field="n_runs_timed" data-fmt="int" class="rs-num">Runs with a wall time</th>
+<th data-field="worker_s" data-fmt="hours" class="rs-num">Worker time</th>
+<th data-field="worker_share" data-fmt="pct" class="rs-num">Share of worker time</th>
+<th data-field="attributed_usd" data-fmt="usd" class="rs-num">Approximate spend</th>
+<th data-field="env_steps_total" data-fmt="compact" class="rs-num">Env steps charged</th>
+<th data-source="cost_shares" data-field="extra_step_share" data-fmt="pct" class="rs-num">Share of steps not spent training</th>
+<th data-field="steps_per_s_median" data-fmt="compact" class="rs-num">Median env steps per second</th>
+<th data-field="n_steps_per_s" data-fmt="int" class="rs-num">Runs with a speed</th>
+</tr></thead><tbody data-draw="tbl-cost-score"></tbody></table></div>
+<h3 class="rs-h3" id="health-title">PPO health by method</h3>
+<div class="rs-controls" id="health-controls">
+<label class="rs-control">Round<select class="dash-select" data-param="cost_round" aria-label="Round for PPO health"><option value="2">Final round</option><option value="1">Round 2</option><option value="0">Round 1</option></select></label>
+</div>
+<details class="rs-how"><summary>How to read this</summary><p>The median, over the ok runs of one round, of what each run last logged about its PPO update. Approximate KL: how far one update moved the policy. Clip fraction: the share of samples where the update was clipped. Explained variance: how well the value network predicts returns (1 is perfect). One round at a time, because longer runs end in a different state.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="health-table" data-source="health_by_method" data-row-key="row_id"><thead><tr>
+<th data-field="method" data-fmt="method">Method</th>
+<th data-field="round_name" data-fmt="text">Round</th>
+<th data-field="n_runs" data-fmt="int" class="rs-num">Ok runs</th>
+<th data-field="approx_kl_median" data-fmt="num4" class="rs-num">Median approximate KL</th>
+<th data-field="clip_frac_median" data-fmt="pct" class="rs-num">Median clip fraction</th>
+<th data-field="explained_var_median" data-fmt="num" class="rs-num">Median explained variance</th>
+<th data-field="n_with_health" data-fmt="int" class="rs-num">Runs with these values</th>
+<th data-field="steps_per_s_median" data-fmt="compact" class="rs-num">Median env steps per second</th>
+</tr></thead><tbody data-draw="tbl-health"></tbody></table></div>
+<h3 class="rs-h3" id="notok-title">Runs that are not ok</h3>
+<details class="rs-how"><summary>How to read this</summary><p>Every sweep run that did not finish ok, by status. An error message exists only when the status came from the sweep's own state files; W&amp;B alone cannot tell a failed run from a timed-out or cancelled one. Failed seeds are counted, never silently dropped.</p></details>
+<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="notok-table" data-source="cost" data-row-key="row_id"><thead><tr>
+<th data-field="status" data-fmt="text">Status</th>
+<th data-field="status_source" data-fmt="text">Where the status comes from</th>
+<th data-field="error" data-fmt="text" class="rs-wide">Error</th>
+<th data-field="n_runs" data-fmt="int" class="rs-num">Runs</th>
+</tr></thead><tbody data-draw="tbl-notok"></tbody></table></div>
+</section>
+
+<section class="rs-section" id="reference" hidden>
+<h2 class="rs-h2" id="reference-title">Reference</h2>
+<p class="rs-sub">The metrics, statistics and labels used on this page. Methods, scores and tasks are on <button type="button" class="rs-linkbtn" data-tab="tested">What was tested</button>.</p>
+<h3 class="rs-h3" id="glossary-metric-title">Metrics</h3>
+<div class="rs-gloss dash-skeleton" data-draw="glossary" data-kind="metric" data-source="glossary"></div>
+<h3 class="rs-h3" id="glossary-concept-title">Ideas and labels</h3>
+<div class="rs-gloss dash-skeleton" data-draw="glossary" data-kind="concept" data-source="glossary"></div>
+<h3 class="rs-h3" id="glossary-setting-title">Settings</h3>
+<div class="rs-gloss dash-skeleton" data-draw="glossary" data-kind="setting" data-source="glossary"></div>
+</section>
+</div>
+<script src="app.js"></script>

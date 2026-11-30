@@ -12,7 +12,7 @@ from resetsweep.methods.base import P_TASK_DEFAULT, MethodContext
 from resetsweep.methods.point import Point
 from resetsweep.sim.rollouts import Rollouts
 from resetsweep.tasks.base import TASKS, Task
-from resetsweep.types import StartStates, StepCounter
+from resetsweep.types import ResetLedger, StartStates, StepCounter
 
 TASKS.load("resetsweep.tasks")
 
@@ -72,6 +72,7 @@ def _point_ctx(task: Task, device: str) -> MethodContext:
         rollouts=rollouts,
         counter=counter,
         p_task=P_TASK_DEFAULT,
+        resets=ResetLedger(4, device),
     )
 
 

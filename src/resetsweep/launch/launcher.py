@@ -66,10 +66,22 @@ bootstrap then replaces the shell (`exec`) and installs its own.
 Smoke and full runs get different `SWEEP_STATE_DIR`s, because `sweep-run` refuses (exit 4) a
 state dir made by the other mode.
 
+Pilots (spec 9.3): `--pilot PATH` (a pilot spec, relative to the repo root, which is the
+working directory, e.g. `pilots/learnability.toml`; not with `--smoke`) runs that pilot
+instead of the sweep. PATH must be repo-relative without `..`, be in the commit the pod
+checks out (`git rev-parse <ref>:PATH`) with exactly the bytes on disk (`git hash-object`),
+and load; otherwise it is refused (exit 2) before any RunPod request. The pod gets `SWEEP_PILOT=PATH` and
+`SWEEP_STATE_DIR=/workspace/pilot-<spec name>`. Nothing else changes: the same cap, ledger,
+budget check and dry run.
+
+`--r0-steps N` (a positive integer) passes `SWEEP_R0_STEPS=N` to the pod: rung 0 runs N env
+steps per run and rung 1 3 N, in place of the in-pod sizing. A full sweep refuses a
+learnability gate whose budget exceeds the rung-1 budget (owner decision D1).
+
 Exit codes: 0 launched (or dry run done), 1 bad config, ledger, volume or RunPod API error,
-2 no pod could be created (or no data center fits), a non-https repo URL, or a commit the
-remote does not serve, 3 refused by the budget check; argparse
-usage errors also exit 2.
+2 no pod could be created (or no data center fits), a non-https repo URL, a commit the
+remote does not serve, or a bad `--pilot` spec, 3 refused by the budget check; argparse
+usage errors (`--pilot` with `--smoke` among them) also exit 2.
 """
 
 import argparse
@@ -127,6 +139,7 @@ VOLUME_MOUNT: Final = "/workspace"
 VOLUME_TYPE: Final = "STANDARD"
 STATE_DIR_FULL: Final = "/workspace/sweep"  # == sweep.main.STATE_DIR_DEFAULT (tested)
 STATE_DIR_SMOKE: Final = "/workspace/sweep-smoke"
+STATE_DIR_PILOT_PREFIX: Final = "/workspace/pilot-"  # + the pilot spec's name
 WANDB_PROJECT: Final = (
     "reset-curriculum-sweep"  # == sweep.main.PROJECT_DEFAULT (tested)
 )
@@ -212,6 +225,10 @@ def main(
 ) -> int:
     """`sweep-launch`. See the module docstring for the steps and exit codes."""
     args = _parser().parse_args(argv)
+    args.pilot_name = None
+    if args.pilot is not None and (bad := _pilot_path_problem(args.pilot)):
+        _err(f"sweep-launch: bad --pilot: {bad}")
+        return 2
     clock = now or (lambda: datetime.now(UTC))
     run_git = git or _git
     try:
@@ -235,6 +252,12 @@ def main(
     except RefNotPushed as e:
         _err(f"sweep-launch: refused: {e}; push your branch first")
         return 2
+    if args.pilot is not None:
+        try:
+            args.pilot_name = _committed_pilot_name(run_git, args.pilot, ref)
+        except (ValueError, OSError, GitError) as e:
+            _err(f"sweep-launch: bad --pilot: {e}")
+            return 2
     client = RunPodClient(
         secrets.runpod_api_key,
         transport=transport,
@@ -344,7 +367,13 @@ def _launch(
             argv=argv,
         )
         return 2
-    mode = "smoke" if args.smoke else "sweep"
+    mode = (
+        "smoke"
+        if args.smoke
+        else "sweep"
+        if args.pilot is None
+        else f"pilot-{args.pilot_name}"
+    )
     name = f"resetsweep-{mode}-{created:%Y%m%d-%H%M%S}"
     pod_args = _PodArgs(
         name=name,
@@ -355,6 +384,9 @@ def _launch(
         pod_cap_usd=pod_cap,
         account_cap_usd=CAP_USD_DEFAULT,  # smoke projects the full ladder at $100, not at its own --cap
         smoke=args.smoke,
+        pilot=args.pilot,
+        pilot_name=args.pilot_name,
+        r0_steps=args.r0_steps,
         volume_gb=volume.size_gb,
         margin=margin,
     )
@@ -500,7 +532,11 @@ def _launch(
         f"W&B project: https://wandb.ai/<your-entity>/{WANDB_PROJECT} (group = sweep id)"
     )
     resume = f"uv run sweep-launch --volume-id {volume_id}" + (
-        " --smoke" if args.smoke else ""
+        " --smoke"
+        if args.smoke
+        else ""
+        if args.pilot is None
+        else f" --pilot {shlex.quote(args.pilot)}"
     )
     print(
         f"the pod deletes itself when it exits; to resume this sweep on the same volume: {resume}"
@@ -691,11 +727,58 @@ class _PodArgs:
     pod_cap_usd: float  # SWEEP_CAP_USD: see _pod_cap_usd
     account_cap_usd: float  # SWEEP_PROJECT_CAP_USD: CAP_USD_DEFAULT; smoke projects the full ladder at it
     smoke: bool
+    pilot: str | None  # SWEEP_PILOT: the pilot spec's path in the repo, or None
+    pilot_name: str | None  # its spec name, which names the pilot's state dir
+    r0_steps: int | None  # SWEEP_R0_STEPS, or None: the pod sizes r0 itself
     volume_gb: int
     margin: float
 
     def __repr__(self) -> str:
         return f"_PodArgs(name={self.name!r}, secrets=***)"
+
+
+def _pilot_path_problem(path: str) -> str | None:
+    """Why `path` cannot be a --pilot spec, before anything else runs: the pod finds the spec
+    in its own checkout, so the path must be relative to the repo root, without `..`."""
+    p = Path(path)
+    if p.is_absolute() or ".." in p.parts:
+        return (
+            f"{path} must be a repo-relative path inside the repo, without '..' (e.g. "
+            "pilots/learnability.toml): the pod reads it from its checkout"
+        )
+    return None
+
+
+def _committed_pilot_name(run_git: GitRunner, path: str, ref: str) -> str:
+    """The name of the pilot spec at `path` (relative to the repo root, the working directory),
+    which must be in commit `ref` (the one the pod checks out) with the same content as on
+    disk, and load (so a bad spec is refused before any request; ValueError/GitError)."""
+    from resetsweep.sweep.pilot import (
+        load_pilot_spec,
+    )  # heavy (tasks, torch): only for --pilot
+
+    try:
+        committed = run_git("rev-parse", f"{ref}:{path}")
+    except GitError as e:
+        raise GitError(
+            f"{path} is not in commit {ref}, which the pod checks out ({e}); commit and push "
+            "it, or pass --ref"
+        ) from e
+    # Blob ids compare the exact bytes, whitespace included (the git runner strips output).
+    if run_git("hash-object", "--", path) != committed:
+        raise ValueError(
+            f"{path} differs from the version in commit {ref}, which the pod would run; "
+            "commit and push the change"
+        )
+    return load_pilot_spec(Path(path)).name
+
+
+def _state_dir(a: _PodArgs) -> str:
+    if a.smoke:
+        return STATE_DIR_SMOKE
+    if a.pilot_name is not None:
+        return STATE_DIR_PILOT_PREFIX + a.pilot_name
+    return STATE_DIR_FULL
 
 
 def _pod_body(
@@ -712,11 +795,15 @@ def _pod_body(
         "SWEEP_MAX_HOURS": _floor2(
             _max_hours(a.remaining, gpu, a.volume_gb, margin=a.margin)
         ),
-        "SWEEP_STATE_DIR": STATE_DIR_SMOKE if a.smoke else STATE_DIR_FULL,
+        "SWEEP_STATE_DIR": _state_dir(a),
         "WANDB_PROJECT": WANDB_PROJECT,
     }
     if a.smoke:
         env["SWEEP_SMOKE"] = "1"
+    if a.pilot is not None:
+        env["SWEEP_PILOT"] = a.pilot
+    if a.r0_steps is not None:
+        env["SWEEP_R0_STEPS"] = str(a.r0_steps)
     if "RUNPOD_API_KEY" in env:
         raise AssertionError(
             "RUNPOD_API_KEY is RunPod's own pod variable; send ours as " + POD_KEY_ENV
@@ -983,6 +1070,12 @@ def _git(*args: str) -> str:
     return out
 
 
+def _positive_int(text: str) -> int:
+    if not (text.isascii() and text.isdigit()) or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {text!r}")
+    return int(text)
+
+
 def _cap(text: str) -> float:
     try:
         value = float(text)
@@ -1050,7 +1143,23 @@ def _parser() -> argparse.ArgumentParser:
         help="print the request bodies, create nothing",
     )
     p.add_argument(
+        "--r0-steps",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="rung-0 env steps per run (SWEEP_R0_STEPS), overriding the in-pod sizing; "
+        "rung 1 runs 3 N. A full sweep refuses a learnability gate measured past rung 1",
+    )
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
         "--smoke", action="store_true", help="short GPU smoke run (SWEEP_SMOKE=1)"
+    )
+    mode.add_argument(
+        "--pilot",
+        default=None,
+        metavar="PATH",
+        help="run the pilot spec at PATH (relative to the repo, e.g. pilots/learnability.toml) "
+        "instead of the sweep: SWEEP_PILOT=PATH, SWEEP_STATE_DIR=/workspace/pilot-<spec name>",
     )
     return p
 

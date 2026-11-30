@@ -3,13 +3,15 @@
 A failure here is an integration bug between a method, a score, a task and `train.run`.
 """
 
+import dataclasses
 import math
 from typing import Any
 
 import pytest
 
+from resetsweep.methods.phased import Phased
 from resetsweep.metrics import NullSink
-from resetsweep.ppo.update import PPOConfig
+from resetsweep.ppo.update import START_CONFIG, PPOConfig
 from resetsweep.sweep.arms import Arm, arm_space
 from resetsweep.train import RunSpec, run
 
@@ -21,16 +23,17 @@ TASKS_UNDER_TEST = ("pendulum_sparse", "maze")
 # Small overrides so every method works at 32 envs, keyed by method. They only add keys the
 # arm leaves unset. Constraints they satisfy:
 # - population methods (walk, ball, genetic) need num_envs // R >= 2: R = 4 gives K = 8;
-#   update_every=1 makes the plan (rollouts, screens) run inside the two iterations;
+#   plan_every_episodes=0.01 (one vector step on pendulum) makes the plan (rollouts,
+#   screens) due at every update inside the two iterations;
 # - buffer_scored and visited_count need capacity >= num_envs and ic_capacity <= capacity;
 # - own_success keeps its default table (max_trajectories=16), which is small already.
 METHOD_OVERRIDES: dict[str, dict[str, Any]] = {
     "visited": {"capacity": 64},
-    "buffer_scored": {"capacity": 64, "ic_capacity": 32, "update_every": 1},
+    "buffer_scored": {"capacity": 64, "ic_capacity": 32},
     "visited_count": {"capacity": 64, "ic_capacity": 32},
-    "walk": {"R": 4, "update_every": 1, "walk_steps": 4},
-    "ball": {"R": 4, "update_every": 1},
-    "genetic": {"R": 4, "update_every": 1},
+    "walk": {"R": 4, "plan_every_episodes": 0.01, "walk_steps": 4},
+    "ball": {"R": 4, "plan_every_episodes": 0.01},
+    "genetic": {"R": 4, "plan_every_episodes": 0.01},
 }
 
 PPO = PPOConfig(
@@ -42,6 +45,7 @@ PPO = PPOConfig(
     ent_coef=0.0,
     vf_coef=1.0,
     target_kl=None,
+    kl_policy="off",
 )
 
 
@@ -90,7 +94,7 @@ def _spec(arm: Arm, task: str) -> RunSpec:
 @pytest.mark.parametrize("task", TASKS_UNDER_TEST)
 def test_every_rung0_method_score_pair_runs_two_iterations(task: str) -> None:
     pairs = distinct_pairs()
-    assert len(pairs) == 60  # 704 rung 0 arms collapse to 60 pairs; see test_arms
+    assert len(pairs) == 61  # 715 rung 0 arms collapse to 61 pairs; see test_arms
     failures: list[str] = []
     for arm in pairs:
         try:
@@ -108,3 +112,50 @@ def test_every_rung0_method_score_pair_runs_two_iterations(task: str) -> None:
                 f"{task}: {arm.label()}: PPO metrics missing or not finite: {sink.ppo}"
             )
     assert failures == []
+
+
+class _LastSink(NullSink):
+    """A `NullSink` that keeps the latest value of every metric."""
+
+    def __init__(self) -> None:
+        self.last: dict[str, float] = {}
+
+    def log(self, step: int, data: dict[str, float]) -> None:
+        del step
+        self.last.update(data)
+
+
+def test_phased_runs_through_its_switch_on_a_real_reset_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `run` takes the reset ledger every iteration and raises `ResetLedgerError` (status
+    # "error") when a reset is missed or noted twice. Four stored successes are too slow to
+    # wait for, so the switch is forced at the first reset after training starts.
+    monkeypatch.setattr(
+        Phased, "_ready_to_switch", lambda self: self.ctx.counter.train > 0
+    )
+    iterations = 3
+    spec = RunSpec(
+        task="pendulum_sparse",
+        task_kw={},
+        method="phased",
+        method_kw={},
+        score=None,
+        score_kw={},
+        seed=0,
+        step_budget=NUM_ENVS * ROLLOUT_LEN * iterations,
+        num_envs=NUM_ENVS,
+        rollout_len=ROLLOUT_LEN,
+        ppo=dataclasses.replace(START_CONFIG, minibatch_size=64),
+        eval_every_steps=NUM_ENVS * ROLLOUT_LEN * iterations,
+        eval_n=4,
+        device="cpu",
+    )
+    sink = _LastSink()
+
+    result = run(spec, sink)
+
+    assert result.error is None
+    assert result.status == "ok"
+    assert sink.last["method/phase"] == 1.0
+    assert math.isfinite(sink.last["method/switch_step"])

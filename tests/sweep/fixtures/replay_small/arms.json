@@ -1,0 +1,126 @@
+[
+ {
+  "method": "point",
+  "method_kw": [],
+  "score": null,
+  "score_kw": [],
+  "task": "pendulum_sparse",
+  "task_kw": []
+ },
+ {
+  "method": "uniform",
+  "method_kw": [],
+  "score": null,
+  "score_kw": [],
+  "task": "pendulum_sparse",
+  "task_kw": []
+ },
+ {
+  "method": "ball",
+  "method_kw": [
+   [
+    "p_task",
+    0.5
+   ]
+  ],
+  "score": "success_band",
+  "score_kw": [
+   [
+    "form",
+    "sgs"
+   ]
+  ],
+  "task": "pendulum_sparse",
+  "task_kw": []
+ },
+ {
+  "method": "ball",
+  "method_kw": [
+   [
+    "p_task",
+    0.5
+   ]
+  ],
+  "score": "success_band",
+  "score_kw": [
+   [
+    "form",
+    "pq"
+   ]
+  ],
+  "task": "pendulum_sparse",
+  "task_kw": []
+ },
+ {
+  "method": "buffer_scored",
+  "method_kw": [
+   [
+    "p_task",
+    0.5
+   ]
+  ],
+  "score": "success_band",
+  "score_kw": [
+   [
+    "form",
+    "sgs"
+   ]
+  ],
+  "task": "pendulum_sparse",
+  "task_kw": []
+ },
+ {
+  "method": "buffer_scored",
+  "method_kw": [
+   [
+    "p_task",
+    0.5
+   ]
+  ],
+  "score": "success_band",
+  "score_kw": [
+   [
+    "form",
+    "pq"
+   ]
+  ],
+  "task": "pendulum_sparse",
+  "task_kw": []
+ },
+ {
+  "method": "genetic",
+  "method_kw": [
+   [
+    "p_task",
+    0.5
+   ]
+  ],
+  "score": "success_band",
+  "score_kw": [
+   [
+    "form",
+    "sgs"
+   ]
+  ],
+  "task": "pendulum_sparse",
+  "task_kw": []
+ },
+ {
+  "method": "genetic",
+  "method_kw": [
+   [
+    "p_task",
+    0.5
+   ]
+  ],
+  "score": "success_band",
+  "score_kw": [
+   [
+    "form",
+    "pq"
+   ]
+  ],
+  "task": "pendulum_sparse",
+  "task_kw": []
+ }
+]

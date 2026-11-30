@@ -1,4 +1,5 @@
 import time
+from dataclasses import replace
 
 import pytest
 import torch
@@ -10,7 +11,7 @@ from resetsweep.ppo.normalizer import RunningNorm
 from resetsweep.ppo.update import START_CONFIG, Batch, PPOConfig, ppo_update
 from resetsweep.sim.env import VecEnv
 from resetsweep.tasks.base import TASKS, Task
-from resetsweep.types import Outcomes, StartStates, StepCounter
+from resetsweep.types import NonFiniteError, Outcomes, StartStates, StepCounter
 
 TASKS.load("resetsweep.tasks")
 
@@ -30,6 +31,8 @@ def _config(**overrides: object) -> PPOConfig:
         "target_kl": None,
     }
     base.update(overrides)
+    if base["target_kl"] is None:  # no KL rule: since task 23, kl_policy "off"
+        base.setdefault("kl_policy", "off")
     return PPOConfig(**base)  # pyright: ignore[reportArgumentType] # test-only kwargs bag
 
 
@@ -83,6 +86,8 @@ def test_ppo_update_reduces_loss_on_fixed_batch() -> None:
         "policy_loss",
         "kl_stopped",
         "n_minibatches",
+        "n_minibatches_planned",
+        "lr",
     }
 
 
@@ -214,6 +219,185 @@ def test_act_log_prob_is_of_the_unclipped_sample() -> None:
         (action.abs() > 1.0).any()
     )  # std starts at 1, so some samples exceed [-1, 1]
     torch.testing.assert_close(logp, logp_eval)
+
+
+# --- the NaN guard (spec section 7) ----------------------------------------------------------
+
+CFG = _config(epochs=2)  # 64 samples / 32 = 2 minibatches per epoch, 4 steps in all
+
+
+def _tiny() -> tuple[ActorCritic, torch.optim.Optimizer, Batch]:
+    """A small model, its Adam after one clean update (so it holds moments), and a batch."""
+    torch.manual_seed(0)
+    model = ActorCritic(OBS_DIM, ACT_DIM, hidden=(8,))
+    opt = torch.optim.Adam(model.parameters(), lr=CFG.lr, eps=CFG.adam_eps)
+    ppo_update(model, opt, _fixed_batch(model, t=4, n=16, seed=3), CFG)
+    return model, opt, _fixed_batch(model, t=4, n=16, seed=4)
+
+
+def test_update_refuses_to_step_on_a_non_finite_loss() -> None:
+    model, opt, batch = _tiny()
+    batch = replace(batch, returns=torch.full_like(batch.returns, float("inf")))
+    before = [p.clone() for p in model.parameters()]
+
+    with pytest.raises(NonFiniteError) as e:
+        ppo_update(model, opt, batch, CFG)
+
+    assert e.value.diagnosis["what"] == "value_loss"
+    # no step was taken
+    assert all(
+        torch.equal(a, b) for a, b in zip(before, model.parameters(), strict=True)
+    )
+
+
+def _adam_state(opt: torch.optim.Optimizer) -> list[Tensor]:
+    return [v.clone() for s in opt.state.values() for v in s.values()]
+
+
+def test_a_non_finite_loss_leaves_the_adam_moments_and_step_count_unchanged() -> None:
+    model, opt, batch = _tiny()
+    batch = replace(batch, returns=torch.full_like(batch.returns, float("nan")))
+    before = _adam_state(opt)
+    assert len(before) == 3 * len(
+        list(model.parameters())
+    )  # guard: step, exp_avg, exp_avg_sq
+
+    with pytest.raises(NonFiniteError):
+        ppo_update(model, opt, batch, CFG)
+
+    after = _adam_state(opt)
+    assert all(torch.equal(a, b) for a, b in zip(before, after, strict=True))
+
+
+def test_a_non_finite_policy_loss_is_named() -> None:
+    model, opt, batch = _tiny()
+    batch = replace(batch, advantages=torch.full_like(batch.advantages, float("nan")))
+
+    with pytest.raises(NonFiniteError) as e:
+        ppo_update(model, opt, batch, CFG)
+
+    assert e.value.diagnosis["what"] == "policy_loss"
+
+
+def test_minibatches_before_the_bad_one_stepped_and_the_bad_one_did_not() -> None:
+    # One bad sample, placed first in minibatch 1 of epoch 0: minibatch 0 steps, then the
+    # guard fires before minibatch 1 is stepped on. ppo_update draws its first permutation
+    # from the global generator, so seeding it gives the same permutation here.
+    torch.manual_seed(0)
+    model = ActorCritic(OBS_DIM, ACT_DIM, hidden=(8,))
+    opt = torch.optim.Adam(model.parameters(), lr=CFG.lr, eps=CFG.adam_eps)
+    batch = _fixed_batch(model, t=4, n=16, seed=4)
+    torch.manual_seed(11)
+    bad = int(torch.randperm(64)[CFG.minibatch_size])
+    returns = batch.returns.clone().reshape(-1)
+    returns[bad] = float("inf")
+    batch = replace(batch, returns=returns.reshape(batch.returns.shape))
+    before = [p.clone() for p in model.parameters()]
+
+    torch.manual_seed(11)
+    with pytest.raises(NonFiniteError) as e:
+        ppo_update(model, opt, batch, CFG)
+
+    d = e.value.diagnosis
+    assert (d["what"], d["epoch"], d["minibatch"], d["optimizer_steps"]) == (
+        "value_loss",
+        0,
+        1,
+        1,
+    )
+    assert [int(s["step"]) for s in opt.state.values()] == [1] * len(
+        before
+    )  # one step only
+    assert any(
+        not torch.equal(a, b) for a, b in zip(before, model.parameters(), strict=True)
+    )
+    assert "max_log_std" in d and all(type(v) in (int, float, str) for v in d.values())
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_a_non_finite_gradient_is_refused_before_the_step(bad: float) -> None:
+    # Finite losses, but log_std's gradient poisoned on the 2nd backward of the update
+    # (minibatch 1 of 2 in epoch 0, not the last minibatch). The state at that backward, after
+    # minibatch 0's step, must be the state after the raise.
+    model, opt, batch = _tiny()
+    backwards = [0]
+    at_bad: list[list[Tensor]] = []
+
+    def poison(grad: Tensor) -> Tensor:
+        backwards[0] += 1
+        if backwards[0] != 2:
+            return grad
+        at_bad.append([p.detach().clone() for p in model.parameters()])
+        at_bad.append(_adam_state(opt))
+        return torch.full_like(grad, bad)
+
+    model.log_std.register_hook(poison)
+
+    with pytest.raises(NonFiniteError) as e:
+        ppo_update(model, opt, batch, CFG)
+
+    d = e.value.diagnosis
+    assert (d["what"], d["epoch"], d["minibatch"], d["optimizer_steps"]) == (
+        "gradients",
+        0,
+        1,
+        1,
+    )
+    params_then, adam_then = at_bad
+    assert all(
+        torch.equal(a, b) for a, b in zip(params_then, model.parameters(), strict=True)
+    )
+    assert all(
+        torch.equal(a, b) for a, b in zip(adam_then, _adam_state(opt), strict=True)
+    )
+
+
+def test_non_finite_parameters_that_fail_the_policy_are_named() -> None:
+    model, opt, batch = _tiny()
+    with torch.no_grad():
+        model.log_std.fill_(float("nan"))
+
+    with pytest.raises(NonFiniteError) as e:
+        ppo_update(model, opt, batch, CFG)
+
+    d = e.value.diagnosis
+    assert (d["what"], d["parameter"], d["optimizer_steps"]) == (
+        "parameters",
+        "log_std",
+        0,
+    )
+    assert isinstance(
+        e.value.__cause__, ValueError
+    )  # torch's error is kept as the cause
+
+
+def test_another_value_error_in_the_update_passes_through_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model, opt, batch = _tiny()
+    boom = ValueError("boom")
+
+    def failing(obs: Tensor, action: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        raise boom
+
+    monkeypatch.setattr(model, "evaluate", failing)
+
+    with pytest.raises(ValueError) as e:
+        ppo_update(model, opt, batch, CFG)
+
+    assert e.value is boom  # finite parameters: not relabelled
+
+
+def test_a_non_finite_loss_halts_even_when_the_kl_stop_would_fire() -> None:
+    # Old logp far below the new one: ratio inf, KL inf (the stop would fire), and the
+    # surrogate -inf. The loss guard comes first, so this halts instead of a silent KL stop.
+    model, opt, batch = _tiny()
+    batch = replace(batch, logp=torch.full_like(batch.logp, -500.0))
+
+    with pytest.raises(NonFiniteError) as e:
+        ppo_update(model, opt, batch, _config(epochs=2, target_kl=0.01))
+
+    assert e.value.diagnosis["what"] == "policy_loss"
 
 
 # --- learning test --------------------------------------------------------------------------

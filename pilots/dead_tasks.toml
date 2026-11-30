@@ -1,0 +1,23 @@
+# Investigation I3 (spec 10): are the dead tasks learnable at any budget? The gate verdict for
+# the trap mazes and maze[lanes=5] at three times the old sweep's final budget
+# (8,071,729 x 27 = 217,936,683 steps). Then: redesign or drop. Its gate file lands in its own
+# state dir (/workspace/pilot-dead_tasks), never the sweep's gate file.
+# Seeds 10000-10001: pilot seeds lie in [10000, 11000), apart from every sweep seed.
+name = "dead_tasks"
+budget_steps = 217936683
+seeds = [10000, 10001]
+gate = true
+
+[[groups]]
+task = "maze_trap"
+[[groups]]
+task = "maze_trap_twin"
+[[groups]]
+task = "maze_trap"
+task_kw = { trap_scale = 0.5 }
+[[groups]]
+task = "maze_trap"
+task_kw = { trap_scale = 2.0 }
+[[groups]]
+task = "maze"
+task_kw = { lanes = 5 }

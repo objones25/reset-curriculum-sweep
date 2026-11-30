@@ -1,0 +1,15 @@
+# Investigation I1 (spec 10): why does acrobot go NaN? Runs that reproduce the crash show
+# which quantity is non-finite first (the guard's diagnosis): the simulation (|qvel|), the
+# reward scale or the update. Then: fix or drop acrobot. uniform and ball/random on acrobot
+# sparse and dense, at the old sweep's Round 2 budget (8,071,729 x 3 = 24,215,187 steps).
+# Seeds 10000-10002 stand for the spec's "seeds 0-2": pilot seeds lie in [10000, 11000).
+name = "acrobot_nan"
+budget_steps = 24215187
+seeds = [10000, 10001, 10002]
+gate = false
+methods = ["uniform", "ball"]
+
+[[groups]]
+task = "acrobot_swingup_sparse"
+[[groups]]
+task = "acrobot_swingup_dense"

@@ -91,29 +91,73 @@ def test_neighbour_count_matches_bruteforce_small(
     assert torch.allclose(lp, 1.0 / torch.sqrt(expected.float() + 1.0))
 
 
-def test_counts_and_table_refresh_only_every_update_every_iterations(
-    make_ctx: MakeCtx,
-) -> None:
+def _advance(ctx: MethodContext, episodes: float) -> None:
+    """Count `episodes` episode lengths of vector steps as training steps."""
+    ctx.counter.add_train(int(episodes * ctx.task.max_steps) * ctx.num_envs)
+
+
+def test_visited_count_promotes_on_the_same_interval(make_ctx: MakeCtx) -> None:
     torch.manual_seed(0)
     method, _ = _build(
-        make_ctx,
-        capacity=8,
-        num_envs=4,
-        ic_capacity=4,
-        update_every=2,
-        promote_frac=1.0,
+        make_ctx, capacity=32, num_envs=32, ic_capacity=16, promote_frac=0.25
     )
-    _offer(method, torch.zeros(4, 1), torch.zeros(4, 1))
-    method.update(0, _stats(4))
-    first = method.counts().clone()
+    _offer(method, torch.rand(32, 1), torch.zeros(32, 1))
+    method.update(0, _stats(16))  # the first fill is immediate
     versions = method.ic_versions()
 
-    _offer(method, torch.zeros(4, 1), torch.zeros(4, 1))
-    method.update(1, _stats(4))
+    _advance(method.ctx, 1.9)
+    method.update(1, _stats(16))
+    after_short = method.ic_versions()
+    _advance(method.ctx, 0.2)
+    method.update(2, _stats(16))
 
-    assert first.tolist() == [4, 4, 4, 4]  # 4 identical ring states
-    assert method.counts().tolist() == [4, 4, 4, 4]
-    assert torch.equal(method.ic_versions(), versions)
+    assert torch.equal(after_short, versions)
+    assert int((method.ic_versions() != versions).sum()) == 4
+
+
+def test_update_every_is_no_longer_accepted(make_ctx: MakeCtx) -> None:
+    with pytest.raises(TypeError, match="update_every"):
+        _build(make_ctx, capacity=8, num_envs=4, update_every=1)
+
+
+def test_resets_through_a_real_ledger_are_each_noted_once(make_ctx: MakeCtx) -> None:
+    # VecEnv's order on a real ledger: settle, reset, close_reset. The first reset meets an
+    # empty table (FALLBACK), later ones are served by it (POOL, p_task 0) across
+    # promotions. `take` raises ResetLedgerError on any missed or doubled note.
+    torch.manual_seed(0)
+    method, _ = _build(
+        make_ctx, capacity=32, num_envs=32, ic_capacity=16, promote_frac=0.25
+    )
+    ledger, envs = method.ctx.resets, torch.arange(32)
+    _, ids = method.reset(envs, None)
+    ledger.close_reset(envs)
+    _offer(method, torch.rand(32, 1), torch.zeros(32, 1))
+    method.update(0, _stats(16))
+    windows = [ledger.take()]
+    for it in range(1, 9):
+        outcomes = Outcomes(
+            env_ids=envs,
+            ic_ids=ids,
+            ret=torch.zeros(32),
+            success=torch.zeros(32, dtype=torch.bool),
+            ep_len=torch.full((32,), 10),
+            reached_reward=torch.zeros(32, dtype=torch.bool),
+            first_reward_step=torch.full((32,), -1),
+            first_success_step=torch.full((32,), -1),
+            full=torch.ones(32, dtype=torch.bool),
+            start_step=torch.zeros(32, dtype=torch.long),
+        )
+        ledger.settle(outcomes)
+        _, ids = method.reset(envs, outcomes)
+        ledger.close_reset(envs)
+        _advance(method.ctx, 1.0)
+        method.update(it, _stats(16))
+        windows.append(ledger.take())
+
+    assert (windows[0]["resets/fallback"], windows[0]["resets/pool"]) == (32.0, 0.0)
+    assert all(w["resets/pool"] == 32.0 for w in windows[1:])
+    assert all(w["resets/fallback"] == 0.0 for w in windows[1:])
+    assert method.diagnostics()["slot_lifetime_episodes"] >= 2.0  # replacements ran
 
 
 def _chain(make_ctx: MakeCtx, *, ic_capacity: int, promote_frac: float) -> VisitedCount:
@@ -139,10 +183,12 @@ def test_lineage_depth_increments_along_chain(make_ctx: MakeCtx) -> None:
 
     method.reset(torch.tensor([0]), None)  # restart from the depth-0 IC
     _offer(method, torch.tensor([[0.2]]), torch.zeros(1, 1))
+    _advance(method.ctx, 2.0)
     method.update(1, _stats(1))
     depths.append(method.depths().tolist())
     method.reset(torch.tensor([0]), None)
     _offer(method, torch.tensor([[0.3]]), torch.zeros(1, 1))
+    _advance(method.ctx, 2.0)
     method.update(2, _stats(1))
     depths.append(method.depths().tolist())
 
@@ -154,11 +200,13 @@ def test_lineage_depth_is_zero_after_task_start_reset(make_ctx: MakeCtx) -> None
     method = _chain(make_ctx, ic_capacity=1, promote_frac=1.0)
     method.reset(torch.tensor([0]), None)
     _offer(method, torch.tensor([[0.2]]), torch.zeros(1, 1))
+    _advance(method.ctx, 2.0)
     method.update(1, _stats(1))
     method.ctx = dataclasses.replace(method.ctx, p_task=1.0)  # later resets: task start
 
     _, ids = method.reset(torch.tensor([0]), None)
     _offer(method, torch.tensor([[0.3]]), torch.zeros(1, 1))
+    _advance(method.ctx, 2.0)
     method.update(2, _stats(1))
 
     assert ids.tolist() == [-1]
@@ -298,6 +346,7 @@ def _outcome(env_id: int, *, reached: bool) -> Outcomes:
         ep_len=torch.tensor([10]),
         reached_reward=torch.tensor([reached]),
         first_reward_step=torch.tensor([5 if reached else -1]),
+        first_success_step=torch.tensor([5 if reached else -1]),
         full=torch.tensor([True]),
         start_step=torch.tensor([0]),
     )
@@ -379,3 +428,49 @@ def test_rejects_score_capacity_other_than_ic_capacity(make_ctx: MakeCtx) -> Non
 def test_rejects_unknown_count_rule(make_ctx: MakeCtx) -> None:
     with pytest.raises(ValueError, match="count"):
         _build(make_ctx, capacity=8, num_envs=4, count="hash")
+
+
+def _train_step_model_once(method: VisitedCount, *, ic_capacity: int = 32) -> None:
+    """Two consecutive visited states per env, then an update: one `observe_transitions`."""
+    torch.manual_seed(0)
+    n = method.ctx.num_envs
+    _offer(method, torch.rand(n, 1), torch.zeros(n, 1))
+    _offer(method, torch.rand(n, 1), torch.zeros(n, 1))
+    method.update(0, _stats(ic_capacity))
+
+
+def test_embedding_rule_reports_the_step_distance_loss(make_ctx):
+    m, _ = _build(
+        make_ctx, capacity=32, num_envs=4, count="embedding"
+    )  # the file's builder (test_visited_count.py:35)
+    assert math.isnan(m.diagnostics()["side/loss"])
+    _train_step_model_once(
+        m
+    )  # offer two consecutive visited states per env with the file's _offer, then update
+    assert math.isfinite(m.diagnostics()["side/loss"])
+
+
+def test_update_tells_the_score_which_table_rows_are_filled(make_ctx: MakeCtx) -> None:
+    # Task 18 fix round 1: the table's unfilled slots are zero placeholders; `update` marks
+    # the filled prefix so the side models' feature stats skip them.
+    torch.manual_seed(0)
+    method, score = _build(make_ctx, capacity=16, num_envs=4, ic_capacity=8)
+    seen: list[RolloutStats] = []
+    original = VisitCount.observe_rollout
+
+    def spy(self: VisitCount, stats: RolloutStats) -> None:
+        seen.append(stats)
+        original(self, stats)
+
+    score.observe_rollout = spy.__get__(score)  # pyright: ignore[reportAttributeAccessIssue] # instance-level spy
+    method.update(0, _stats(8))  # nothing offered: no filled slot yet
+    _offer(method, torch.rand(4, 1), torch.zeros(4, 1))
+    # The first promotion fills slots after this update's read of the table.
+    method.update(0, _stats(8))
+    size = int(method.diagnostics()["buffer_size"])  # the table the next update reads
+    method.update(0, _stats(8))
+    first, _, third = (s.start_filled for s in seen)
+    assert first is not None and third is not None
+    assert first.tolist() == [False] * 8
+    assert 0 < size < 8  # guard: a half-filled table
+    assert third.tolist() == [i < size for i in range(8)]

@@ -11,6 +11,7 @@ from resetsweep.tasks.base import InitsExtra, Task
 from resetsweep.types import (
     InvalidStartState,
     Outcomes,
+    ResetLedger,
     StartStates,
     StepCounter,
     StepOut,
@@ -54,6 +55,11 @@ class VecEnv:
     No `.item()`/`.cpu()` on the per-step path, but `done.nonzero()` syncs the host
     once per step (it returns a variable-size result). Validating the method's start
     states adds a second sync, only on steps where some env finished.
+
+    With a `ledger` (the training env; the evaluator's has none), every reset first settles
+    the finished episodes on it, by the source they started from, then calls the method,
+    which notes the new episodes' sources, then checks each reset env was noted exactly
+    once. None of these syncs the host; the ledger raises broken invariants at `take`.
     """
 
     def __init__(
@@ -65,10 +71,15 @@ class VecEnv:
         counter: StepCounter,
         gen: torch.Generator,
         visit_every: int = VISIT_EVERY_DEFAULT,
+        ledger: ResetLedger | None = None,
     ) -> None:
         if num_envs <= 0 or visit_every <= 0:
             raise ValueError(
                 f"num_envs and visit_every must be positive, got {num_envs}, {visit_every}"
+            )
+        if ledger is not None and ledger.num_envs != num_envs:
+            raise ValueError(
+                f"the reset ledger is for {ledger.num_envs} envs, the env has {num_envs}"
             )
         if task.max_steps <= 0 or task.hold_steps <= 0:
             raise ValueError(
@@ -81,6 +92,7 @@ class VecEnv:
         self._counter = counter
         self._gen = gen
         self._visit_every = visit_every
+        self._ledger = ledger
         self.sim = BatchSim(
             task.mjcf, nworld=num_envs, device=device, frame_skip=task.frame_skip
         )
@@ -91,6 +103,9 @@ class VecEnv:
         self._success = torch.zeros(num_envs, dtype=torch.bool, device=device)
         self._reached = torch.zeros(num_envs, dtype=torch.bool, device=device)
         self._first_reward = torch.full(
+            (num_envs,), -1, dtype=torch.long, device=device
+        )
+        self._first_success = torch.full(
             (num_envs,), -1, dtype=torch.long, device=device
         )
         self._full = torch.zeros(num_envs, dtype=torch.bool, device=device)
@@ -150,7 +165,11 @@ class VecEnv:
         self._hold = torch.where(
             success_now, self._hold + 1, torch.zeros_like(self._hold)
         )
-        self._success |= self._hold >= self.task.hold_steps
+        held = self._hold >= self.task.hold_steps
+        self._first_success = torch.where(
+            held & ~self._success, self.ep_step, self._first_success
+        )
+        self._success |= held
         truncated = (self.ep_step >= self.task.max_steps) & ~terminated
         # clone: `observe` may return a view of sim state, which the reset below overwrites
         final_obs = self.task.observe(self.sim, self.extra).clone()
@@ -194,6 +213,7 @@ class VecEnv:
             ep_len=self.ep_step[env_ids],
             reached_reward=self._reached[env_ids],
             first_reward_step=self._first_reward[env_ids],
+            first_success_step=self._first_success[env_ids],
             full=self._full[env_ids],
             start_step=self._start_step[env_ids],
         )
@@ -206,7 +226,11 @@ class VecEnv:
         *,
         full: bool,
     ) -> None:
+        if self._ledger is not None and outcomes is not None:
+            self._ledger.settle(outcomes)  # before the method notes the new starts
         states, ic_ids = method.reset(env_ids, outcomes)
+        if self._ledger is not None:
+            self._ledger.close_reset(env_ids)
         if states.n != env_ids.numel() or ic_ids.shape != env_ids.shape:
             raise ValueError(
                 f"method {method.name!r} returned {states.n} states and {tuple(ic_ids.shape)} ic_ids "
@@ -230,6 +254,7 @@ class VecEnv:
         self._success[env_ids] = False
         self._reached[env_ids] = False
         self._first_reward[env_ids] = -1
+        self._first_success[env_ids] = -1
         self._full[env_ids] = full
         self._start_step[env_ids] = self._t
 

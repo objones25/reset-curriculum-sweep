@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch import Tensor
 
+from resetsweep.methods._population import PLAN_EVERY_EPISODES_DEFAULT
 from resetsweep.methods.base import MethodContext
 from resetsweep.methods.walk import Walk
 from resetsweep.types import Outcomes, RolloutStats, StartStates
@@ -23,6 +24,7 @@ def _outcomes(env_ids: Sequence[int], ic_ids: Sequence[int]) -> Outcomes:
         ep_len=torch.full((n,), 10),
         reached_reward=torch.zeros(n, dtype=torch.bool),
         first_reward_step=torch.full((n,), -1),
+        first_success_step=torch.full((n,), -1),
         full=torch.ones(n, dtype=torch.bool),
         start_step=torch.zeros(n, dtype=torch.long),
     )
@@ -44,6 +46,14 @@ def _stats(k: int, ic_ids: Tensor, ic_versions: Tensor | None) -> RolloutStats:
 def _no_cells(k: int) -> RolloutStats:
     ids = torch.full((1, 1), -1)
     return _stats(k, ids, torch.full((1, 1), -1))
+
+
+def _update(method: Walk, k: int) -> None:
+    """One `update` with a plan due: the clock is moved on by one plan interval first."""
+    ctx = method.ctx
+    steps = int(PLAN_EVERY_EPISODES_DEFAULT * ctx.task.max_steps) * ctx.num_envs
+    ctx.counter.add_train(steps)
+    method.update(1, _no_cells(k))
 
 
 def _build(
@@ -122,7 +132,7 @@ def test_walk_children_are_reached_states_and_charged(
 
     monkeypatch.setattr(ctx.rollouts, "random_walk", spy)
 
-    method.update(0, _no_cells(4))
+    _update(method, 4)
     table = method.ic_states()
 
     replaced = torch.tensor([0, 1, 3])
@@ -150,7 +160,7 @@ def test_walk_parents_are_kept_ics_only(
 
     monkeypatch.setattr(ctx.rollouts, "random_walk", spy)
 
-    method.update(0, _no_cells(4))
+    _update(method, 4)
 
     assert torch.equal(starts_seen[0].qpos, parent.qpos.expand(3, -1))
 
@@ -169,7 +179,7 @@ def test_walk_invalid_children_redrawn_then_fall_back_to_task_start(
         ctx.task, "is_valid", lambda s: torch.zeros(s.n, dtype=torch.bool)
     )
 
-    method.update(0, _no_cells(4))
+    _update(method, 4)
     table = method.ic_states()
 
     replaced = torch.tensor([0, 1, 3])
@@ -177,21 +187,6 @@ def test_walk_invalid_children_redrawn_then_fall_back_to_task_start(
     assert bool((table.qpos[replaced].abs() <= 0.1).all())
     assert bool((table.qvel[replaced].abs() <= 0.1).all())
     assert ctx.counter.extra["walk"] == 3 * 5 * 3
-
-
-def test_walk_updates_only_every_update_every_iterations(
-    make_ctx: MakeCtx, fixed_score: MakeScore
-) -> None:
-    torch.manual_seed(0)
-    method, score, ctx = _build(make_ctx, fixed_score, update_every=20)
-    score.lp = torch.tensor([0.0, 1.0, 3.0, 2.0])
-
-    for it in range(1, 20):
-        method.update(it, _no_cells(4))
-
-    assert ctx.counter.extra["walk"] == 0
-    assert score.forgotten == []
-    assert len(score.observed) == 19
 
 
 def test_walk_update_needs_ic_versions(
@@ -212,7 +207,7 @@ def test_replaced_ic_outcomes_dropped_by_version(
     _, ids = method.reset(torch.arange(16), None)
     versions = method.episode_versions()
 
-    method.update(0, _no_cells(4))
+    _update(method, 4)
     method.update(1, _stats(4, ids.unsqueeze(0), versions.unsqueeze(0)))
     method.reset(torch.tensor([0, 8, 12]), _outcomes([0, 8, 12], [0, 2, 3]))
 
@@ -229,13 +224,8 @@ def test_walk_diagnostics_report_population(
 
     diag = method.diagnostics()
 
-    # entropy of {task: 0.5, each of 4 ICs: 0.125}
-    expected = -(
-        0.5 * torch.log(torch.tensor(0.5)) + 4 * 0.125 * torch.log(torch.tensor(0.125))
-    )
     assert diag["buffer_size"] == 4.0
-    assert diag["sampling_entropy"] == pytest.approx(float(expected))
-    assert diag["never_succeeded_share"] == pytest.approx(1.0)
+    assert diag["trusted_share"] == 1.0  # FixedScore trusts every slot
 
 
 def test_walk_high_parent_power_draws_every_parent_from_the_best_kept_ic(
@@ -256,7 +246,7 @@ def test_walk_high_parent_power_draws_every_parent_from_the_best_kept_ic(
 
     monkeypatch.setattr(ctx.rollouts, "random_walk", spy)
 
-    method.update(0, _no_cells(8))
+    _update(method, 8)
 
     # rank 2 has weight 2^-50 against 1 for rank 1
     assert torch.equal(starts_seen[0].qpos, best.qpos.expand(6, -1))

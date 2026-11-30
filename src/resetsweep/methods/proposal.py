@@ -12,7 +12,11 @@ child keeps its parent's `extra`.
 Both cull only when at least two ICs are trusted and the trusted scores' relative spread
 `(max - min) / max(|median|, 1e-8)` reaches `spread_threshold` (an analogue of 2503.19037
 L298-312, which selects only when fitness spread exceeds a threshold relative to the
-median), so neither culls while every score is near zero.
+median), so neither culls while every score is near zero. Otherwise the plan is the
+population's exploratory replacement (spec 5.3, `PopulationMixin`), whose children come
+from `_explore`: `ball` proposes uniformly in the ball of radius `r_max` around the
+parent, `genetic` mutates at `sigma_max` and keeps the most novel valid candidate. Plans
+run every `plan_every_episodes` episode lengths.
 
 Selection reads measured ICs only: untrusted ICs (a score's median placeholder, not a
 measurement) are never culled, never parents and never ranked, so a child survives until
@@ -41,9 +45,10 @@ import torch
 from torch import Tensor
 
 from resetsweep.methods._population import (
+    PLAN_EVERY_EPISODES_DEFAULT,
     R_DEFAULT,
+    SPREAD_THRESHOLD_DEFAULT,
     TRIES_DEFAULT,
-    UPDATE_EVERY_DEFAULT,
     PopulationMixin,
     ProposeFn,
 )
@@ -58,11 +63,6 @@ def knn_novelty(candidates: Tensor, population: Tensor, *, k: int) -> Tensor:
         raise ValueError(f"k must be in [1, {population.shape[0]}], got {k}")
     distance = torch.cdist(candidates, population)
     return distance.topk(k, dim=1, largest=False).values.mean(dim=1)
-
-
-def _check_spread(spread_threshold: float) -> None:
-    if spread_threshold < 0:
-        raise ValueError(f"spread_threshold must be >= 0, got {spread_threshold}")
 
 
 @METHODS.register("ball")
@@ -83,8 +83,8 @@ class Ball(PopulationMixin):
         keep_top: float = 0.2,
         tries: int = TRIES_DEFAULT,
         screen_seconds: float = 0.0,
-        spread_threshold: float = 0.1,
-        update_every: int = UPDATE_EVERY_DEFAULT,
+        spread_threshold: float = SPREAD_THRESHOLD_DEFAULT,
+        plan_every_episodes: float = PLAN_EVERY_EPISODES_DEFAULT,
     ) -> None:
         if parent_power < 0 or radius_power < 0:
             raise ValueError(
@@ -94,25 +94,22 @@ class Ball(PopulationMixin):
             raise ValueError(f"need 0 < r_min <= r_max, got {r_min}, {r_max}")
         if not 0.0 < keep_top <= 1.0:
             raise ValueError(f"keep_top must be in (0, 1], got {keep_top}")
-        _check_spread(spread_threshold)
         super().__init__(
             ctx,
             R=R,
-            update_every=update_every,
+            plan_every_episodes=plan_every_episodes,
             tries=tries,
             screen_seconds=screen_seconds,
+            spread_threshold=spread_threshold,
         )
         self._parent_power = parent_power
         self._radius_power = radius_power
         self._r_min = r_min
         self._r_max = r_max
         self._keep_top = keep_top
-        self._spread_threshold = spread_threshold
 
     def _plan(self) -> tuple[Tensor, ProposeFn] | None:
-        order, lp, trusted = self._ranked()
-        if not self._spread_ok(lp, trusted, self._spread_threshold):
-            return None
+        order, _, _ = self._ranked()
         plan = self._keep_plan(
             order, keep_top=self._keep_top, parent_power=self._parent_power
         )
@@ -122,20 +119,29 @@ class Ball(PopulationMixin):
         radius = self._r_min + (self._r_max - self._r_min) * (1.0 - quality).pow(
             self._radius_power
         )
-        gen = self.ctx.gen
 
         def propose(rows: Tensor) -> StartStates:
-            centre = self._unit(parents[rows])
-            n, dim = centre.shape
-            direction = torch.randn(n, dim, generator=gen, device=centre.device)
-            direction = direction / direction.norm(dim=1, keepdim=True).clamp(min=1e-12)
-            # Uniform in the ball: radius scales as u^(1/dim).
-            u = torch.rand(n, generator=gen, device=centre.device)
-            length = radius[rows] * u.pow(1.0 / dim)
-            child = centre + direction * length.unsqueeze(1)
-            return self._from_unit(child, self._extra[parents[rows]])
+            return self._in_ball(parents[rows], radius[rows])
 
         return targets, propose
+
+    def _explore(self, parents: Tensor) -> StartStates:
+        return self._in_ball(
+            parents, torch.full_like(parents, self._r_max, dtype=torch.float32)
+        )
+
+    def _in_ball(self, parents: Tensor, radius: Tensor) -> StartStates:
+        """One child per parent, uniform in the ball of `radius` around it (unit coords)."""
+        gen = self.ctx.gen
+        centre = self._unit(parents)
+        n, dim = centre.shape
+        direction = torch.randn(n, dim, generator=gen, device=centre.device)
+        direction = direction / direction.norm(dim=1, keepdim=True).clamp(min=1e-12)
+        # Uniform in the ball: radius scales as u^(1/dim).
+        u = torch.rand(n, generator=gen, device=centre.device)
+        length = radius * u.pow(1.0 / dim)
+        child = centre + direction * length.unsqueeze(1)
+        return self._from_unit(child, self._extra[parents])
 
 
 @METHODS.register("genetic")
@@ -156,8 +162,8 @@ class Genetic(PopulationMixin):
         novelty_k: int = 5,
         tries: int = TRIES_DEFAULT,
         screen_seconds: float = 0.0,
-        spread_threshold: float = 0.1,
-        update_every: int = UPDATE_EVERY_DEFAULT,
+        spread_threshold: float = SPREAD_THRESHOLD_DEFAULT,
+        plan_every_episodes: float = PLAN_EVERY_EPISODES_DEFAULT,
     ) -> None:
         if not 0.0 < p <= 0.5:
             raise ValueError(f"p must be in (0, 0.5], got {p}")
@@ -169,25 +175,22 @@ class Genetic(PopulationMixin):
             raise ValueError(
                 f"n_candidates and novelty_k must be at least 1, got {n_candidates}, {novelty_k}"
             )
-        _check_spread(spread_threshold)
         super().__init__(
             ctx,
             R=R,
-            update_every=update_every,
+            plan_every_episodes=plan_every_episodes,
             tries=tries,
             screen_seconds=screen_seconds,
+            spread_threshold=spread_threshold,
         )
         self._p = p
         self._sigma_min = sigma_min
         self._sigma_max = sigma_max
         self._n_candidates = n_candidates
         self._novelty_k = min(novelty_k, self._k)
-        self._spread_threshold = spread_threshold
 
     def _plan(self) -> tuple[Tensor, ProposeFn] | None:
-        order, lp, trusted = self._ranked()
-        if not self._spread_ok(lp, trusted, self._spread_threshold):
-            return None
+        order, _, _ = self._ranked()
         n = order.numel()  # trusted slots only (see `_ranked`)
         m = min(math.ceil(self._p * n), n // 2)
         if m == 0:
@@ -207,6 +210,12 @@ class Genetic(PopulationMixin):
             return self._mutate(parents[rows], sigma[rows], novel[rows], population)
 
         return targets, propose
+
+    def _explore(self, parents: Tensor) -> StartStates:
+        n = parents.numel()
+        sigma = torch.full((n,), self._sigma_max, device=parents.device)
+        novel = torch.ones(n, dtype=torch.bool, device=parents.device)
+        return self._mutate(parents, sigma, novel, self._features(self.ic_states()))
 
     def _features(self, states: StartStates) -> Tensor:
         return self.ctx.task.state_features(states.qpos, states.qvel, states.extra)

@@ -6,7 +6,7 @@ import torch
 from torch import Tensor
 
 from resetsweep.methods.base import METHODS, MethodBase, MethodContext, to_device
-from resetsweep.types import Outcomes, StartStates
+from resetsweep.types import Outcomes, ResetLedger, StartStates
 
 _SOURCES = ("canonical", "random")
 
@@ -41,6 +41,7 @@ class Point(MethodBase):
     ) -> tuple[StartStates, Tensor]:
         del outcomes
         n = env_ids.numel()
+        self.ctx.resets.note(env_ids, ResetLedger.POOL)  # the one fixed IC is its pool
         rows = torch.zeros(n, dtype=torch.long, device=self.ctx.device)
         return self._start.index(rows), torch.zeros(
             n, dtype=torch.long, device=self.ctx.device

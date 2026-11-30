@@ -61,13 +61,14 @@ def test_full_rung0_projection_counts_rung0_exactly() -> None:
 
     ladder = project_ladder(rung0, eta=3)
 
-    assert ladder.totals()[0] == len(rung0) == 704
-    # Rung 1, per sparse group: 2 anchors + quota ceil(62/3) = 21 winners + 2 p_task variants
-    # for each of the 57 non-visited contenders, each a winner with 21/62. Task variants:
-    # maze[lanes=5] gets 62 * 21/62 = 21 walk-ins and 2 anchors (present with P), each of the two
-    # maze_trap variants the same. P = 1 - (41/62)^62.
-    p_any = 1 - (41 / 62) ** 62
-    expected = 11 * (2 + 21 + 57 * 2 * 21 / 62) + 3 * (21 + 2 * p_any)
+    assert ladder.totals()[0] == len(rung0) == 715  # 65 per task x 11; see test_arms
+    # Rung 1, per sparse group: 65 arms - 2 anchors = 63 contenders. 2 anchors + quota
+    # ceil(63/3) = 21 winners + 2 p_task variants for each of the 63 - 5 visited = 58
+    # non-visited contenders, each a winner with 21/63. Task variants: maze[lanes=5] gets
+    # 63 * 21/63 = 21 walk-ins and 2 anchors (present with P), each of the two maze_trap
+    # variants the same. P = 1 - (1 - 21/63)^63 = 1 - (42/63)^63.
+    p_any = 1 - (42 / 63) ** 63
+    expected = 11 * (2 + 21 + 58 * 2 * 21 / 63) + 3 * (21 + 2 * p_any)
     assert ladder.totals()[1] == pytest.approx(expected)
     assert all(t > 0 for t in ladder.totals())
 
@@ -81,3 +82,15 @@ def test_rejects_bad_eta_and_empty_arms() -> None:
         project_ladder(ACRO_TRIO, eta=1)
     with pytest.raises(ValueError, match="empty"):
         project_ladder([], eta=3)
+
+
+def test_only_admitted_task_variants_are_projected() -> None:
+    # walk is maze's only contender: it wins (ceil(1/3) = 1 of 1). Rung 1 then holds the trio,
+    # walk's two p_task variants and, if admitted, maze[lanes=5] with walk and its two anchors.
+    every = project_ladder(MAZE_TRIO, eta=3)
+    none = project_ladder(MAZE_TRIO, eta=3, variants=())
+    lanes = project_ladder(MAZE_TRIO, eta=3, variants=[("maze", (("lanes", 5),))])
+
+    assert every.totals()[:2] == pytest.approx((3.0, 8.0))
+    assert lanes.totals()[:2] == pytest.approx((3.0, 8.0))
+    assert none.totals()[:2] == pytest.approx((3.0, 5.0))

@@ -14,7 +14,7 @@ useful numbers exist first if the $10 cap (`CALIBRATION_CAP_USD`) stops it early
    iteration, which compiles kernels, is dropped). A batch with any failed job (e.g. OOM at
    4 x 8192) is unusable. (base N, 1 worker) runs for every family before the rest of the grid.
 3. probes: the known performance risks, measured and recorded (`PROBES`): the arm task's CPU
-   contact `is_valid` on every visited offer and reset (`visited` and `buffer_scored` on
+   contact `is_valid` on visited draws and promotions (`visited` and `buffer_scored` on
    arm_sparse), `buffer_scored._probs` syncing the host each reset, and the population
    methods' per-update IC churn and `walk` waiting for 2 trusted ICs (pendulum_sparse). Each
    records steps/s and the last value of every `method/`, `method_update/` and `ic/` metric.
@@ -46,7 +46,12 @@ method's measured slowdown against uniform, else `UNPROBED_FACTOR` (3); uniform 
 aggregate steps/s is within 10% of that family's best at that worker count (smaller N means
 more PPO updates per env step); the worker count minimises the rung-0 pod time
 ``sum_f arms_f / steps_per_s_f``. Families without measurements (e.g. `claw`, or after the cap)
-get a conservative fallback: the slowest measured steps/s and the largest overhead.
+get a conservative fallback: the slowest measured steps/s and the largest overhead. With
+`fixed` (a full sweep passes the learnability gate's admitted families, ruling D2-A) those
+families run at the given env count and lr. One the pilot measured (`calibrated`) takes only
+the throughput at that env count, the worker count and the overhead from this calibration
+(`UnmeasuredSettingsError` when no worker count has a measurement at every such env count);
+one the pilot planned on the fallback gets the fallback's steps/s and overhead.
 """
 
 import json
@@ -626,27 +631,101 @@ def _overhead(record: CalibrationRecord, family: str) -> float | None:
     return statistics.median(vals) if vals else None
 
 
+class UnmeasuredSettingsError(CalibrationError):
+    """Calibration has no throughput measurement at the env counts a caller fixed."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class FixedFamily:
+    """What a family must run at (ruling D2-A: the learnability gate's), and whether the
+    pilot that chose it had measured the family (`calibrated`) or planned it on the fallback."""
+
+    num_envs: int
+    lr: float
+    calibrated: bool
+
+
+def _fixed_pick(
+    grid: Mapping[tuple[int, int], float | None], n_envs: int, n: int
+) -> tuple[int, float] | None:
+    sps = grid.get((n_envs, n))
+    return None if sps is None else (n_envs, sps)
+
+
 def choose_plan(
     record: CalibrationRecord,
     *,
     arms_per_family: Mapping[str, int],
     settings: CalibrationSettings,
+    fixed: Mapping[str, FixedFamily] | None = None,
 ) -> Plan:
-    """The sweep plan from calibration; see the module docstring."""
-    grids = {f: record.throughput(f) for f in arms_per_family}
-    measured = [f for f, g in grids.items() if any(v is not None for v in g.values())]
-    if not measured:
+    """The sweep plan from calibration; see the module docstring. `fixed` maps a family to the
+    env count and lr it must run at (ruling D2-A: the learnability gate's).
+    - A `calibrated` fixed family takes only its throughput at that env count, the worker
+      count and its overhead from this calibration; `UnmeasuredSettingsError` when no worker
+      count has a throughput measurement at every such family's env count.
+    - An uncalibrated one (the pilot planned it on the fallback) is planned as the fallback
+      is, whatever this calibration measured for it: the slowest chosen steps/s and the
+      largest overhead, at its fixed env count and lr (fix round 2 of task 11)."""
+    fixed = {} if fixed is None else dict(fixed)
+    on_fallback = {f: v for f, v in fixed.items() if not v.calibrated}
+    measured_fixed = {f: v for f, v in fixed.items() if v.calibrated}
+    # In arms_per_family's order, then the other fixed families: the fallback lr below takes
+    # the first of equally common lrs, so the order must not change for fixed=None.
+    order = [
+        f
+        for f in [*arms_per_family, *(f for f in fixed if f not in arms_per_family)]
+        if f not in on_fallback
+    ]
+    grids = {f: record.throughput(f) for f in order}
+    weights = {f: arms_per_family.get(f, 1) for f in grids}
+    measured = [
+        f
+        for f, g in grids.items()
+        if f not in fixed and any(v is not None for v in g.values())
+    ]
+    if not measured and not measured_fixed:
         raise CalibrationError(
             "no usable steps/s measurement for any family; raise the calibration cap or check "
             "the calibration jobs' errors in calibration.json"
         )
+    if measured_fixed and not any(
+        all(_fixed_pick(grids[f], v.num_envs, n) for f, v in measured_fixed.items())
+        for n in settings.workers_grid
+    ):
+        missing = {
+            f: [
+                n
+                for n in sorted(settings.workers_grid)
+                if grids[f].get((v.num_envs, n)) is None
+            ]
+            for f, v in sorted(measured_fixed.items())
+        }
+        raise UnmeasuredSettingsError(
+            "no worker count has a throughput measurement at the gate's env count for every "
+            "family the pilot measured: "
+            + "; ".join(
+                f"{f} num_envs {fixed[f].num_envs}: no throughput measurement at "
+                f"n_workers {ns}"
+                for f, ns in missing.items()
+                if ns
+            )
+            + ". Check those throughput batches' errors in calibration.json, raise the "
+            "calibration cap, or rerun the pilot at env counts this pod can run"
+        )
     best: tuple[float, int, dict[str, tuple[int, float]]] | None = None
     for n in sorted(settings.workers_grid):
-        picks = {f: _pick_envs(grids[f], n) for f in measured}
+        picks = {
+            f: _fixed_pick(grids[f], measured_fixed[f].num_envs, n)
+            if f in measured_fixed
+            else _pick_envs(grids[f], n)
+            for f in grids
+            if f in measured_fixed or f in measured
+        }
         if any(p is None for p in picks.values()):
             continue
         chosen = {f: p for f, p in picks.items() if p is not None}
-        cost = sum(arms_per_family[f] / sps for f, (_, sps) in chosen.items())
+        cost = sum(weights[f] / sps for f, (_, sps) in chosen.items())
         if best is None or cost < best[0]:
             best = (cost, n, chosen)
     if best is None:
@@ -655,12 +734,12 @@ def choose_plan(
             f"measured family {measured}"
         )
     _, n_workers, chosen = best
-    overheads = [o for f in measured if (o := _overhead(record, f)) is not None]
+    overheads = [o for f in chosen if (o := _overhead(record, f)) is not None]
     max_overhead = max(overheads, default=0.0)
     families: dict[str, FamilyPlan] = {}
     lrs: list[float] = []
     for f, (n_envs, sps) in chosen.items():
-        lr = chosen_lr(record, f) or START_CONFIG.lr
+        lr = fixed[f].lr if f in fixed else chosen_lr(record, f) or START_CONFIG.lr
         lrs.append(lr)
         overhead = _overhead(record, f)
         families[f] = FamilyPlan(
@@ -674,15 +753,26 @@ def choose_plan(
         )
     base = settings.base_num_envs
     fallback_lr = Counter(lrs).most_common(1)[0][0]
+    fallback_sps = min(p.steps_per_s for p in families.values())
     fallback = FamilyPlan(
         family="fallback",
         ppo=ppo_for(fallback_lr, base, settings.rollout_len),
         num_envs=base,
         rollout_len=settings.rollout_len,
-        steps_per_s=min(p.steps_per_s for p in families.values()),
+        steps_per_s=fallback_sps,
         overhead_s=max_overhead,
         calibrated=False,
     )
+    for f, v in on_fallback.items():
+        families[f] = FamilyPlan(
+            family=f,
+            ppo=ppo_for(v.lr, v.num_envs, settings.rollout_len),
+            num_envs=v.num_envs,
+            rollout_len=settings.rollout_len,
+            steps_per_s=fallback_sps,
+            overhead_s=max_overhead,
+            calibrated=False,
+        )
     for f in arms_per_family:
         if f not in families:
             _log.warning(

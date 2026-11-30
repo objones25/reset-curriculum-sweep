@@ -2,7 +2,12 @@
 can be killed (Review Focus 1).
 
 Design: each of the `n_workers` slots holds one worker process
-(`multiprocessing.get_context("spawn")`; CUDA cannot fork) with a duplex `Pipe`. The worker
+(`multiprocessing.get_context("spawn")`; CUDA cannot fork) with a duplex `Pipe`. A CPU pool may
+pass `start_method="forkserver"` instead: a server process imports this module once and forks
+each worker from it, so a worker starts in a fraction of a second instead of re-importing
+torch, mujoco_warp and wandb (~1.5 s). The tests use it; the sweep keeps `spawn`. A forked
+worker inherits the server's environment from when the server started (the first forkserver
+pool in the process), not the pool's at spawn time. The worker
 imports torch, warp, mujoco_warp and wandb and initialises Warp once (`_warm_up`), sends
 ("ready",), then loops: receive ("job", runner, spec), run it, send the result, reset
 process-global state (`_between_jobs`), wait for the next. The constructor returns only once
@@ -19,18 +24,22 @@ worker (tested on CPU). After each job the worker runs `gc.collect()`, empties t
 and checks that no W&B sink is still open; a leaked one ends the worker, which is respawned.
 
 Outcomes, all of which end as exactly one `RunResult` from `poll` (except `kill`):
-- the runner returns: its result, checked to belong to the submitted spec;
-- the runner raises: ``RunResult(status="failed", error=repr(exc))``. On CPU the worker
-  stays up for the next job. On CUDA (`recycle_on_error`, default: the device is CUDA) the
-  worker is replaced, since the exception may have left a sticky error in its CUDA context;
-- the worker dies without a result (signal, OOM kill, segfault, `os._exit`): failed, with the
-  exit code and signal name; the slot gets a new worker;
+- the runner returns: its result, checked to belong to the submitted spec. A result for
+  another (arm_id, seed) is a bug in the runner, not an outcome of the run: `poll` raises
+  `WrongResultError`, naming both pairs;
+- the runner raises: ``RunResult(status="failed", error=repr(exc))`` of kind `training`, or
+  of kind `non_finite` for a `NonFiniteError`, whose error is ``str(exc)`` (the guard's
+  diagnosis). On CPU the worker stays up for the next job. On CUDA (`recycle_on_error`,
+  default: the device is CUDA) the worker is replaced, since the exception may have left a
+  sticky error in its CUDA context;
+- the worker dies without a result (signal, OOM kill, segfault, `os._exit`): failed
+  (`worker_died`), with the exit code and signal name; the slot gets a new worker;
 - the job passes its `timeout_s` (the absolute ceiling, from submit): the worker is killed,
-  failed "timed out ...", and the slot gets a new worker;
+  failed "timed out ..." (`timeout`), and the slot gets a new worker;
 - hang guard (final-review I5): with `heartbeat` and `hang_s`, the job is also killed, failed
-  "no progress for ...", once the heartbeat file's mtime has not changed for `hang_s` of the
-  pool's clock (the pool notes the time it sees each new mtime, so file and pool clocks are
-  never compared; a missing file counts as no progress since submit). `train_job` touches
+  "no progress for ..." (`hang`), once the heartbeat file's mtime has not changed for
+  `hang_s` of the pool's clock (the pool notes the time it sees each new mtime, so file and
+  pool clocks are never compared; a missing file counts as no progress since submit). `train_job` touches
   the file on every metrics log (`HeartbeatSink`), once per PPO iteration and at each eval;
 - `kill(job)`: the worker is killed, the slot gets a new worker, and no result is produced;
   the caller decides what to report (the sweep loop reports a failed result for a job whose
@@ -69,10 +78,11 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from multiprocessing.connection import Connection, wait
+from multiprocessing.context import ForkServerContext, SpawnContext
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 from types import TracebackType
-from typing import Final, Protocol, Self
+from typing import Final, Literal, Protocol, Self, get_args
 
 import torch
 import wandb
@@ -87,10 +97,12 @@ from resetsweep.metrics import (
 )
 from resetsweep.sweep.scheduler import Job
 from resetsweep.train import RunResult, RunSpec, run
+from resetsweep.types import FailureKind, NonFiniteError
 
 _log = logging.getLogger(__name__)
 
 Runner = Callable[[RunSpec], RunResult]
+StartMethod = Literal["spawn", "forkserver"]
 _JOIN_S: Final = 10.0
 # A worker's imports + Warp init take about a minute on the pod.
 _STARTUP_S: Final = 600.0
@@ -164,23 +176,35 @@ class HeartbeatSink:
         self._inner.close()
 
 
-def failed_result(spec: RunSpec, error: str, *, wall_s: float) -> RunResult:
-    """A failed RunResult for `spec`: NaN scores, no reward reached, no steps recorded."""
+def failed_result(
+    spec: RunSpec, error: str, *, kind: FailureKind, wall_s: float
+) -> RunResult:
+    """A failed RunResult of `kind` for `spec`: NaN scores and pool success share, no success
+    reached, no steps (env or optimizer), no training fingerprint. `wall_s` is the elapsed time; the train/eval split
+    is unknown (NaN)."""
     if not error:
         raise ValueError("error text must not be empty")
     return RunResult(
         arm_id=spec.arm_id(),
         seed=spec.seed,
         status="failed",
+        failure_kind=kind,
         error=error[:_ERROR_MAX_CHARS],
         auc=math.nan,
         final_success=math.nan,
-        reached_reward=False,
-        steps_to_first_reward=None,
-        ever_succeeded_share=math.nan,
+        reached_success=False,
+        steps_to_first_success=None,
+        success_at_start=math.nan,
+        best_success=math.nan,
+        pool_success_share=math.nan,
         env_steps_train=0,
         env_steps_extra={},
         wall_s=wall_s,
+        train_wall_s=math.nan,
+        eval_wall_s=math.nan,
+        train_fingerprint="",
+        optimizer_steps=0,
+        optimizer_steps_planned=0,
     )
 
 
@@ -230,7 +254,8 @@ def _between_jobs() -> None:
 
 def _worker_main(conn: Connection, warm_up: Callable[[], None]) -> None:
     """Worker process body: warm up, send ("ready",), then for each ("job", runner, spec)
-    send ("ok", result) or ("err", repr(exc)), until ("exit",) or the pool's end closes."""
+    send ("ok", result) or ("err", text, kind) (`_raised`), until ("exit",) or the pool's end
+    closes."""
     os.setsid()  # lead a new process group, so the pool can kill everything the worker starts
     warm_up()
     conn.send(("ready",))
@@ -245,14 +270,38 @@ def _worker_main(conn: Connection, warm_up: Callable[[], None]) -> None:
             return
         _, runner, spec = message
         try:
-            reply: tuple[str, object] = ("ok", runner(spec))
+            reply: tuple[object, ...] = ("ok", runner(spec))
         except Exception as e:
             logging.getLogger(__name__).exception(
                 "job %s seed %d failed", spec.arm_id(), spec.seed
             )
-            reply = ("err", repr(e))
+            reply = ("err", *_raised(e))
         conn.send(reply)
         _between_jobs()
+
+
+_RAISED_KINDS: Final[tuple[FailureKind, ...]] = ("training", "non_finite")
+
+
+class WrongResultError(RuntimeError):
+    """The runner returned a result for another (arm_id, seed) than the job it was given."""
+
+
+def _raised(exc: Exception) -> tuple[str, FailureKind]:
+    """The error text and failure kind of an exception the runner raised."""
+    if isinstance(exc, NonFiniteError):
+        return str(exc), "non_finite"
+    return repr(exc), "training"
+
+
+def _raised_failure(payload: tuple[object, ...]) -> tuple[str, FailureKind]:
+    """The (text, kind) of an ("err", ...) message; any other shape is a protocol bug."""
+    if len(payload) != 2:
+        raise AssertionError(f"worker sent a malformed err payload {payload!r}")
+    text, sent = payload
+    if not isinstance(text, str) or sent not in _RAISED_KINDS:
+        raise AssertionError(f"worker sent a malformed err payload {payload!r}")
+    return text, sent
 
 
 def _exit_text(exitcode: int | None) -> str:
@@ -309,9 +358,10 @@ class _Running:
 
 
 class WorkerPool:
-    """`n_workers` concurrent jobs on `device`, on long-lived spawned workers (see the module
-    docstring). The constructor returns once every worker is warm. Use as a context manager
-    or call `close()`: it kills whatever still runs and ends the workers."""
+    """`n_workers` concurrent jobs on `device`, on long-lived workers started by `start_method`
+    (spawn by default; see the module docstring). The constructor returns once every worker
+    is warm. Use as a context manager or call `close()`: it kills whatever still runs and
+    ends the workers."""
 
     def __init__(
         self,
@@ -322,9 +372,20 @@ class WorkerPool:
         clock: Callable[[], float] = time.monotonic,
         warm_up: Callable[[], None] = _warm_up,
         recycle_on_error: bool | None = None,
+        start_method: StartMethod = "spawn",
     ) -> None:
         if n_workers < 1:
             raise ValueError(f"n_workers must be >= 1, got {n_workers}")
+        if start_method not in get_args(StartMethod):
+            raise ValueError(
+                f"start_method must be one of {get_args(StartMethod)}, got {start_method!r}"
+            )
+        if start_method == "forkserver" and device != "cpu":
+            # Forking from a server keeps CUDA safe only while the server never touched CUDA;
+            # the sweep's CUDA pools stay on spawn rather than rely on that.
+            raise ValueError(
+                f"start_method='forkserver' is for cpu pools, got {device!r}"
+            )
         self._n = n_workers
         self._device = device
         self._runner = runner
@@ -336,7 +397,13 @@ class WorkerPool:
         self._recycle_on_error = (
             device.startswith("cuda") if recycle_on_error is None else recycle_on_error
         )
-        self._ctx = multiprocessing.get_context("spawn")
+        self._ctx: SpawnContext | ForkServerContext
+        if start_method == "forkserver":
+            self._ctx = multiprocessing.get_context("forkserver")
+            # Takes effect when the process's forkserver starts (its first forkserver pool).
+            self._ctx.set_forkserver_preload([__name__])
+        else:
+            self._ctx = multiprocessing.get_context("spawn")
         # Keyed by (arm_id, seed), which identifies a run: two calibration jobs can be equal
         # `Job`s that differ only in their spec's PPO config.
         self._running: dict[tuple[str, int], _Running] = {}
@@ -612,7 +679,10 @@ class WorkerPool:
         )
         self._on_death(r.slot, "busy")
         return failed_result(
-            r.spec, f"worker died without a result: {reason}", wall_s=elapsed
+            r.spec,
+            f"worker died without a result: {reason}",
+            kind="worker_died",
+            wall_s=elapsed,
         )
 
     def _collect(self, r: _Running) -> RunResult | None:
@@ -638,7 +708,7 @@ class WorkerPool:
                     r.spec.seed,
                 )
                 self._replace(r.slot)
-            return self._checked(r, kind, payload[0] if payload else None, elapsed)
+            return self._checked(r, kind, tuple(payload), elapsed)
         if exited:
             return self._died(r, elapsed, None)
         if elapsed >= r.timeout_s:
@@ -652,6 +722,7 @@ class WorkerPool:
             return failed_result(
                 r.spec,
                 f"timed out after {r.timeout_s} s; worker killed",
+                kind="timeout",
                 wall_s=elapsed,
             )
         if r.hang_s is not None:
@@ -669,27 +740,42 @@ class WorkerPool:
                 return failed_result(
                     r.spec,
                     f"no progress for {r.hang_s:g} s (heartbeat {r.heartbeat}); worker killed",
+                    kind="hang",
                     wall_s=elapsed,
                 )
         return None
 
     def _checked(
-        self, r: _Running, kind: object, payload: object, elapsed: float
+        self, r: _Running, kind: object, payload: tuple[object, ...], elapsed: float
     ) -> RunResult:
         if kind == "err":
-            return failed_result(r.spec, str(payload), wall_s=elapsed)
-        if kind != "ok" or not isinstance(payload, RunResult):
-            return failed_result(
-                r.spec, f"worker sent an unknown message {kind!r}", wall_s=elapsed
+            text, failure = _raised_failure(payload)
+            return failed_result(r.spec, text, kind=failure, wall_s=elapsed)
+        result = payload[0] if len(payload) == 1 else None
+        if kind != "ok" or not isinstance(result, RunResult):
+            # The worker broke the pipe protocol: a worker fault, not the run's.
+            sent = (
+                type(result).__name__ if len(payload) == 1 else f"{len(payload)} items"
             )
-        if (payload.arm_id, payload.seed) != (r.arm_id, r.spec.seed):
+            _log.warning(
+                "job %s seed %d: worker sent an unknown message %r (%s); recorded as worker_died",
+                r.arm_id,
+                r.spec.seed,
+                kind,
+                sent,
+            )
             return failed_result(
                 r.spec,
-                f"runner returned a result for arm_id {payload.arm_id} seed {payload.seed}, "
-                f"expected {r.arm_id} seed {r.spec.seed}",
+                f"worker sent an unknown message {kind!r} ({sent})",
+                kind="worker_died",
                 wall_s=elapsed,
             )
-        return payload
+        got, expected = (result.arm_id, result.seed), (r.arm_id, r.spec.seed)
+        if got != expected:
+            raise WrongResultError(
+                f"runner returned a result for (arm_id, seed) {got!r}, expected {expected!r}"
+            )
+        return result
 
     def _stop(self, slot: _Slot, *, expect_exit: bool) -> None:
         """Make sure `slot`'s worker and its process group are gone and its pipe is closed
@@ -734,7 +820,9 @@ __all__ = [
     "PoolFactory",
     "Runner",
     "RunnerConfig",
+    "StartMethod",
     "WorkerPool",
+    "WrongResultError",
     "default_pool_factory",
     "failed_result",
     "heartbeat_path",

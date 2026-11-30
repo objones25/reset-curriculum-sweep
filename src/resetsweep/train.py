@@ -10,7 +10,8 @@ Loop, per iteration (spec sections 5.5, 5.6 and 6):
    and call `method.update`. Methods with scores drive them themselves; this loop never
    calls `score.record` or `score.observe_rollout`.
 4. `norm.update(raw obs)` once, then `ppo_update`.
-5. Log, and evaluate when `eval_every_steps` more steps have passed.
+5. Log, and evaluate when `eval_every_steps` more steps have passed. The logged row's
+   `FINGERPRINT_KEYS` values feed the run's training fingerprint (spec 5.8), as logged.
 
 The run stops once `counter.total >= step_budget`. The counter includes the extra steps
 methods spend on walks, screens and scouting (anti-goal 2), so an arm that walks trains on
@@ -18,7 +19,10 @@ fewer env steps. The last iteration may overshoot the budget by at most one iter
 the counter's hard cap (`_hard_budget`) only catches a runaway method.
 
 Host syncs: none per step beyond `VecEnv`'s accepted `done.nonzero()`; per-step metrics are
-accumulated in device tensors and read with `.item()`/`float()` once per iteration.
+accumulated in device tensors and read with `.item()`/`float()` once per iteration. The NaN
+guard (spec section 7) adds two reads per iteration (one after the rollout, one after the
+update) and one per optimizer step (the gradient norm); its loss check shares `ppo_update`'s
+per-minibatch KL read.
 """
 
 import dataclasses
@@ -30,11 +34,12 @@ import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Final, Literal, Protocol, get_args
 
 import torch
 from torch import Tensor
 
+from resetsweep.fingerprint import Fingerprint, is_fingerprint
 from resetsweep.methods import METHODS
 from resetsweep.methods._population import R_DEFAULT, population_size
 from resetsweep.methods._slots import IC_CAPACITY_DEFAULT
@@ -51,7 +56,15 @@ from resetsweep.sim.batch import BatchSim
 from resetsweep.sim.env import VecEnv
 from resetsweep.sim.rollouts import Rollouts
 from resetsweep.tasks.base import TASKS, Task, reward_max
-from resetsweep.types import Outcomes, RolloutStats, StartStates, StepCounter
+from resetsweep.types import (
+    FailureKind,
+    NonFiniteError,
+    Outcomes,
+    ResetLedger,
+    RolloutStats,
+    StartStates,
+    StepCounter,
+)
 
 TASKS.load("resetsweep.tasks")
 
@@ -138,26 +151,93 @@ def _plain(value: object, path: str) -> object:
     )
 
 
+_FAILURE_KINDS: Final = get_args(FailureKind)
+
+
 @dataclass(frozen=True)
 class RunResult:
-    """Outcome of one run. `ever_succeeded_share` is `1 - never_succeeded_share` from the
-    method's last diagnostics, and NaN for methods without per-IC outcomes (uniform, point,
-    visited): ranking code must treat NaN as "not applicable", not as 0. `reached_reward` and
-    `steps_to_first_reward` come from eval (task-start states): the env-step count at the first
-    eval in which any eval episode had a reward > 0 (final-review I4)."""
+    """Outcome of one run (run result v7; spec sections 4.5, 5.8, 6 and 7).
+
+    - `failure_kind` is None exactly when `status == "ok"`; a failed result names its kind.
+    - `train_fingerprint` (v4, task 8): the hash of the run's per-iteration training series
+      (`resetsweep.fingerprint`), 16 hex characters for an ok run and "" for a failed one, which
+      has no complete series.
+    - `reached_success` / `steps_to_first_success`: the first eval after step 0 (task-start
+      states) whose success is above 0, and `counter.total` at it. The step-0 eval runs before
+      any training, so a method whose starts already succeed cannot count it.
+    - `success_at_start` is the step-0 eval's success; `best_success` the highest later one.
+      These are reported (the learnability gate reads them), never ranked on.
+    - `pool_success_share` (v5, task 13): the success share of the run's full episodes that
+      started from the method's pool (`ResetLedger`), in [0, 1]; NaN for a run with no full
+      pool episode (plain PPO, a pool that never filled) and for a failed run.
+    - `train_wall_s` / `eval_wall_s` (v6, task 21): seconds in training iterations (rollout to PPO
+      update) and in evals, the step-0 eval included. `wall_s` is everything since the start of
+      `run`, so with a real clock it is a little more than the two together (the build and the
+      logging belong to neither). NaN in a failed result: the pool that builds it sees only the
+      elapsed time, not how a killed worker split it.
+    - `optimizer_steps` / `optimizer_steps_planned` (v7, task 23; spec section 7, defect 18): the
+      PPO optimizer steps the run took (the sum of `ppo/n_minibatches`) and the steps its
+      updates planned (`epochs * N*T // minibatch_size` per update); fewer were taken when the
+      KL stop fired. 0 and 0 in a failed result, whose pool does not see the counts.
+    """
 
     arm_id: str
     seed: int
     status: Literal["ok", "failed"]
+    failure_kind: FailureKind | None
     error: str | None
     auc: float
     final_success: float
-    reached_reward: bool
-    steps_to_first_reward: int | None
-    ever_succeeded_share: float
+    reached_success: bool
+    steps_to_first_success: int | None
+    success_at_start: float
+    best_success: float
+    pool_success_share: float
     env_steps_train: int
     env_steps_extra: dict[str, int]
     wall_s: float
+    train_wall_s: float
+    eval_wall_s: float
+    train_fingerprint: str
+    optimizer_steps: int
+    optimizer_steps_planned: int
+
+    def __post_init__(self) -> None:
+        if self.failure_kind is not None and self.failure_kind not in _FAILURE_KINDS:
+            raise ValueError(
+                f"failure_kind {self.failure_kind!r} is not one of {_FAILURE_KINDS}"
+            )
+        if (self.status == "ok") != (self.failure_kind is None):
+            raise ValueError(
+                f"status {self.status!r} with failure_kind {self.failure_kind!r}: an ok "
+                "result has no failure kind and a failed one must name it"
+            )
+        if self.status == "ok" and not is_fingerprint(self.train_fingerprint):
+            raise ValueError(
+                f"an ok result needs a train_fingerprint of 16 lowercase hex characters, got "
+                f"{self.train_fingerprint!r}"
+            )
+        if self.status != "ok" and self.train_fingerprint != "":
+            raise ValueError(
+                f"a failed result has no train_fingerprint, got {self.train_fingerprint!r}"
+            )
+        share = self.pool_success_share
+        if not math.isnan(share) and not 0.0 <= share <= 1.0:
+            raise ValueError(
+                f"pool_success_share must be in [0, 1] or NaN, got {share}"
+            )
+        if not 0 <= self.optimizer_steps <= self.optimizer_steps_planned:
+            raise ValueError(
+                f"optimizer_steps {self.optimizer_steps} of {self.optimizer_steps_planned} "
+                "planned: need 0 <= taken <= planned"
+            )
+        if self.status == "ok" and self.optimizer_steps_planned == 0:
+            raise ValueError("an ok result has planned optimizer steps, got 0")
+        if self.reached_success != (self.steps_to_first_success is not None):
+            raise ValueError(
+                f"reached_success {self.reached_success} with steps_to_first_success "
+                f"{self.steps_to_first_success}: a step is given exactly when success was reached"
+            )
 
 
 # --- score capacity --------------------------------------------------------------------------
@@ -229,7 +309,7 @@ class Rollout:
     outcomes: list[Outcomes]
     next_obs: Tensor
     # () long: counter total at the first reward > 0 in any training (curriculum) episode, or
-    # -1. Logged per iteration only; RunResult uses the eval-based step instead (I4).
+    # -1. Logged per iteration only; RunResult uses the eval-based first success instead (spec section 6).
     first_reward_step: Tensor
 
 
@@ -501,6 +581,7 @@ class _Parts:
     norm: RunningNorm
     opt: torch.optim.Optimizer
     evaluator: Evaluator
+    resets: ResetLedger
 
 
 # Score seeds are derived apart from spec.seed, which already seeds the env/method generator
@@ -591,6 +672,8 @@ def _build(spec: RunSpec) -> _Parts:
     score = build_score(spec, task)
     gen = torch.Generator(device=d).manual_seed(spec.seed)
     counter = StepCounter(budget=_hard_budget(spec))
+    # The training env's ledger only; the evaluator plays fixed starts and has none.
+    ledger = ResetLedger(spec.num_envs, d)
     ctx = MethodContext(
         task=task,
         num_envs=spec.num_envs,
@@ -600,9 +683,17 @@ def _build(spec: RunSpec) -> _Parts:
         rollouts=Rollouts(task, device=d, counter=counter, gen=gen),
         counter=counter,
         p_task=p_task,
+        resets=ledger,
     )
     method: Method = METHODS.construct(spec.method, ctx, **method_kw)  # pyright: ignore[reportAssignmentType] # registry returns object
-    env = VecEnv(task, num_envs=spec.num_envs, device=d, counter=counter, gen=gen)
+    env = VecEnv(
+        task,
+        num_envs=spec.num_envs,
+        device=d,
+        counter=counter,
+        gen=gen,
+        ledger=ledger,
+    )
     env.bind(method)
     model = ActorCritic(task.obs_dim, task.act_dim).to(d)
     norm = RunningNorm((task.obs_dim,)).to(d)
@@ -613,7 +704,9 @@ def _build(spec: RunSpec) -> _Parts:
         device=d,
         seed=spec.eval_seed,
     )
-    return _Parts(task, counter, env, method, score, model, norm, opt, evaluator)
+    return _Parts(
+        task, counter, env, method, score, model, norm, opt, evaluator, ledger
+    )
 
 
 def _active_score(parts: _Parts) -> object | None:
@@ -687,9 +780,12 @@ def _iteration_metrics(
     first = int(roll.first_reward_step)
     data["first_reward_step"] = float(first) if first >= 0 else float("nan")
     data.update({f"ppo/{k}": v for k, v in ppo_stats.items()})
+    # spec section 6: resets by source and full episodes by start source, this iteration's
+    # window (the ledger's one host sync per iteration). Not in the fingerprint (task 8).
+    data.update(parts.resets.take())
+    # spec section 6: no `ic/sampling_entropy` or `ic/never_succeeded_share` any more; the
+    # draw's concentration and trust arrive as `method/*` diagnostics.
     diag = parts.method.diagnostics()
-    data["ic/never_succeeded_share"] = diag.pop("never_succeeded_share")
-    data["ic/sampling_entropy"] = diag.pop("sampling_entropy")
     # Namespaced apart so a key both report can never overwrite the other.
     for k, v in diag.items():
         data[k if k.startswith("side/") else f"method/{k}"] = float(v)
@@ -703,13 +799,205 @@ def _iteration_metrics(
     return data
 
 
+# --- the NaN guard (spec section 7) ------------------------------------------------------------
+
+_Diagnosis = dict[str, float | int | str]
+
+
+@dataclass(frozen=True)
+class _RolloutHealth:
+    """Finiteness and extremes of a rollout's raw obs `(rows, obs_dim)`, rewards and values,
+    read from the device in one host sync.
+
+    `max_abs_obs` is the largest |raw obs| with NaN counted as inf, so a non-finite entry is
+    the largest and `obs_dim` is its dimension (the first such). `max_abs_qvel` is the
+    training simulator's at the rollout's end, NaN likewise counted as inf. `max_log_std` is
+    the policy's before its update."""
+
+    obs_ok: bool
+    reward_ok: bool
+    value_ok: bool
+    max_abs_obs: float
+    obs_dim: int
+    max_abs_qvel: float
+    max_log_std: float
+
+
+def _abs_nan_as_inf(x: Tensor) -> Tensor:
+    return x.abs().nan_to_num(nan=math.inf, posinf=math.inf)
+
+
+def _health(
+    obs: Tensor, rewards: Tensor, values: Tensor, qvel: Tensor, log_std: Tensor
+) -> _RolloutHealth:
+    per_dim = _abs_nan_as_inf(obs).amax(dim=0)
+    obs_ok, reward_ok, value_ok, max_obs, obs_dim, max_qvel, max_log_std = torch.stack(
+        [
+            torch.isfinite(obs).all().double(),
+            torch.isfinite(rewards).all().double(),
+            torch.isfinite(values).all().double(),
+            per_dim.max().double(),
+            per_dim.argmax().double(),
+            _abs_nan_as_inf(qvel).max().double(),
+            log_std.detach().max().double(),
+        ]
+    ).tolist()
+    return _RolloutHealth(
+        obs_ok=bool(obs_ok),
+        reward_ok=bool(reward_ok),
+        value_ok=bool(value_ok),
+        max_abs_obs=max_obs,
+        obs_dim=int(obs_dim),
+        max_abs_qvel=max_qvel,
+        max_log_std=max_log_std,
+    )
+
+
+def _rollout_health(roll: Rollout, qvel: Tensor, log_std: Tensor) -> _RolloutHealth:
+    # next_obs too: a NaN in the last observation reaches no policy call in this rollout.
+    return _health(
+        torch.cat([roll.raw_obs, roll.next_obs]),
+        roll.rewards,
+        torch.cat([roll.values, roll.bootstrap]),
+        qvel,
+        log_std,
+    )
+
+
+def _health_mid_rollout(env: VecEnv, log_std: Tensor) -> _RolloutHealth:
+    """The env's current obs and qvel, for a rollout that failed before it finished: no
+    rewards or values are left to check."""
+    obs = env.task.observe(env.sim, env.extra)
+    none = obs.new_zeros(0)
+    return _health(obs, none, none, env.sim.qvel, log_std)
+
+
+def _run_state(
+    it: int, env_steps: int, health: _RolloutHealth, last_ppo: Mapping[str, float]
+) -> _Diagnosis:
+    """The diagnosis fields every guard shares. `last_*` are the last completed update's
+    (NaN before the first)."""
+    return {
+        "iteration": it,
+        "env_steps": env_steps,
+        "max_abs_obs": health.max_abs_obs,
+        "obs_dim": health.obs_dim,
+        "max_abs_qvel": health.max_abs_qvel,
+        "max_log_std": health.max_log_std,
+        "last_value_loss": last_ppo.get("value_loss", math.nan),
+        "last_approx_kl": last_ppo.get("approx_kl", math.nan),
+        "last_entropy": last_ppo.get("entropy", math.nan),
+    }
+
+
+def _rollout_error(health: _RolloutHealth, state: _Diagnosis) -> NonFiniteError | None:
+    """The error for the rollout's first non-finite kind, in the order obs, reward, value (a
+    non-finite obs makes the values non-finite too, so it is named first); None if all are
+    finite."""
+    for what, ok in (
+        ("obs", health.obs_ok),
+        ("reward", health.reward_ok),
+        ("value", health.value_ok),
+    ):
+        if not ok:
+            return NonFiniteError({**state, "what": what})
+    return None
+
+
+def _collect_guarded(
+    env: VecEnv,
+    model: ActorCritic,
+    norm: RunningNorm,
+    obs: Tensor,
+    *,
+    steps: int,
+    versioned: _Versioned | None,
+    counter: StepCounter,
+    first_reward_step: Tensor,
+    it: int,
+    last_ppo: Mapping[str, float],
+) -> Rollout:
+    """`collect_rollout`, with a non-finite obs mid-rollout named. A NaN state reaches the
+    policy within the rollout, and torch's `Normal` rejects the NaN mean with a ValueError
+    before the post-rollout check runs (the audit's acrobot crash). On a ValueError, a
+    non-finite current obs turns it into `NonFiniteError` (torch's error as the cause); any
+    other ValueError propagates as it was."""
+    try:
+        return collect_rollout(
+            env,
+            model,
+            norm,
+            obs,
+            steps=steps,
+            versioned=versioned,
+            counter=counter,
+            first_reward_step=first_reward_step,
+        )
+    except ValueError as e:
+        health = _health_mid_rollout(env, model.log_std)
+        err = _rollout_error(health, _run_state(it, counter.total, health, last_ppo))
+        if err is None:
+            raise
+        raise err from e
+
+
+def _check_parameters(
+    model: ActorCritic, state: _Diagnosis, ppo_stats: Mapping[str, float]
+) -> None:
+    """One host read for all parameters after an update; raise naming the first bad one."""
+    params = list(model.parameters())
+    if bool(torch.stack([torch.isfinite(p).all() for p in params]).all()):
+        return
+    name = next(
+        n for n, p in model.named_parameters() if not bool(torch.isfinite(p).all())
+    )
+    raise NonFiniteError(
+        {
+            **state,
+            "what": "parameters",
+            "parameter": name,
+            "max_log_std": float(model.log_std.detach().max()),
+            # this update's own losses: every one it stepped on passed the loss guard
+            "last_value_loss": ppo_stats["value_loss"],
+            "last_approx_kl": ppo_stats["approx_kl"],
+            "last_entropy": ppo_stats["entropy"],
+        }
+    )
+
+
 # --- the run ---------------------------------------------------------------------------------
 
 
-def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
+def _sync_cuda(device: str) -> None:
+    """Wait for queued kernels on a CUDA device, so a clock read after it measures compute and
+    not launch. A no-op on any other device."""
+    if torch.device(device).type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def run(
+    spec: RunSpec,
+    sink: MetricsSink,
+    *,
+    clock: Callable[[], float] = time.perf_counter,
+) -> RunResult:
     """Train one arm for one seed. Exceptions propagate (the worker pool records them as
-    failed results); the caller owns and closes `sink`."""
-    start_s = time.perf_counter()
+    failed results); the caller owns and closes `sink`.
+
+    `clock` times the run. `train_wall_s` sums the iterations (rollout to PPO update) and
+    `eval_wall_s` the evals; `wall_s` runs from the top, so the build and the logging make it
+    a little more than their sum. On CUDA each timed section is bracketed by a device sync
+    (two per eval, two per iteration, none per step).
+
+    NaN guard (spec section 7): after each rollout one host read checks the raw obs, rewards
+    and values (and reads `env/max_abs_obs`, `env/max_abs_qvel`, logged every iteration), and a
+    rollout that fails in the policy on a non-finite obs is named as such;
+    `ppo_update` checks each minibatch's losses before stepping; one read after the update
+    checks the parameters. The first non-finite value raises `NonFiniteError` with a
+    diagnosis of the run's state, which this function does not catch."""
+    start_s = clock()
+    train_s = 0.0
+    eval_s = 0.0
     torch.manual_seed(spec.seed)
     parts = _build(spec)
     counter, env, method, model, norm = (
@@ -728,17 +1016,22 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
 
     curve_steps: list[int] = []
     curve_success: list[float] = []
-    # RunResult's reached_reward / steps_to_first_reward (final-review I4): the first eval at
-    # which any eval episode (task-start states) reached reward, so curriculum starts near the
-    # goal cannot win the rung-0 tie-break without learning.
-    first_eval_reward: list[int] = []
+    # RunResult's reached_success / steps_to_first_success (spec section 6): the first eval
+    # after step 0 with success > 0. Eval uses task-start states, so curriculum starts near
+    # the goal cannot count, and the step-0 eval, before any training, never counts.
+    first_success: list[int] = []
 
     def evaluate() -> dict[str, float]:
+        nonlocal eval_s
+        _sync_cuda(spec.device)
+        eval_start_s = clock()
         success, ret, reached = parts.evaluator.run(policy)
+        _sync_cuda(spec.device)
+        eval_s += clock() - eval_start_s
         curve_steps.append(counter.total)
         curve_success.append(success)
-        if reached > 0 and not first_eval_reward:
-            first_eval_reward.append(counter.total)
+        if counter.total > 0 and success > 0 and not first_success:
+            first_success.append(counter.total)
         return {
             "eval/success": success,
             "eval/return": ret,
@@ -752,17 +1045,20 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
     batch_steps = spec.num_envs * spec.rollout_len
     # Every iteration adds batch_steps train steps, so the budget ends the loop in time.
     max_iters = math.ceil(spec.step_budget / batch_steps) + 1
+    fingerprint = Fingerprint()  # spec 5.8: the training series, as logged
+    last_ppo: dict[str, float] = {}
+    optimizer_steps = optimizer_steps_planned = 0
     it = 0
-    diag: dict[str, float] = {}
     while counter.total < spec.step_budget:
         if it >= max_iters:
             raise RuntimeError(
                 f"iteration bound {max_iters} reached with {counter.total} of "
                 f"{spec.step_budget} steps"
             )
-        iter_start_s = time.perf_counter()
+        _sync_cuda(spec.device)
+        iter_start_s = clock()
         iter_start_steps = counter.total
-        roll = collect_rollout(
+        roll = _collect_guarded(
             env,
             model,
             norm,
@@ -771,9 +1067,15 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
             versioned=versioned,
             counter=counter,
             first_reward_step=first_reward,
+            it=it,
+            last_ppo=last_ppo,
         )
         obs, first_reward = roll.next_obs, roll.first_reward_step
-        # After the rollout: phased switches tables inside it, at its first reward.
+        health = _rollout_health(roll, env.sim.qvel, model.log_std)
+        state = _run_state(it, counter.total, health, last_ppo)
+        if (err := _rollout_error(health, state)) is not None:
+            raise err
+        # After the rollout: phased switches tables inside it, at its switch.
         table = method.ic_states()
         capacity = table.n if table is not None else 0
         adv, returns = compute_gae(
@@ -796,14 +1098,24 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
             advantages=adv,
             returns=returns,
         )
-        ppo_stats = ppo_update(model, parts.opt, batch, spec.ppo)
+        ppo_stats = ppo_update(model, parts.opt, batch, spec.ppo, context=state)
+        _check_parameters(model, state, ppo_stats)
+        last_ppo = ppo_stats
+        optimizer_steps += int(ppo_stats["n_minibatches"])
+        optimizer_steps_planned += int(ppo_stats["n_minibatches_planned"])
         data = _iteration_metrics(parts, roll, ppo_stats, update_stats, capacity)
-        diag = {"never_succeeded_share": data["ic/never_succeeded_share"]}
-        iter_s = time.perf_counter() - iter_start_s
+        data["env/max_abs_obs"] = health.max_abs_obs
+        data["env/max_abs_qvel"] = health.max_abs_qvel
+        fingerprint.add(data)
+        _sync_cuda(spec.device)
+        iter_s = clock() - iter_start_s
+        train_s += iter_s
         data["perf/steps_per_s"] = (counter.total - iter_start_steps) / max(
             iter_s, 1e-9
         )
-        data["perf/wall_s"] = time.perf_counter() - start_s
+        data["perf/wall_s"] = clock() - start_s
+        data["perf/train_wall_s"] = train_s
+        data["perf/eval_wall_s"] = eval_s
         if counter.total >= next_eval or counter.total >= spec.step_budget:
             data.update(evaluate())
             while next_eval <= counter.total:
@@ -811,21 +1123,32 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
         sink.log(counter.total, data)
         it += 1
 
-    first = first_eval_reward[0] if first_eval_reward else -1
-    never = diag.get("never_succeeded_share", float("nan"))
+    if curve_steps[0] != 0 or len(curve_steps) < 2:
+        raise RuntimeError(
+            f"evals at {curve_steps}: expected the step-0 eval and at least one after it"
+        )
+    first = first_success[0] if first_success else None
     result = RunResult(
         arm_id=spec.arm_id(),
         seed=spec.seed,
         status="ok",
+        failure_kind=None,
         error=None,
         auc=auc(curve_steps, curve_success, step_budget=spec.step_budget),
         final_success=curve_success[-1],
-        reached_reward=first >= 0,
-        steps_to_first_reward=first if first >= 0 else None,
-        ever_succeeded_share=1.0 - never,
+        reached_success=first is not None,
+        steps_to_first_success=first,
+        success_at_start=curve_success[0],
+        best_success=max(curve_success[1:]),
+        pool_success_share=parts.resets.pool_success_share(),
         env_steps_train=counter.train,
         env_steps_extra=counter.extra,
-        wall_s=time.perf_counter() - start_s,
+        wall_s=clock() - start_s,
+        train_wall_s=train_s,
+        eval_wall_s=eval_s,
+        train_fingerprint=fingerprint.hexdigest(),
+        optimizer_steps=optimizer_steps,
+        optimizer_steps_planned=optimizer_steps_planned,
     )
     sink.summary(
         {
@@ -834,12 +1157,19 @@ def run(spec: RunSpec, sink: MetricsSink) -> RunResult:
             "status": result.status,
             "auc": result.auc,
             "final_success": result.final_success,
-            "reached_reward": float(result.reached_reward),
-            "steps_to_first_reward": float(first) if first >= 0 else float("nan"),
-            "ever_succeeded_share": result.ever_succeeded_share,
+            "reached_success": float(result.reached_success),
+            "steps_to_first_success": float(first) if first is not None else math.nan,
+            "success_at_start": result.success_at_start,
+            "best_success": result.best_success,
+            "pool_success_share": result.pool_success_share,
             "env_steps_train": float(result.env_steps_train),
             **{f"env_steps_{k}": float(v) for k, v in result.env_steps_extra.items()},
             "wall_s": result.wall_s,
+            "train_wall_s": result.train_wall_s,
+            "eval_wall_s": result.eval_wall_s,
+            "train_fingerprint": result.train_fingerprint,
+            "optimizer_steps": float(result.optimizer_steps),
+            "optimizer_steps_planned": float(result.optimizer_steps_planned),
         }
     )
     return result

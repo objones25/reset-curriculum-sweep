@@ -13,8 +13,9 @@ Expansion stages (spec 5.4, binding over the plan's Task 20 text; final-review r
 - `rung1_expand` (rung-0 survivors entering rung 1) adds only the p_task variants
   {0.2, 0.8} and the task variants: `maze` (lanes=5) and `maze_trap` (trap_scale 0.5, 2.0),
   each variant with its own `uniform`/`point` anchors (each variant is its own ranking group).
-  `visited` gets no p_task variants (rung 0 ran the whole sweep). Other settings stay at their
-  first-listed value (rung 0's), so own_success never gets its other `order`.
+  `visited` gets no p_task variants (rung 0 ran the whole sweep). Other settings keep the
+  survivor's own values: rung 1 adds no `order` variant of own_success (rung 0 already runs
+  both orders).
 - `final_expand` (arms promoted into the final rung) adds `inverted(x)` for each scored
   survivor whose method accepts it, and a copy of each survivor on every dense task (task_kw
   cleared), plus `uniform`/`point` on the dense tasks once any dense copy exists. Spec 5.4:
@@ -28,7 +29,8 @@ Expansion stages (spec 5.4, binding over the plan's Task 20 text; final-review r
 - The smoke test (tests/test_smoke.py) covers 32 envs on CPU only, not the sweep's sizes.
 """
 
-from collections.abc import Sequence
+import functools
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, get_args
 
@@ -46,6 +48,7 @@ from resetsweep.tasks.base import TASKS
 TASKS.load("resetsweep.tasks")
 
 Kw = tuple[tuple[str, Any], ...]
+GroupKey = tuple[str, Kw]  # a ranking group: (task, task_kw); scheduler.GroupKey
 Stage = Literal["rung0", "rung1_expand", "final_expand"]
 
 DENSE_TASKS: tuple[str, ...] = ("pendulum_dense", "arm_dense", "claw")
@@ -145,18 +148,24 @@ def _visited_count_plans() -> list[_Plan]:
     ]
 
 
+def _own_success_plans() -> list[_Plan]:
+    """Spec 5.4: (no score, uniform), (steps_to_reward, uniform) and (no score, frontier)."""
+    uniform, frontier = get_args(Order)
+    return [
+        (None, (), (("order", uniform),)),
+        ("steps_to_reward", (), (("order", uniform),)),
+        (None, (), (("order", frontier),)),
+    ]
+
+
 def _score_plans() -> dict[str, list[_Plan]]:
     none: list[_Plan] = [(None, (), ())]
-    order = get_args(Order)[0]  # first-listed value at rung 0
     return {
         "uniform": none,
         "point": none,
         "visited": none,
         "phased": none,
-        "own_success": [
-            (None, (), (("order", order),)),
-            ("steps_to_reward", (), (("order", order),)),
-        ],
+        "own_success": _own_success_plans(),
         "visited_count": _visited_count_plans(),
         "buffer_scored": _population_scores(),
         "walk": _population_scores(),
@@ -182,6 +191,15 @@ def _p_tasks(method: str) -> tuple[float | None, ...]:
 
 
 def _rung0_arms_for(task: str) -> list[Arm]:
+    return list(_rung0_arms_cached(task))
+
+
+@functools.cache
+def _rung0_arms_cached(task: str) -> tuple[Arm, ...]:
+    """Cached because the ladder projection asks for the same task's arms thousands of times
+    (about 3 s per `project_ladder` call uncached). Safe: arms are frozen, and the plans and
+    METHODS are fixed once the registry is loaded (an incomplete one raises, and an exception
+    is not cached)."""
     plans = _score_plans()
     _check_plans_cover_methods(plans)
     arms: list[Arm] = []
@@ -190,7 +208,7 @@ def _rung0_arms_for(task: str) -> list[Arm]:
             for p_task in _p_tasks(method):
                 p_kw: Kw = () if p_task is None else (("p_task", p_task),)
                 arms.append(Arm(task, (), method, p_kw + method_kw, score, score_kw))
-    return arms
+    return tuple(arms)
 
 
 # --- rung 1 ------------------------------------------------------------------------------------
@@ -201,12 +219,17 @@ def _with_method_kw(arm: Arm, **changes: Any) -> Arm:
     return replace(arm, method_kw=tuple(kw.items()))
 
 
-def _expand_rung1(arm: Arm) -> list[Arm]:
-    """What rung 1 adds for one rung-0 survivor: p_task variants and task variants."""
+def _expand_rung1(arm: Arm, variants: Collection[GroupKey] | None) -> list[Arm]:
+    """What rung 1 adds for one rung-0 survivor: p_task variants and the task variants whose
+    group is in `variants` (None: every one)."""
     out: list[Arm] = []
     if arm.method not in _NO_P_TASK and arm.method != "visited":
         out += [_with_method_kw(arm, p_task=p) for p in P_TASK_RUNG1]
-    out += [replace(arm, task_kw=kw) for kw in _TASK_VARIANTS.get(arm.task, ())]
+    out += [
+        replace(arm, task_kw=kw)
+        for kw in _TASK_VARIANTS.get(arm.task, ())
+        if variants is None or (arm.task, kw) in variants
+    ]
     return out
 
 
@@ -238,19 +261,70 @@ def _controls_for(task: str, task_kw: Kw) -> list[Arm]:
     ]
 
 
-def arm_space(stage: Stage, *, survivors: Sequence[Arm] = ()) -> list[Arm]:
+@functools.cache
+def _rung0_set() -> frozenset[Arm]:
+    """`arm_space("rung0")` as a set, built once: the expansions check against it per call."""
+    return frozenset(arm_space("rung0"))
+
+
+def clear_arm_caches() -> None:
+    """Drop the cached rung-0 arms, for tests that must rebuild them."""
+    _rung0_arms_cached.cache_clear()
+    _rung0_set.cache_clear()
+
+
+def _check_stage_filters(
+    stage: Stage,
+    tasks: Sequence[str] | None,
+    variants: Collection[GroupKey] | None,
+) -> None:
+    if tasks is not None:
+        if stage != "rung0":
+            raise ValueError(f"tasks limits rung0 only, not {stage}")
+        wrong = sorted(set(tasks) - set(SPARSE_TASKS))
+        if wrong:
+            raise ValueError(
+                f"tasks {wrong} are not sparse tasks; rung 0 runs only {SPARSE_TASKS}"
+            )
+    if variants is not None:
+        if stage != "rung1_expand":
+            raise ValueError(f"variants limits rung1_expand only, not {stage}")
+        known = set(variant_groups())
+        wrong_groups = sorted(group_label(g) for g in set(variants) - known)
+        if wrong_groups:
+            raise ValueError(
+                f"variants {wrong_groups} are not task variants; valid: "
+                f"{[group_label(g) for g in variant_groups()]}"
+            )
+
+
+def arm_space(
+    stage: Stage,
+    *,
+    survivors: Sequence[Arm] = (),
+    tasks: Sequence[str] | None = None,
+    variants: Collection[GroupKey] | None = None,
+) -> list[Arm]:
     """Arms for `stage` (see the module docstring). `rung0`: every compatible method x score
-    on the sparse tasks. `rung1_expand`: what rung-0 survivors add at rung 1. `final_expand`:
-    what arms promoted into the final rung add there. Survivors are never repeated."""
+    on the sparse tasks, or on `tasks` only (sparse tasks; the order they are given in does
+    not matter). `rung1_expand`: what rung-0 survivors add at rung 1, a task variant only if
+    its group is in `variants` (None: every variant; spec 9.2). `final_expand`: what arms
+    promoted into the final rung add there. Survivors are never repeated."""
+    _check_stage_filters(stage, tasks, variants)
     if stage == "rung0":
-        return _unique([a for t in SPARSE_TASKS for a in _rung0_arms_for(t)])
+        wanted = SPARSE_TASKS if tasks is None else set(tasks)
+        return _unique(
+            [a for t in SPARSE_TASKS if t in wanted for a in _rung0_arms_for(t)]
+        )
     if stage == "rung1_expand":
         for s in survivors:
             if s.task not in SPARSE_TASKS or s.task_kw:
                 raise ValueError(f"survivor must be a rung 0 arm, got {s.label()}")
-        added = [a for s in survivors for a in _expand_rung1(s)]
-        variant_groups = dict.fromkeys((a.task, a.task_kw) for a in added if a.task_kw)
-        controls = [c for t, kw in variant_groups for c in _controls_for(t, kw)]
+        added = [a for s in survivors for a in _expand_rung1(s, variants)]
+        variant_groups_added = dict.fromkeys(
+            (a.task, a.task_kw) for a in added if a.task_kw
+        )
+        controls = [c for t, kw in variant_groups_added for c in _controls_for(t, kw)]
     elif stage == "final_expand":
         for s in survivors:
             if s.task not in SPARSE_TASKS:
@@ -262,5 +336,20 @@ def arm_space(stage: Stage, *, survivors: Sequence[Arm] = ()) -> list[Arm]:
         raise ValueError(
             f"unknown stage {stage!r}; expected 'rung0', 'rung1_expand' or 'final_expand'"
         )
-    already_run = set(arm_space("rung0")) | set(survivors)
+    already_run = _rung0_set() | set(survivors)
     return [a for a in _unique(controls + added) if a not in already_run]
+
+
+def variant_groups() -> tuple[tuple[str, Kw], ...]:
+    """The ranking groups the task variants make (spec 9.2: each is gated on its own), in
+    label order."""
+    groups = [(t, kw) for t, kws in _TASK_VARIANTS.items() for kw in kws]
+    return tuple(sorted(groups, key=group_label))
+
+
+def group_label(group: tuple[str, Kw]) -> str:
+    """A ranking group's name: the task, with its task_kw in brackets (`maze[lanes=5]`)."""
+    task, kw = group
+    if not kw:
+        return task
+    return task + "[" + ",".join(f"{k}={v}" for k, v in kw) + "]"

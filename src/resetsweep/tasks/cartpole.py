@@ -10,7 +10,12 @@ import torch
 from torch import Tensor
 
 from resetsweep.sim.batch import BatchSim
-from resetsweep.tasks.base import TASKS, wrap_columns
+from resetsweep.tasks.base import (
+    ACTION_COST_DEFAULT,
+    TASKS,
+    checked_action_cost,
+    wrap_columns,
+)
 from resetsweep.types import Box, StartStates
 
 # Cart 1 kg, pole 0.2 kg with its centre of mass 0.25 m from the hinge. Full force 4 N on the
@@ -46,7 +51,6 @@ _MAX_STEPS = 150
 _HOLD_STEPS = 10  # 0.5 s upright
 _UPRIGHT_TOL_RAD = 0.2
 _CENTRE_TOL_M = 0.5
-_ACTION_COST = 0.01
 _CENTRE_COST = 0.05  # dense only: per m^2 of cart offset
 _START_NOISE = 0.1
 _MAX_CART_SPEED_M_S = 3.0
@@ -74,7 +78,8 @@ class _Cartpole:
     extra_dim = 0
     name: str
 
-    def __init__(self) -> None:
+    def __init__(self, *, action_cost: float = ACTION_COST_DEFAULT) -> None:
+        self.action_cost = checked_action_cost(action_cost)
         # Box over concat(qpos, qvel) = (x, theta, x_dot, theta_dot).
         self.start_box = Box(
             torch.tensor(
@@ -136,9 +141,8 @@ class _Cartpole:
         # A local generator: never touches the global torch RNG.
         return self.sample_start(n, torch.Generator().manual_seed(seed))
 
-    @staticmethod
-    def _action_cost(action: Tensor) -> Tensor:
-        return _ACTION_COST * action.square().sum(dim=1)
+    def _action_cost(self, action: Tensor) -> Tensor:
+        return self.action_cost * action.square().sum(dim=1)
 
 
 @TASKS.register("cartpole_swingup_sparse")

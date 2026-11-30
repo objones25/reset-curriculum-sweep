@@ -7,7 +7,8 @@ Fake world (every number here is ours, picked so hand-computed values stay simpl
 - per-job steps/s = min(num_envs, saturate_envs) * 100 / sqrt(n_workers), so the aggregate over
   n concurrent jobs grows like sqrt(n) and stops growing past `saturate_envs`;
 - each job also pays `overhead_s` (spawn, compile, evals);
-- final eval return 100 at lr 3e-4 and 50 at lr 1e-3; kl_stopped 0.6 at lr 1e-3, 0.1 at 3e-4;
+- final eval return 100 at `good_lr` (default 3e-4) and 50 at any other lr; kl_stopped 0.1 at
+  `good_lr` and 0.6 at any other lr, so calibration picks `good_lr`;
 - AUC of a sweep job is a hash of its arm id in [0, 1).
 """
 
@@ -19,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from result_factory import make_result
 
 from resetsweep.sweep.pool import RunnerConfig, failed_result, run_log_path
 from resetsweep.sweep.scheduler import Job
@@ -48,6 +50,7 @@ class Submission:
 class FakeWorld:
     clock: FakeClock
     saturate_envs: int = 10**9
+    good_lr: float = 3e-4  # the lr calibration's config batch picks (final return 100)
     overhead_s: float = 2.0
     fails: Callable[[RunSpec], bool] = lambda spec: False
     slowdown: Callable[[RunSpec], float] = lambda spec: (
@@ -71,29 +74,28 @@ class FakeWorld:
     def finish(self, spec: RunSpec, n_workers: int, cfg: RunnerConfig) -> RunResult:
         wall_s = self.duration_s(spec, n_workers)
         if self.fails(spec):
-            return failed_result(spec, "RuntimeError('fake CUDA OOM')", wall_s=wall_s)
+            return failed_result(
+                spec, "RuntimeError('fake CUDA OOM')", kind="training", wall_s=wall_s
+            )
         self._write_log(spec, n_workers, cfg)
         h = int(hashlib.sha256(spec.arm_id().encode()).hexdigest()[:8], 16)
         auc = (h % 1000) / 1000.0
-        return RunResult(
+        return make_result(
             arm_id=spec.arm_id(),
             seed=spec.seed,
-            status="ok",
-            error=None,
             auc=auc,
             final_success=auc,
-            reached_reward=auc > 0,
-            steps_to_first_reward=1 if auc > 0 else None,
-            ever_succeeded_share=0.5,
+            reached_success=auc > 0,
+            steps_to_first_success=1 if auc > 0 else None,
+            best_success=auc,
             env_steps_train=spec.step_budget,
-            env_steps_extra={},
             wall_s=wall_s,
         )
 
     def _write_log(self, spec: RunSpec, n_workers: int, cfg: RunnerConfig) -> None:
         batch = spec.num_envs * spec.rollout_len
         iters = max(1, math.ceil(spec.step_budget / batch))
-        slow_lr = math.isclose(spec.ppo.lr, 1e-3)
+        slow_lr = not math.isclose(spec.ppo.lr, self.good_lr)
         lines = [{"type": "log", "step": 0, "eval/return": 0.0, "eval/success": 0.0}]
         for i in range(iters):
             lines.append(
@@ -172,7 +174,11 @@ class FakePool:
         for key in done:
             _, spec, end, timed_out = self._running.pop(key)
             if timed_out:
-                out.append(failed_result(spec, "timed out; worker killed", wall_s=end))
+                out.append(
+                    failed_result(
+                        spec, "timed out; worker killed", kind="timeout", wall_s=end
+                    )
+                )
             else:
                 out.append(self._world.finish(spec, self._n, self._cfg))
         return out

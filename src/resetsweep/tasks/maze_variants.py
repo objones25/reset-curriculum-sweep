@@ -17,7 +17,7 @@ import torch
 from torch import Tensor
 
 from resetsweep.sim.batch import BatchSim
-from resetsweep.tasks.base import TASKS
+from resetsweep.tasks.base import ACTION_COST_DEFAULT, TASKS
 from resetsweep.tasks.maze import LANE_CELLS, Maze, MazeGrid
 from resetsweep.types import StartStates
 
@@ -75,7 +75,9 @@ class _MazeTrap(Maze):
 
     pit_pull_n: float
 
-    def __init__(self, trap_scale: float = 1.0) -> None:
+    def __init__(
+        self, trap_scale: float = 1.0, *, action_cost: float = ACTION_COST_DEFAULT
+    ) -> None:
         if trap_scale <= 0:
             raise ValueError(f"trap_scale must be positive, got {trap_scale}")
         super().__init__(
@@ -83,6 +85,7 @@ class _MazeTrap(Maze):
             passage_width=0.4,
             layout="horizontal",
             lane_rows=_TRAP_LANE_ROWS,
+            action_cost=action_cost,
         )
         side = min(
             max(math.floor(_PIT_BASE_CELLS * trap_scale + 0.5), 1), _PIT_SIDE_CELLS_MAX
@@ -158,7 +161,7 @@ class MazeInfeasible(Maze):
     name = "maze_infeasible"
     easy_radius_cells = _EASY_RADIUS_CELLS
 
-    def __init__(self) -> None:
+    def __init__(self, *, action_cost: float = ACTION_COST_DEFAULT) -> None:
         rows = 3 * 2 + 1 + 2 * _POCKET_PAD_CELLS
         pockets = tuple((row, col) for row in (1, rows - 2) for col in _POCKET_COLS)
         super().__init__(
@@ -167,6 +170,7 @@ class MazeInfeasible(Maze):
             layout="horizontal",
             pad_cells=_POCKET_PAD_CELLS,
             pockets=pockets,
+            action_cost=action_cost,
         )
         grid = self.grid
         to_goal = grid.dist_cells[:, grid.flat(grid.goal_cell)]
@@ -240,8 +244,8 @@ class MazeCoinflip(Maze):
     extra_dim = 2
     block_rect = _BLOCK_RECT
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, *, action_cost: float = ACTION_COST_DEFAULT) -> None:
+        super().__init__(action_cost=action_cost)
         block = _rect_mask(self.grid, _BLOCK_RECT)
         if bool((block & self.grid.occupied).any()):
             raise ValueError("coin-flip block covers wall cells")

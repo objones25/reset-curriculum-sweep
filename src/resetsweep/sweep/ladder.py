@@ -9,7 +9,8 @@ two expansion stages of `arm_space`:
 - Which arms win is unknown, so each non-protected arm wins with probability
   ``presence * min(1, quota / n)``, independently (an assumption: in reality winners are
   correlated through shared methods, which this ignores).
-- Promotion out of rung 0 adds `arm_space("rung1_expand", survivors=[a])` for each winner a;
+- Promotion out of rung 0 adds `arm_space("rung1_expand", survivors=[a], variants=...)` for
+  each winner a, with the task variants the learnability gate admitted (None: every one);
   promotion into the final rung adds `arm_space("final_expand", survivors=[a])`. An arm that
   several possible winners would add (a dense copy shared by the same config on two tasks, a
   variant group's anchors) is present with ``1 - prod(1 - p_winner)``: that is the dedupe.
@@ -17,11 +18,11 @@ two expansion stages of `arm_space`:
 
 import math
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
-from resetsweep.sweep.arms import Arm, arm_space
-from resetsweep.sweep.scheduler import PROTECTED_METHODS, GroupKey, group_of
+from resetsweep.sweep.arms import Arm, GroupKey, arm_space
+from resetsweep.sweep.scheduler import PROTECTED_METHODS, group_of
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,12 @@ def _merge(pool: dict[Arm, float], arm: Arm, p: float) -> None:
 
 
 def _promote(
-    pool: Mapping[Arm, float], *, eta: int, rung: int, last: int
+    pool: Mapping[Arm, float],
+    *,
+    eta: int,
+    rung: int,
+    last: int,
+    variants: Collection[GroupKey] | None,
 ) -> dict[Arm, float]:
     groups: dict[GroupKey, list[Arm]] = defaultdict(list)
     for arm in pool:
@@ -61,18 +67,28 @@ def _promote(
     stages = (["rung1_expand"] if rung == 0 else []) + (
         ["final_expand"] if rung + 1 == last else []
     )
-    for stage in stages:
-        for a, p in win.items():
-            for e in arm_space(stage, survivors=[a]):  # pyright: ignore[reportArgumentType] # literal stage names
-                if e not in pool:
-                    _merge(nxt, e, p)
+    for a, p in win.items():
+        added = []
+        if "rung1_expand" in stages:
+            added += arm_space("rung1_expand", survivors=[a], variants=variants)
+        if "final_expand" in stages:
+            added += arm_space("final_expand", survivors=[a])
+        for e in added:
+            if e not in pool:
+                _merge(nxt, e, p)
     return nxt
 
 
 def project_ladder(
-    arms: Sequence[Arm], *, eta: int, n_rungs: int = 3
+    arms: Sequence[Arm],
+    *,
+    eta: int,
+    n_rungs: int = 3,
+    variants: Collection[GroupKey] | None = None,
 ) -> LadderProjection:
-    """Expected arm counts per task at each of `n_rungs` rungs, starting from the rung-0 `arms`."""
+    """Expected arm counts per task at each of `n_rungs` rungs, starting from the rung-0 `arms`;
+    rung 1 expands only the task variants in `variants` (None: every one), as the scheduler
+    does with its `allowed_variants`."""
     if eta < 2:
         raise ValueError(f"eta must be >= 2, got {eta}")
     if n_rungs < 1:
@@ -91,7 +107,9 @@ def project_ladder(
         per_rung.append(dict(counts))
         by_method.append(dict(split))
         if rung + 1 < n_rungs:
-            pool = _promote(pool, eta=eta, rung=rung, last=n_rungs - 1)
+            pool = _promote(
+                pool, eta=eta, rung=rung, last=n_rungs - 1, variants=variants
+            )
     return LadderProjection(
         per_rung=tuple(per_rung), per_rung_by_method=tuple(by_method)
     )
