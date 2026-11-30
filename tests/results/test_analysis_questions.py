@@ -1071,11 +1071,12 @@ def test_the_summary_fingerprint_is_used_when_the_run_logged_one(tmp_path: Path)
             r,
             summary_json=json.dumps(
                 {
+                    **json.loads(r.summary_json),
                     "train_fingerprint": (
                         "00000000000000aa"
                         if r.method == "walk" and r.seed == 0
                         else hashlib.sha256(r.wandb_id.encode()).hexdigest()[:16]
-                    )
+                    ),
                 }
             ),
         )

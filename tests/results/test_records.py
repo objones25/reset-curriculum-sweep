@@ -2,6 +2,7 @@ import pytest
 from fixtures.payloads import (
     LADDER,
     final_round_payload,
+    first_sweep_payload,
     history_with_bad_step,
     int_valued_kw_payload,
     inverted_payload,
@@ -18,12 +19,16 @@ from fixtures.payloads import (
 )
 
 from resetsweep.results.records import (
+    SUMMARY_KEYS_V2,
+    SummarySchemaError,
     UnknownRunKind,
     infer_ladder,
     labels,
     parse_curve,
     parse_run,
+    read_summary,
     run_kind,
+    summary_values,
 )
 from resetsweep.sweep.arms import Arm
 
@@ -163,7 +168,7 @@ def test_none_kw_hashes_like_empty_kw():
 
 
 def test_nan_summary_strings_become_none_and_numbers_are_mapped():
-    r = parse_run(rung0_payload(), ladder=LADDER)
+    r = parse_run(first_sweep_payload(), ladder=LADDER)
     assert r.ever_succeeded_share is None
     assert (r.final_success, r.steps_to_first_reward, r.wall_s, r.steps_per_s) == (
         0.5,
@@ -249,10 +254,100 @@ def test_auc_verified_is_false_when_summary_auc_differs():
 def test_auc_verified_is_none_without_history_or_auc():
     assert parse_run(rung0_payload(), ladder=LADDER).auc_verified is None
     p = rung0_payload_with_history()
-    del p["summary"]["auc"]
+    # No end-of-run summary, as a failed run leaves it: a v2 summary without its auc alone
+    # is refused (test_a_current_summary_missing_a_key_is_refused).
+    p["summary"] = {k: v for k, v in p["summary"].items() if k not in SUMMARY_KEYS_V2}
     assert parse_run(p, ladder=LADDER).auc_verified is None
 
 
 def test_curve_rejects_step_disagreeing_with_env_steps_total():
     with pytest.raises(ValueError):
         parse_curve(history_with_bad_step())
+
+
+# --- summary schemas: the first sweep's keys (v1) and train.py's current keys (v2) --------------
+
+
+def test_a_new_sweep_run_is_read_with_the_current_keys():
+    p = rung0_payload()
+    r = parse_run(p, ladder=LADDER)
+    v = summary_values(r)
+    assert v.schema == "v2"
+    assert (v.reached_success, v.steps_to_first_success) == (1.0, 4096)
+    assert (v.success_at_start, v.best_success, v.pool_success_share) == (
+        0.0,
+        0.75,
+        None,
+    )
+    assert (v.train_wall_s, v.eval_wall_s) == (12.0, 3.0)
+    assert (v.optimizer_steps, v.optimizer_steps_planned) == (96, 120)
+    assert v.train_fingerprint == p["summary"]["train_fingerprint"]
+    # The first sweep's keys are absent, not read from somewhere else.
+    assert (v.reached_reward, v.steps_to_first_reward, v.ever_succeeded_share) == (
+        None,
+        None,
+        None,
+    )
+    assert (r.reached_reward, r.steps_to_first_reward, r.ever_succeeded_share) == (
+        None,
+        None,
+        None,
+    )
+
+
+def test_a_first_sweep_run_is_read_with_the_old_keys_and_says_so():
+    r = parse_run(first_sweep_payload(), ladder=LADDER)
+    v = summary_values(r)
+    assert v.schema == "v1"
+    assert (v.reached_reward, v.steps_to_first_reward) == (1.0, 4096)
+    assert (r.reached_reward, r.steps_to_first_reward) == (1.0, 4096)
+    assert (v.reached_success, v.steps_to_first_success, v.train_wall_s) == (
+        None,
+        None,
+        None,
+    )
+
+
+def test_a_run_without_an_end_of_run_summary_has_schema_none():
+    assert summary_values(parse_run(no_auc_payload(), ladder=LADDER)).schema == "none"
+    assert summary_values(parse_run(running_payload(), ladder=LADDER)).schema == "none"
+
+
+def test_a_summary_with_both_schemas_keys_is_refused():
+    p = rung0_payload()
+    p["summary"]["reached_reward"] = 1.0
+    with pytest.raises(SummarySchemaError, match="both"):
+        parse_run(p, ladder=LADDER)
+
+
+def test_a_finished_summary_with_neither_schemas_keys_is_refused():
+    p = rung0_payload()
+    del p["summary"]["reached_success"]
+    with pytest.raises(SummarySchemaError, match="neither"):
+        parse_run(p, ladder=LADDER)
+
+
+@pytest.mark.parametrize("key", ["train_wall_s", "optimizer_steps", "best_success"])
+def test_a_current_summary_missing_a_key_is_refused(key: str):
+    p = rung0_payload()
+    del p["summary"][key]
+    with pytest.raises(SummarySchemaError, match=key):
+        parse_run(p, ladder=LADDER)
+
+
+def test_a_current_summary_may_leave_out_the_keys_train_writes_as_nan():
+    # W&B leaves NaN values out of the exported summary (the first sweep's ok runs that never
+    # reached the reward have no `steps_to_first_reward`), so these two may be missing.
+    summary = dict(rung0_payload()["summary"])
+    del summary["steps_to_first_success"], summary["pool_success_share"]
+    v = read_summary(summary)
+    assert (v.schema, v.steps_to_first_success, v.pool_success_share) == (
+        "v2",
+        None,
+        None,
+    )
+
+
+def test_the_current_key_set_is_what_the_fixture_writes():
+    summary = rung0_payload()["summary"]
+    assert SUMMARY_KEYS_V2 <= summary.keys()

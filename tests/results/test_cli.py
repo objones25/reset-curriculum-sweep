@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from fixtures.payloads import (
+    as_first_sweep,
     final_round_payload,
     int_valued_kw_payload,
     rung0_payload,
@@ -28,15 +29,21 @@ PROJECT = "objones25/reset-curriculum-sweep"
 _HISTORY = rung0_payload_with_history()["history"]
 
 
+def _payloads() -> list[dict[str, Any]]:
+    return [
+        rung0_payload(),
+        int_valued_kw_payload(),
+        final_round_payload(),
+        tuning_payload(),
+        sweep_summary_payload(),
+    ]
+
+
 class FakeClient:
+    make_payloads = staticmethod(_payloads)
+
     def __init__(self) -> None:
-        self.payloads = [
-            rung0_payload(),
-            int_valued_kw_payload(),
-            final_round_payload(),
-            tuning_payload(),
-            sweep_summary_payload(),
-        ]
+        self.payloads = self.make_payloads()
 
     def list_runs(self, project: str, group: str) -> Iterable[Mapping[str, Any]]:
         assert (project, group) == (PROJECT, GROUP)
@@ -119,8 +126,14 @@ def test_cli_end_to_end_on_fixture(
 
 
 def test_cli_analyse_prints_the_duplicate_training_count(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # First-sweep runs: their summaries hold no `train_fingerprint` (schema v1).
+    monkeypatch.setattr(
+        FakeClient,
+        "make_payloads",
+        staticmethod(lambda: [as_first_sweep(p) for p in _payloads()]),
+    )
     db = tmp_path / "s.sqlite"
     assert cli.main(["ingest", "--db", str(db)]) == 0
     capsys.readouterr()

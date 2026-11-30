@@ -407,7 +407,7 @@ Each runs with `uv run sweep-launch --pilot pilots/<name>.toml --cap <USD>` once
 
 - The values that the investigations decide: the KL policy, the action cost, the first-rung budget, the PPO settings per family, and which tasks and methods the next sweep runs.
 - The dashboard (D3).
-- Ingesting a new sweep into the results database. `results/records.py` parses the old sweep's summary keys (`reached_reward`, `ever_succeeded_share`); reading the renamed keys of a new sweep belongs to the results rebuild that follows these fixes, with the dashboard. The analysis changes in §8 work on rows, whichever sweep they come from.
+- The dashboard's view of a new sweep. **As built (final review C1):** `results/records.py` reads both summary schemas and says which one a run was read with (`summary_values(record).schema`): `v1`, the first sweep's keys (`reached_reward`, `steps_to_first_reward`, `ever_succeeded_share`), and `v2`, the keys `train.run` writes now (`records.SUMMARY_KEYS_V2`, pinned against a real CPU run by `tests/results/test_summary_contract.py`). `arm_rounds` reads each arm-round in its own schema and states it (`summary_schema`); a mix, or an ok run with neither schema, raises. The dashboard's columns named after the old keys carry the v2 values (`reached_success`, `steps_to_first_success`) for a new sweep; renaming them belongs to the results rebuild with the dashboard.
 - `step_distance` pairs 8 steps apart (W4 §6) and the 64-step memory of the `visited` ring (W4 §5): the audit reports both as working as designed, and neither is a defect in AUDIT §3.
 
 ## 12. Decisions for the owner to check

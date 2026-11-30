@@ -5,6 +5,7 @@ optionally history), records out. No W&B access and no I/O.
 """
 
 import dataclasses
+import functools
 import hashlib
 import itertools
 import json
@@ -19,6 +20,8 @@ from resetsweep.sweep.arms import group_label as _group_label
 from resetsweep.train import auc as _auc
 
 RunKind = Literal["sweep", "tuning", "sweep_summary"]
+# Which keys a run's end-of-run summary was read with (`read_summary`).
+SummarySchema = Literal["v1", "v2", "none"]
 Status = Literal["ok", "not_ok", "running"]
 StatusSource = Literal["inferred", "state"]
 
@@ -243,6 +246,128 @@ def _num(summary: Mapping[str, Any], *keys: str) -> float | None:
     return None
 
 
+# The keys `train.run` writes with `sink.summary` (train.py, the end of `run`). A test runs a
+# real `train.run` and compares its keys with this set, so a rename in train.py fails a test.
+SUMMARY_KEYS_V2 = frozenset(
+    {
+        "arm_id",
+        "seed",
+        "status",
+        "auc",
+        "final_success",
+        "reached_success",
+        "steps_to_first_success",
+        "success_at_start",
+        "best_success",
+        "pool_success_share",
+        "env_steps_train",
+        "env_steps_walk",
+        "env_steps_screen",
+        "env_steps_scout",
+        "wall_s",
+        "train_wall_s",
+        "eval_wall_s",
+        "train_fingerprint",
+        "optimizer_steps",
+        "optimizer_steps_planned",
+    }
+)
+# What `train.run` may write as NaN: no first success, and a pool share with no pool episode.
+# The W&B export leaves NaN values out (the first sweep's ok runs that never reached the reward
+# have no `steps_to_first_reward`), so these may be missing from a v2 summary.
+_V2_MAY_BE_NAN = frozenset({"steps_to_first_success", "pool_success_share"})
+_V2_MARKER = "reached_success"
+# The first sweep (sweep-20261126-044842) wrote these, before the audit fixes renamed the
+# first-success keys and replaced `ever_succeeded_share` (spec section 6, defect 20).
+_V1_MARKER = "reached_reward"
+
+
+class SummarySchemaError(ValueError):
+    """A run summary that fits neither summary schema, or both."""
+
+
+@dataclass(frozen=True)
+class SummaryValues:
+    """A run's end-of-run summary values, with the schema they were read with.
+
+    - `v2`: what `train.run` writes since the audit fixes (`SUMMARY_KEYS_V2`). The `v1` fields
+      are None.
+    - `v1`: the first sweep's keys. `reached_reward` and `steps_to_first_reward` count the
+      step-0 eval; `ever_succeeded_share` is not comparable between methods. The `v2` fields
+      are None.
+    - `none`: no end-of-run summary (a run that failed or is still running); every field None.
+    """
+
+    schema: SummarySchema
+    reached_reward: float | None = None
+    steps_to_first_reward: float | None = None
+    ever_succeeded_share: float | None = None
+    reached_success: float | None = None
+    steps_to_first_success: float | None = None
+    success_at_start: float | None = None
+    best_success: float | None = None
+    pool_success_share: float | None = None
+    train_wall_s: float | None = None
+    eval_wall_s: float | None = None
+    optimizer_steps: float | None = None
+    optimizer_steps_planned: float | None = None
+    train_fingerprint: str | None = None
+
+
+def read_summary(summary: Mapping[str, Any]) -> SummaryValues:
+    """The end-of-run values of a W&B summary, read with the schema its keys name.
+
+    Raises SummarySchemaError when the summary holds both schemas' marker keys, when it has an
+    AUC (a finished run) but neither marker, and when a v2 summary lacks a key `train.run`
+    always writes as a finite value."""
+    v1, v2 = _V1_MARKER in summary, _V2_MARKER in summary
+    if v1 and v2:
+        raise SummarySchemaError(
+            f"summary has both {_V1_MARKER!r} (schema v1) and {_V2_MARKER!r} (schema v2)"
+        )
+    if v2:
+        missing = sorted(SUMMARY_KEYS_V2 - _V2_MAY_BE_NAN - summary.keys())
+        if missing:
+            raise SummarySchemaError(f"schema v2 summary lacks {missing}")
+        fingerprint = summary["train_fingerprint"]
+        return SummaryValues(
+            schema="v2",
+            reached_success=_num(summary, "reached_success"),
+            steps_to_first_success=_num(summary, "steps_to_first_success"),
+            success_at_start=_num(summary, "success_at_start"),
+            best_success=_num(summary, "best_success"),
+            pool_success_share=_num(summary, "pool_success_share"),
+            train_wall_s=_num(summary, "train_wall_s"),
+            eval_wall_s=_num(summary, "eval_wall_s"),
+            optimizer_steps=_num(summary, "optimizer_steps"),
+            optimizer_steps_planned=_num(summary, "optimizer_steps_planned"),
+            train_fingerprint=str(fingerprint),
+        )
+    if v1:
+        return SummaryValues(
+            schema="v1",
+            reached_reward=_num(summary, "reached_reward"),
+            steps_to_first_reward=_num(summary, "steps_to_first_reward"),
+            ever_succeeded_share=_num(summary, "ever_succeeded_share"),
+        )
+    if summary.get("auc") is not None:
+        raise SummarySchemaError(
+            f"summary has an auc but neither {_V1_MARKER!r} (schema v1) nor "
+            f"{_V2_MARKER!r} (schema v2)"
+        )
+    return SummaryValues(schema="none")
+
+
+def summary_values(record: "RunRecord") -> SummaryValues:
+    """`read_summary` of the record's stored summary: what it holds, and which schema."""
+    return _read_summary_json(record.summary_json)
+
+
+@functools.lru_cache(maxsize=65536)
+def _read_summary_json(summary_json: str) -> SummaryValues:
+    return read_summary(json.loads(summary_json))
+
+
 def _status(state: str, summary: Mapping[str, Any]) -> tuple[Status, StatusSource]:
     # Only the sweep's state files may set status_source "state"; W&B data alone is inferred.
     if state == "running":
@@ -317,6 +442,7 @@ def parse_run(
     state: str = payload["state"]
     kind = run_kind(config, payload.get("job_type"))
     status, status_source = _status(state, summary)
+    values = read_summary(summary)  # refuses a summary that fits no schema
     common: dict[str, Any] = {
         "wandb_id": payload["id"],
         "name": payload["name"],
@@ -362,9 +488,9 @@ def parse_run(
         round=_round(kind, budget, ladder),
         auc=_num(summary, "auc"),
         final_success=_num(summary, "final_success"),
-        reached_reward=_num(summary, "reached_reward"),
-        steps_to_first_reward=_num(summary, "steps_to_first_reward"),
-        ever_succeeded_share=_num(summary, "ever_succeeded_share"),
+        reached_reward=values.reached_reward,
+        steps_to_first_reward=values.steps_to_first_reward,
+        ever_succeeded_share=values.ever_succeeded_share,
         env_steps_total=_num(summary, "env_steps/total"),
         env_steps_train=_num(summary, "env_steps_train", "env_steps/train"),
         env_steps_walk=_num(summary, "env_steps_walk", "env_steps/walk"),

@@ -1143,7 +1143,9 @@ def test_duplicate_runs_are_counted_exported_and_shown(tmp_path: Path):
         created_at="2026-11-27T00:00:00Z",
         auc=0.75,
         final_success=0.75,
-        summary_json=json.dumps({"ic/sampling_entropy": 9.0}),
+        summary_json=json.dumps(
+            {**json.loads(target.summary_json), "ic/sampling_entropy": 9.0}
+        ),
     )
     conn = _database(tmp_path / "d.sqlite", [*runs, relaunch])
     export_datasets(conn, tmp_path / "out")
@@ -1172,7 +1174,9 @@ def test_duplicate_runs_are_counted_exported_and_shown(tmp_path: Path):
 
 
 def _end_run(run: RunRecord, summary: dict[str, Any], **fields: Any) -> RunRecord:
-    return dataclasses.replace(run, summary_json=json.dumps(summary), **fields)
+    # The run's end-of-run summary stays: `summary` adds the values under test.
+    merged = {**json.loads(run.summary_json), **summary}
+    return dataclasses.replace(run, summary_json=json.dumps(merged), **fields)
 
 
 def _end_value_runs() -> list[RunRecord]:
@@ -1744,7 +1748,7 @@ def _d(
     return dataclasses.replace(
         run,
         step_budget=D_BUDGET,
-        summary_json=json.dumps(summary or {}),
+        summary_json=json.dumps({**json.loads(run.summary_json), **(summary or {})}),
         config_json=json.dumps(_FULL_UPDATE),
         **fields,
     )

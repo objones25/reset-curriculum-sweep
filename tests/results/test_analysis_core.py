@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 import numpy as np
 import pytest
+from fixtures.payloads import LADDER, first_sweep_payload, rung0_payload
 from result_factory import make_result
 
 from resetsweep.results.analysis import (
@@ -26,7 +27,13 @@ from resetsweep.results.analysis import (
     leaderboards,
 )
 from resetsweep.results.paired import paired_power
-from resetsweep.results.records import RunKind, RunRecord, Status
+from resetsweep.results.records import (
+    RunKind,
+    RunRecord,
+    Status,
+    SummarySchemaError,
+    parse_run,
+)
 from resetsweep.sweep.arms import Arm, group_label
 from resetsweep.sweep.decisions import Decision, Kind, ReasonClass, StopReason
 from resetsweep.sweep.report import build_report
@@ -104,8 +111,22 @@ def _run(
         arm_id_verified=True,
         auc_verified=None,
         config_json="{}",
-        summary_json="{}",
+        summary_json=json.dumps(
+            _first_sweep_summary(auc, reached, steps, ever) if ok else {}
+        ),
     )
+
+
+def _first_sweep_summary(
+    auc: float, reached: float, steps: float | None, ever: float | None
+) -> dict[str, float]:
+    """What the first sweep's summary held for these values (schema v1); W&B drops NaN."""
+    out = {"auc": auc, "reached_reward": reached}
+    if steps is not None:
+        out["steps_to_first_reward"] = steps
+    if ever is not None:
+        out["ever_succeeded_share"] = ever
+    return out
 
 
 def _seeds(
@@ -240,6 +261,37 @@ def test_tuning_runs_never_enter_the_table():
     (row,) = arm_rounds(runs, None)
     assert row["seeds_total"] == 1
     assert row["aucs_ok"] == [0.2]
+
+
+def test_a_new_sweep_arm_round_reads_reached_success_and_states_its_schema():
+    reached = rung0_payload(seed=0)
+    missed = rung0_payload(seed=1)
+    missed["summary"]["reached_success"] = 0.0
+    del missed["summary"]["steps_to_first_success"]  # NaN, left out of the export
+    runs = [parse_run(p, ladder=LADDER) for p in (reached, missed)]
+    (row,) = arm_rounds(runs, None)
+    assert row["summary_schema"] == "v2"
+    assert row["reached_ok"] == [True, False]
+    assert row["reached_share"] == pytest.approx(0.5)
+    assert row["steps_to_first_reward_ok"] == [4096, None]
+    assert row["ever_succeeded_share_ok"] == [None, None]
+    assert row["pool_success_share_ok"] == [None, None]
+
+
+def test_a_first_sweep_arm_round_states_schema_v1():
+    (row,) = arm_rounds([parse_run(first_sweep_payload(), ladder=LADDER)], None)
+    assert row["summary_schema"] == "v1"
+    assert row["reached_ok"] == [True]
+    assert row["steps_to_first_reward_ok"] == [4096]
+
+
+def test_an_arm_round_mixing_summary_schemas_is_refused():
+    runs = [
+        parse_run(rung0_payload(seed=0), ladder=LADDER),
+        parse_run(first_sweep_payload(seed=1), ladder=LADDER),
+    ]
+    with pytest.raises(SummarySchemaError, match="v1.*v2"):
+        arm_rounds(runs, None)
 
 
 def test_per_arm_shares_final_success_and_ci():

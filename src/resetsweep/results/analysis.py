@@ -40,7 +40,13 @@ from resetsweep.results.paired import (
     paired_power,
     sign_flip_p,
 )
-from resetsweep.results.records import RunRecord
+from resetsweep.results.records import (
+    RunRecord,
+    SummarySchema,
+    SummarySchemaError,
+    SummaryValues,
+    summary_values,
+)
 from resetsweep.sweep.arms import group_label
 from resetsweep.sweep.duplicates import RunKey, duplicate_classes
 from resetsweep.sweep.report import REPORT_FORMAT
@@ -130,6 +136,41 @@ def _ok_values(runs: Sequence[RunRecord], field: str) -> list[float]:
     return out
 
 
+def _arm_round_schema(
+    label: str, round: int, ok_runs: Sequence[RunRecord]
+) -> tuple[SummarySchema | None, list[SummaryValues]]:
+    """The one summary schema of the arm-round's ok runs (None when it has none) and each ok
+    run's summary values. A sweep is one schema; a mix, or an ok run with no end-of-run
+    summary, raises SummarySchemaError."""
+    values = [summary_values(r) for r in ok_runs]
+    for r, v in zip(ok_runs, values, strict=True):
+        if v.schema == "none":
+            raise SummarySchemaError(
+                f"run {r.wandb_id} is ok but has no end-of-run summary"
+            )
+    schemas: list[SummarySchema] = sorted({v.schema for v in values})
+    if len(schemas) > 1:
+        raise SummarySchemaError(
+            f"arm {label} round {round} mixes summary schemas {schemas}"
+        )
+    return (schemas[0] if schemas else None), values
+
+
+def _reached(r: RunRecord, v: SummaryValues) -> float:
+    """The run's reached flag in its own schema: `reached_success` (v2, the step-0 eval does
+    not count) or the stored `reached_reward` column (v1, it does)."""
+    name = "reached_success" if v.schema == "v2" else "reached_reward"
+    value = v.reached_success if v.schema == "v2" else r.reached_reward
+    if value is None:
+        raise ValueError(f"run {r.wandb_id} is ok but has no {name}")
+    return value
+
+
+def _steps_to_first(r: RunRecord, v: SummaryValues) -> float | None:
+    """`steps_to_first_success` (v2) or the stored `steps_to_first_reward` column (v1)."""
+    return v.steps_to_first_success if v.schema == "v2" else r.steps_to_first_reward
+
+
 def _one_run_per_seed(
     label: str, round: int, runs: Sequence[tuple[int, RunRecord]]
 ) -> tuple[list[tuple[int, RunRecord]], list[str]]:
@@ -187,7 +228,9 @@ def _arm_round_row(
     ok_runs = [r for _, r in ok]
     aucs = _ok_values(ok_runs, "auc")
     finals = _ok_values(ok_runs, "final_success")
-    reached = _ok_values(ok_runs, "reached_reward")
+    schema, values = _arm_round_schema(label, round, ok_runs)
+    reached = [_reached(r, v) for r, v in zip(ok_runs, values, strict=True)]
+    v2 = schema == "v2"
     iqm_auc = ci_low = ci_high = iqm_final = reached_share = zero_share = None
     if aucs:
         iqm_auc = iqm(np.asarray(aucs))
@@ -219,8 +262,14 @@ def _arm_round_row(
         "aucs_ok": aucs,
         "finals_ok": finals,
         "reached_ok": [v > 0 for v in reached],
-        "steps_to_first_reward_ok": [r.steps_to_first_reward for r in ok_runs],
-        "ever_succeeded_share_ok": [r.ever_succeeded_share for r in ok_runs],
+        "steps_to_first_reward_ok": [
+            _steps_to_first(r, v) for r, v in zip(ok_runs, values, strict=True)
+        ],
+        "ever_succeeded_share_ok": [
+            None if v2 else r.ever_succeeded_share for r in ok_runs
+        ],
+        "pool_success_share_ok": [v.pool_success_share for v in values],
+        "summary_schema": schema,
         "iqm_auc": iqm_auc,
         "ci_low": ci_low,
         "ci_high": ci_high,
@@ -252,14 +301,25 @@ def arm_rounds(
 
     Counts cover that one run per seed (`seeds_total` = ok + not ok + running).
     Statistics use the ok runs only, in seed order (so a retry, seed >= 1000, comes last):
-    `aucs_ok`, `finals_ok`, `ok_seeds`, `reached_ok`, `steps_to_first_reward_ok` and
-    `ever_succeeded_share_ok` are aligned lists; `seeds` and `wandb_ids` list every run.
+    `aucs_ok`, `finals_ok`, `ok_seeds`, `reached_ok`, `steps_to_first_reward_ok`,
+    `ever_succeeded_share_ok` and `pool_success_share_ok` are aligned lists; `seeds` and
+    `wandb_ids` list every run.
+
+    `summary_schema` names the summary keys the ok runs were read with
+    (`records.SummaryValues`; None without an ok run), and the first-success columns follow
+    it. Schema v2 (`train.py` since the audit fixes): `reached_ok` and `reached_share` are
+    `reached_success`, which does not count the step-0 eval, `steps_to_first_reward_ok` is
+    `steps_to_first_success`, `ever_succeeded_share_ok` is all None and
+    `pool_success_share_ok` holds the pool success share. Schema v1 (the first sweep):
+    `reached_reward` and `steps_to_first_reward`, which count the step-0 eval, the
+    ever-succeeded share, and `pool_success_share_ok` all None.
     `ci_low`/`ci_high` (95% bootstrap of the IQM, seed 0) need two ok seeds.
     `max_round_reached` is the highest round at which the arm has any run.
 
     Raises ValueError for a sweep run without labels, round or seed, an ok run without an AUC,
     final success or reached flag, one seed run under two arm ids at one round, and an arm
-    whose ids disagree in, or are all missing from, `arm_status`.
+    whose ids disagree in, or are all missing from, `arm_status`; SummarySchemaError (a
+    ValueError) for an ok run with no end-of-run summary and an arm-round that mixes schemas.
     """
     by_arm: dict[str, list[tuple[int, int, RunRecord]]] = {}
     for r in runs:

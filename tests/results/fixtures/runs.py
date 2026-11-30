@@ -92,7 +92,14 @@ def make_run(
         arm_id_verified=True,
         auc_verified=None,
         config_json="{}",
-        summary_json=json.dumps(dict(summary or {})),
+        # An ok run's end-of-run summary in the first sweep's keys (schema v1), as its
+        # fields hold them; `summary` adds to it.
+        summary_json=json.dumps(
+            {
+                **({"auc": auc, "reached_reward": float(auc > 0)} if ok else {}),
+                **(summary or {}),
+            }
+        ),
         error=error,
     )
 
