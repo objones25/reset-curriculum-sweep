@@ -1,5 +1,7 @@
 # Reset-curriculum sweep: design
 
+Sections 6 and 7 (ranking, scheduler) and parts of 5.3–5.6 are superseded by docs/superpowers/specs/2026-11-28-sweep-audit-fixes-design.md.
+
 Date: 2026-11-24. Status: draft for approval.
 
 ## 1. Intent

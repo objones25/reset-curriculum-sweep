@@ -13,7 +13,7 @@ A sweep of reset-curriculum methods for GPU MuJoCo PPO, run on one RunPod pod un
   the steps; above rung 0, arms that are clearly beaten on at least 2 common seeds are pruned
   at seed-level checkpoints, and a group with a failure storm or a failed `uniform` halts. Rung sizes are set from calibration
   measurements and the remaining budget, not hard-coded: the whole expected ladder (rung 0, the
-  promoted arms and their expansions, with 1, 3 and 5 seeds) is sized to cost 90% of what
+  promoted arms and their expansions, with 2, 3 and 5 seeds) is sized to cost 90% of what
   calibration leaves, each job weighted by its measured calibration-probe slowdown. Task variants and other `p_task` values join at rung 1; `inverted(x)`
   controls and the dense tasks run only for finalists. If the rung-0 budget would fall below
   `SWEEP_MIN_R0_STEPS` (default 2,000,000 env steps) the sweep refuses to start.
@@ -135,6 +135,34 @@ SHA is recorded in the ledger.
 The launcher prints the pod id, the hourly cost, `max_hours`, the W&B project, the resume command
 and the volume delete command.
 
+### Pilots and the learnability gate
+
+A pilot is a fixed list of jobs with no selection: groups x arms x variants x seeds, all at the
+spec's `budget_steps`. `sweep-launch --pilot PATH` sets `SWEEP_PILOT=PATH` on the pod, and
+`sweep-run` runs the pilot through the same calibration, worker pool, budget guard and ledger
+as a sweep. Run it with `--dry-run` first. Pilot seeds must lie in [10000, 11000), apart from
+every sweep seed. The pilot writes `pilot_report.json` to its state dir and, for a spec with
+`gate = true` whose every job finished, `learnability.json`: the gate file. An unfinished gate
+pilot writes no gate file; launch it again on the same volume to resume it.
+
+A full sweep (not smoke, not a pilot) checks the gate file before it calibrates, and exits 8
+when the file is missing or unreadable, when its spec name, `spec_sha256` or `budget_steps`
+differ from the spec at `SWEEP_LEARNABILITY_SPEC` as it is now, when its settings cannot run on
+this sweep, when no sparse task passed or one has no verdict, or when its `budget_steps` is
+above the sweep's rung-1 budget. The sweep runs each admitted family at the gate's `num_envs`
+and learning rate, leaves out each task that failed (with a log line), and expands a task
+variant only if its group passed. On resume, a gate other than the one the sweep started with
+also exits 8.
+
+Settings `sweep-run` reads for this:
+
+| Variable | Meaning |
+|---|---|
+| `SWEEP_PILOT` | Pilot spec to run instead of a sweep (set by `--pilot`). Not with `SWEEP_SMOKE=1`. |
+| `SWEEP_LEARNABILITY_FILE` | Gate file of a full sweep. Default `/workspace/pilot-learnability/learnability.json`, where `--pilot pilots/learnability.toml` writes it. |
+| `SWEEP_LEARNABILITY_SPEC` | Spec the gate file must come from. Default `pilots/learnability.toml`, relative to the checkout. |
+| `SWEEP_TIE_SEED` | Seed of the scheduler's random tie draws, an integer in [0, 2**64). Unset: drawn at first start. Saved in `scheduler.json` and `sweep_meta.json`; on resume a different value exits 2. The launcher does not pass it. |
+
 ### Flags
 
 | Flag | Meaning |
@@ -252,12 +280,15 @@ launcher as orphaned, with the same command.
 
 `sweep-run` (on the pod): 0 finished (also when it stopped at the budget or 300 s before the
 bootstrap's deadline, `SWEEP_DEADLINE_EPOCH`, having written the report); 128 + signal number
-after SIGTERM/SIGINT (workers killed, state saved, report written); 2 bad settings; 3 budget already spent, or calibration
+after SIGTERM/SIGINT (workers killed, state saved, report written); 2 bad settings (a bad
+`SWEEP_PILOT` spec, or a `SWEEP_TIE_SEED` other than the saved one, included); 3 budget already spent, or calibration
 produced no usable measurement; 4 state dir made by another mode or arm set or on another commit
 (`REPO_REF`, recorded in `sweep_meta.json`; skipped when unset, as in local runs), or scheduler state
 without its calibration; 5 the rung-0 budget would be below `SWEEP_MIN_R0_STEPS` (the log names
 the numbers and the knobs: fewer tasks, fewer arms, fewer seeds); 6 the device is the CPU on a
-RunPod pod (`RUNPOD_POD_ID` set). Before the GPU tests, `scripts/pod_bootstrap.sh` runs a CUDA
+RunPod pod (`RUNPOD_POD_ID` set); 7 the report was written with an `error` (the saved state
+contradicts its decision log); 8 the learnability gate refused the sweep (see "Pilots and the
+learnability gate"). Before the GPU tests, `scripts/pod_bootstrap.sh` runs a CUDA
 gate (`torch.cuda.is_available()` and `warp.is_cuda_available()` must both be true); if it
 fails, the bootstrap exits and the pod deletes itself. `scripts/pod_bootstrap.sh` exits 1 if it refuses
 to start, 124 if a step hit the deadline, 137 if a step ignored TERM and was killed, otherwise
@@ -310,7 +341,8 @@ of the grid is.
 
 The export also derives, without changing any analysis table: on `runs` and `arm_rounds` the
 first reward with the step-0 evaluation set apart (`first_reward_after_start`,
-`reward_at_start`; `train.py`'s `steps_to_first_reward` counts that evaluation), whole-run
+`reward_at_start`; the first sweep's `steps_to_first_reward` counts that evaluation, while
+`train.py` now reports `steps_to_first_success`, which does not), whole-run
 throughput, effective pool share, turnover, fallback share, update completion, transfer gap,
 inert and KL-stopped shares, the side-model premium, wall time against `uniform` of the same
 task group and round, and `auc_equal_wall`, an approximate AUC over equal wall-clock time

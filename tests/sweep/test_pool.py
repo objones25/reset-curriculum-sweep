@@ -680,8 +680,8 @@ def counting_warm_up(log: Path) -> None:
 
 
 def test_the_pool_starts_warm_workers_so_jobs_pay_no_startup() -> None:
-    # The test names the log and hands it to the warm-up: a forkserver worker's parent is the
-    # server, not this process, so the worker cannot derive the name from its parent pid.
+    # The test names the log and hands it to the warm-up, so the worker never has to derive
+    # the name itself (this pool uses the default start method, spawn).
     log = Path(tempfile.gettempdir()) / f"resetsweep-test-warm-{os.getpid()}.log"
     log.unlink(missing_ok=True)
     with WorkerPool(

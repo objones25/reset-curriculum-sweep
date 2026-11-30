@@ -1798,7 +1798,7 @@ Spec §6.
       TASK: ClassVar[int] = 0; POOL: ClassVar[int] = 1; FALLBACK: ClassVar[int] = 2
       def __init__(self, num_envs: int, device: str) -> None
       def note(self, env_ids: Tensor, source: Tensor | int) -> None   # one code per row, or one for all
-      def pool_fell_back(self, n: int) -> None        # n of this window's pool resets were served from the task start
+      def fell_back(self, env_ids: Tensor) -> None    # these envs, noted POOL in this reset, were served from the task start (replaced pool_fell_back(n), task 13 review)
       def settle(self, outcomes: Outcomes) -> None    # full episodes only, by the source their env was started from
       def take(self) -> dict[str, float]              # this window, then zeroed; keys below
       def pool_success_share(self) -> float           # cumulative; NaN before any full pool episode
@@ -1844,8 +1844,9 @@ Spec §6.
       led.settle(make_outcomes(env_ids=[0, 1], success=[True, True], full=[False, False]))
       assert led.take()["episodes/pool_n"] == 0 and math.isnan(led.pool_success_share())
 
-  def test_pool_fallback_moves_counts(): ...   # note 5 pool; pool_fell_back(2) -> resets/pool 3, resets/fallback 2
-  def test_pool_fell_back_more_than_the_pool_is_an_error(): ...   # ValueError
+  def test_pool_fallback_moves_counts(): ...   # note 5 pool; fell_back(2 of those env ids) -> resets/pool 3, resets/fallback 2
+  def test_pool_fell_back_more_than_the_pool_is_an_error(): ...   # an env not noted POOL in this reset fails the window
+  # As built (task 13 review): pool_fell_back(n) became fell_back(env_ids); the tests are in tests/test_reset_ledger.py (test_only_the_fallen_back_envs_leave_the_pool, test_falling_back_an_env_*)
 
   def test_logged_task_share_matches_p_task(make_ctx):                         # AUDIT section 6, measurements
       ctx = make_ctx(p_task=0.2, num_envs=20_000)
@@ -2250,7 +2251,7 @@ Spec §5.7.
 - Test: `tests/tasks/test_canonicalize.py`, `tests/methods/test_visited.py`, `tests/methods/test_buffer_scored.py`, `tests/tasks/test_arm.py`
 
 **Interfaces:**
-- Consumes: `ResetLedger.pool_fell_back` (task 13).
+- Consumes: `ResetLedger.fell_back` (task 13; it replaced `pool_fell_back(n)`).
 - Produces:
   ```python
   # tasks/base.py
@@ -2294,7 +2295,7 @@ Spec §5.7.
       assert task._contacts._sim is None                                    # was built on the first offer
   ```
 - [ ] **Step 2: Run.** `uv run pytest tests/methods/test_visited.py tests/methods/test_buffer_scored.py tests/tasks/test_arm.py -q`. Expected: the new tests FAIL (`is_valid_calls == 10`).
-- [ ] **Step 3: Implement.** `Visited._write` calls `prepare_candidates(..., full=False)`. `Visited._draw(k, size)`: draw `k` rows, run `task.is_valid` on them, redraw the rejected rows, at most `DRAW_TRIES` rounds; fill what is left from `task.sample_start`, call `ctx.resets.pool_fell_back(n)` and count them. `SlotBuffer._promote`: draw the candidates, check them, redraw the rejected ones up to `DRAW_TRIES` rounds, and replace only the targets that got a valid candidate. `OwnSuccess._store` keeps its full check (`own_success.py:273`): it runs once per captured trajectory.
+- [ ] **Step 3: Implement.** `Visited._write` calls `prepare_candidates(..., full=False)`. `Visited._draw(k, size)`: draw `k` rows, run `task.is_valid` on them, redraw the rejected rows, at most `DRAW_TRIES` rounds; fill what is left from `task.sample_start`, call `ctx.resets.fell_back(env_ids)` on the env ids filled that way and count them. `SlotBuffer._promote`: draw the candidates, check them, redraw the rejected ones up to `DRAW_TRIES` rounds, and replace only the targets that got a valid candidate. `OwnSuccess._store` keeps its full check (`own_success.py:273`): it runs once per captured trajectory.
 - [ ] **Step 4: Run.** `uv run pytest -q -m "not slow"`. Expected: PASS. Then the gate.
 - [ ] **Step 5: Commit.** `perf(methods): validate starts where they are used, not every visited state offered`
 
@@ -2736,7 +2737,7 @@ Spec §4.11. Tests over tasks 1–8 on whole simulated sweeps: a failure here is
 
 **Interfaces:**
 - Consumes: from `sweep_sim` (task 7) `synthetic_arms`, `World`, `new_scheduler`, `drive`, `run_sweep`, `result_of`, `isolated_failures`, `failure_storm`, `jobs_and_steps`, `planned_jobs_and_steps`, `sim_arm_id`; `selection.Candidate`, `select` (task 1); `scheduler.arm_key`, `score_family`, `PROTECTED_METHODS` (task 4).
-- Produces: `python tests/sweep/sweep_sim.py` runs one fixed sweep (`tie_seed=3`, `noise_seed=3`, `gains=(0.3, 0.6, 1.0)`, isolated failures at 0.05) and prints one JSON object: `{"snapshot": <every arm's label, rung, status and stop_reason, and every decision, in log order>, "set_order": list({arm.label() for arm in synthetic_arms()})}`. The second key is the guard: it shows the interpreter's set order.
+- Produces: `python tests/sweep/sweep_sim.py` runs one fixed sweep (`tie_seed=3`, `noise_seed=3`, `gains=(0.0, 0.6, 1.0)`, isolated failures at 0.05; with gains 0.0 at rung 0 the sweep makes a tie draw, which `(0.3, 0.6, 1.0)` did not) and prints one JSON object: `{"snapshot": <every arm's label, rung, status and stop_reason, and every decision, in log order>, "set_order": list({arm.label() for arm in synthetic_arms()})}`. The second key is the guard: it shows the interpreter's set order.
 
 - [ ] **Step 1: Write the tests.** Helpers: `_world(arms, seed, gains, fail=...)` as in task 7; `_statuses(s)` maps each label to `(rung, status, stop_reason)`; `_decisions(s)` is the decisions with `n_results` removed, sorted by `(group, rung, kind, reason, stopped)`; `_slots_issued(s, in_flight)` gives, per (group, rung) and arm, the slots with a result or a job in flight there (a slot counts as issued from its first attempt).
   ```python

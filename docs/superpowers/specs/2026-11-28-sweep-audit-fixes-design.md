@@ -78,7 +78,7 @@ Three pure modules carry the rules; `scheduler.py` stays the state machine and c
 - `sweep/decisions.py`: the decision record and its JSON codec (§4.8).
 - `sweep/duplicates.py`: the duplicate-training detector (§5.8).
 
-All settings sit in one frozen `SchedulerConfig`. The state file moves to version 3; a version-2 state is refused with a message (the old sweep is finished, so no migration is written).
+All settings sit in one frozen `SchedulerConfig`. The state file moves to version 4 (`_STATE_VERSION` in `sweep/scheduler.py`, Task 6); a state of any other version, 3 included, is refused with a message naming it (the old sweep is finished, so no migration is written).
 
 ### 4.3 Promotion (R1–R5, R8, R11)
 
@@ -107,9 +107,10 @@ All settings sit in one frozen `SchedulerConfig`. The state file moves to versio
 - *Decision: `tie_share = 0.5`. When more than half of the quota would be filled by a draw, the round has not ranked the group. In maze_narrow's Round 1 (9 arms above zero, 53 tied at zero, quota 21: W2 §3.1) the arms above the zero bucket go through on evidence and the remaining places are stratified.*
 
 **Stratified promotion (D1, R3, R4).** The places left after the arms above the tied bucket (`quota − above`) are filled from the tied bucket, in priority order: first one arm for each method that has no promoted arm yet, then one arm for each score family that has none, then the remaining places by priority (the seeded draw). Every choice uses the per-arm priority below. Coverage never goes beyond the quota. The score family is `arm.score`, or `none`. Under that definition a group has at most 10 score families: `success_band`, `slope`, `critic_loss`, `critic_value`, `success_classifier`, `rnd`, `random`, `visit_count`, `steps_to_reward` and `none` (counted from `arm_space("rung0")` for `maze`; `inverted` appears only at the final rung, where no cut follows). A rung-0 group has 8 non-protected methods.
-- **Duplicates count once (review 1, worst case 6).** Arms of one exact-duplicate class (§5.8) are one candidate for coverage: picking a member covers the methods and score families of every member of its class, and no second member of the class is picked in the two coverage passes. Under a flat score, the score arms of one method train identically, so without this rule coverage of the score families would spend places on replicates of one experiment. The duplicate detector supplies the classes.
+- **Duplicates count once (review 1, worst case 6).** Arms of one exact-duplicate class (§5.8) are one candidate for score-family coverage: picking a member covers the score families of every member of its class, and the family pass picks no second member of the class.
+  - *Ruling (Task 8, controller): method coverage is credited only to the method of the member actually promoted, not to every method in its class. Arms identical at a short rung can diverge later, so the method pass may pick a second member of a class for a method no promoted arm has yet. "No second member" therefore holds for the family pass only (`sweep/selection.py`, module docstring).* Under a flat score, the score arms of one method train identically, so without this rule coverage of the score families would spend places on replicates of one experiment. The duplicate detector supplies the classes.
 - **When the quota is too small for coverage.** The passes stop when the places are filled. The decision records each method and score family of the tied bucket that has no promoted arm (`uncovered_methods`, `uncovered_families`), so a method that leaves the group this way leaves by an explicit recorded rule (R4).
-  - *Decision (changed twice by review 1; controller ruling R-A on the re-review): coverage within the quota, with no extension. The first revision extended the quota for coverage, capped at `min(n_methods + n_score_families, ceil(0.5 × quota))`, and made the ladder plan for the cap. The re-review found that this inflated the plan from 847 to 1,544 final arms and so shrank the rung-0 budget the ladder can afford, which works against defect 16 (Round 1 too short). Within the quota the ladder's `ceil(n / eta)` winners per group (`sweep/ladder.py:55`) stay exact and the budget cannot grow. The cost is that D1's "at least one arm per method and per score family" holds only when the quota has room for it: a 62-arm rung-0 group (quota 21) needs at most 8 + 10 = 18 places and always has them; a group of 12 arms of 4 methods (quota 4) covers its methods and may leave families out, and records them.*
+  - *Decision (changed twice by review 1; controller ruling R-A on the re-review): coverage within the quota, with no extension. The first revision extended the quota for coverage, capped at `min(n_methods + n_score_families, ceil(0.5 × quota))`, and made the ladder plan for the cap. The re-review found that this inflated the plan from 847 to 1,544 final arms and so shrank the rung-0 budget the ladder can afford, which works against defect 16 (Round 1 too short). Within the quota the ladder's `ceil(n / eta)` winners per group (`sweep/ladder.py:55`) stay exact and the budget cannot grow. The cost is that D1's "at least one arm per method and per score family" holds only when the quota has room for it: a rung-0 group has 65 arms, 63 of them non-protected (counted from `arm_space("rung0")`, with Task 16's `own_success` arms), so its quota is 21; it needs at most 8 + 10 = 18 places and always has them; a group of 12 arms of 4 methods (quota 4) covers its methods and may leave families out, and records them.*
 - Arms in buckets below the tied one are cut on evidence. A method therefore leaves a group only below a non-zero cut, or by this recorded rule (R4).
 - Expansions (R11) are candidates like any other: a `p_task` variant shares its original's method and score family, so the two are exchangeable in the draw.
 
@@ -146,9 +147,9 @@ An arm is pruned when its upper bound is below the best lower bound in its group
     |---|---|---|---|---|---|
     | 8 (3) | 5.4 × 10⁻⁵ | 5.4 × 10⁻⁴ | 0.0058 | 0.056 | 0.92 |
     | 20 (5) | 1.4 × 10⁻⁶ | 1.4 × 10⁻⁵ | 0.0026 | 0.025 | 0.999 |
-    | 62 (16) | 2 × 10⁻¹⁸ | under 10⁻¹⁷ | 4.6 × 10⁻⁸ | 4.6 × 10⁻⁷ | 0.9999998 |
+    | 65 (17) | 1.2 × 10⁻¹⁹ | 1.2 × 10⁻¹⁸ | 1.4 × 10⁻⁸ | 1.4 × 10⁻⁷ | 0.9999997 |
 
-    *Acrobot: 121 of its 214 runs failed in the sweep (60 of 152 first attempts and 61 of 62 retries, W2 §3.5), 56%. Its rung-0 group has 64 arms, so the first checkpoint counts 64 and halts at 16 failures: with `p` = 0.56 the probability is 0.9999998, and 0.994 even at the 39% first-attempt rate. Acrobot therefore halts at its first checkpoint, after one seed of each of its 64 arms. The sweep had one failed arm outside acrobot in about 3,900 runs, far below 1%.*
+    *Acrobot: 121 of its 214 runs failed in the sweep (60 of 152 first attempts and 61 of 62 retries, W2 §3.5), 56%. Its rung-0 group has 65 arms (with Task 16's `own_success` arms), so the first checkpoint counts 65 and halts at 17 failures: with `p` = 0.56 the probability is 0.9999997, and 0.989 even at the 39% first-attempt rate (recomputed for 65 arms with `scipy.stats.binom`). Acrobot therefore halts at its first checkpoint, after one seed of each of its 65 arms. The sweep had one failed arm outside acrobot in about 3,900 runs, far below 1%.*
   - *Decision: a halted group stays halted for the sweep. A fix changes the run settings and so the arm ids, so resuming it is a new sweep.*
 - **Anchor failure.** A group whose `uniform` arm has no ok seed at the rung's last checkpoint is halted with the cause `anchor_failed`. This replaces the anchorless-group path (`scheduler.py:428-443`).
 
@@ -264,6 +265,7 @@ Now: the switch is permanent on the first reward of any env (`methods/phased.py:
 **Rule.** Switch when the inner `own_success` holds at least 4 trajectories and at least 2.0 episode lengths have passed.
 - *Decision: 4 trajectories (a quarter of the table) of real successes. A dense reward at step 1 and a single fluke no longer switch. The method cannot switch at once.*
 - *Decision: if no success ever comes, the method stays in its first phase, and that is reported (`never_switched`). An exploit phase with nothing stored would be plain PPO, so "never" is the correct outcome there, and it is declared instead of hidden.*
+  - As built, "reported" is `results/derived.py`'s `inert`: True for a `phased` run whose logged `method/phase` is 0 (and for an `own_success` run with `method/trajectories` 0). The dashboard export surfaces it as `inert_share`. No key named `never_switched` exists.
 
 ### 5.6 Side models (W4 §11.6)
 
@@ -275,9 +277,12 @@ Now: the switch is permanent on the first reward of any env (`methods/phased.py:
 
 Now: every offer runs `task.is_valid` on every env (`methods/visited.py:86-88`), which for `arm` and `claw` is a CPU contact pass in chunks of 128 (`tasks/arm.py:163-169`, `tasks/contacts.py:10`, `:53-60`).
 
-Fix: offers use a cheap check (finite and inside the start box). The full check runs where a state becomes a start: at promotion into the slot table, and at the draw for `visited`, with a bounded redraw and a fallback to the task start. `VecEnv` already validates every start (`sim/env.py:242`).
+Fix: offers use a cheap check (`tasks/base.py` `cheap_valid`: finite and inside the start box, or the task's own `CheckedCheaply.cheap_valid` hook when it has one). The full check runs where a state becomes a start: at promotion into the slot table, and at the draw for `visited`, with a bounded redraw and a fallback to the task start. `VecEnv` already validates every start (`sim/env.py:242`).
 
 The regression test counts full checks per offer (zero), not seconds.
+
+- **The `CheckedCheaply` hook.** `ramp` uses it: its `is_valid` pads the start box along the track, because its soft end stops accept a cart slightly past the joint range, and the plain box would drop such states. Its `cheap_valid` is that simulator-free padded `is_valid`.
+- **Invariant:** for every task, `is_valid ⇒ cheap_valid`: the cheap check is never stricter than the full one. `test_the_cheap_check_is_never_stricter_than_the_full_check` (`tests/tasks/test_canonicalize.py`) enforces it.
 
 ### 5.8 Duplicate training and inertness (defect 13)
 
@@ -295,14 +300,20 @@ The regression test counts full checks per offer (zero), not seconds.
   - *Decision: an episode-level share, not a per-start share, because a start's identity ends when its slot is replaced, and any per-start measure inherits the churn. It also gives every method, plain PPO included, the same measure on task-start episodes.*
 - **`visited`** gets the same episode measures through the ledger; its draws keep ic id −1 (`visited.py:124-126`).
 - **Sampling entropy.** It is a constant for the population methods (`_population.py:185-188`). It leaves the method contract. Methods with a non-uniform draw log `effective_pool_share` (exp of the draw's entropy over the pool, divided by the pool size) and `max_draw_prob`.
+- **`trusted_share`, per method** (W4 §11, instrument 2), as built:
+  - `buffer_scored`: the share of filled slots it trusts, which needs both the score's trust and `min_count` fresh outcomes since the slot was promoted (`methods/buffer_scored.py` `_trusted`);
+  - `ball`, `genetic` and `walk`: the share of the population the score trusts (`methods/_population.py`);
+  - `own_success`: stored states the score trusts over the stored states, and NaN without a score.
 - **Wall time (defect 22).** `perf/wall_s` runs from the top of `run()` and includes every earlier eval (`train.py:712`, `:806`). Added: `perf/train_wall_s` and `perf/eval_wall_s`, and both in `RunResult`.
 
 ## 7. Training safety
 
 - **NaN guard (defect 14).** Once per iteration, and before each optimizer step, the run checks the observations, rewards, values, losses and parameters. The first non-finite value raises `NonFiniteError` with a diagnosis: what, the iteration and step count, the largest |observation| and its dimension, the largest |qvel|, and the last finite losses, KL, entropy and log-std. The pool records it as `non_finite`; the scheduler does not retry it (§4.5).
+  - As built (Tasks 22–23): the guard also acts inside the rollout. `_collect_guarded` (`train.py`) turns a `ValueError` raised mid-rollout into `NonFiniteError(what="obs")` when the env's current observation is non-finite. `ppo_update` refuses an optimizer step on a non-finite gradient norm (`what="gradients"`).
 - **Optimizer steps (defect 18).** `ppo_update` already returns `n_minibatches` (`ppo/update.py:184`). Added: cumulative steps taken and planned, both in `RunResult`, a per-arm column in the report, and a group flag when the arms' mean step shares differ by more than 1.5×.
   - *Decision: report and flag; do not equalise. Whether to match steps or change the KL policy is investigation I5's decision.*
 - **KL policy (defect 17).** `PPOConfig.kl_policy`: `stop` (the current rule, the default), `adaptive_lr` or `off`. *Its value for the next sweep is deferred to I2 and I5.*
+  - `adaptive_lr` follows rsl_rl 5.5.2 `rsl_rl/algorithms/ppo.py` `update()`, lines 253-256, as cited in `ppo/update.py`: the rate a minibatch's KL sets applies to that minibatch's own step, a KL of exactly 0 does not raise it, and the KL thresholded is the k3 sample estimate, not rsl_rl's analytic Gaussian KL, so the schedule approximates rsl_rl's.
 - **Action cost (defect 17).** The six task modules hard-code `_ACTION_COST = 0.01` (for example `tasks/pendulum.py:42`). It becomes the task setting `action_cost`, default 0.01, so I2 can run without it.
 
 ## 8. The analysis pipeline
@@ -315,16 +326,32 @@ The regression test counts full checks per offer (zero), not seconds.
 - **Seed policy.** There is no group-wide common count (`report.py:406`). Each arm is scored on all its ok seeds.
   - *Decision: all ok seeds, because the allocation gives every arm of a complete group the same seeds, so a common count would only ever truncate to the arm with a failed seed. An arm short of seeds is flagged.*
 - New tables: stops per group, method and reason (R12); duplicate classes; optimizer steps per arm.
+- **As built (Task 9, controller rulings; `sweep/report.py`, module docstring):**
+  - `report_format` is 2.
+  - An arm with fewer ok seeds than the anchor is shown but not ranked, which is stricter than flagging it.
+  - A complete group whose `uniform` anchor is short of its planned final seeds is listed as "complete, not ranked".
+  - A report with an `error` ranks nothing.
+  - The overall table is split by `n_tasks`, the number of groups a configuration's score counts, since rows with different counts are not comparable.
+  - Ranks and normalised scores are descriptive: no test of differences is made at 5 seeds (§8.3).
+  - `optimizer_step_imbalance` is checked over the ranked arms only.
 
 ### 8.2 The cross-check (defect 23)
 
 The report's arm rows carry `arm_id`. `cross_check` matches on it, and a report arm with no leaderboard row, or the reverse, is a problem line (now a `continue`: `results/analysis.py:578-580`). A report without `seed_policy` is answered with one problem line, "not comparable", so the old sweep's report cannot produce a false match.
 
+As built (Task 25), the checked exception rules, as `check_against_report`'s docstring (`results/analysis.py`, called by `cross_check`) states them:
+- the leaderboards may hold several rounds: each report group is compared at its own rung, rows above that rung are a problem, rows below it are not compared;
+- a report row with no ok seed, and at the final round with authoritative statuses a row that is not live, must have no leaderboard row;
+- `normalised` is compared only where the report ranks the arm;
+- the order is checked only in complete, ranked groups of a report without an `error`, as tie blocks;
+- the statuses `not comparable` and `nothing compared` (no problem, but no arm compared) both block publishing: only `match` and `not checked` can be published (`results/questions.py`).
+
 ### 8.3 Paired statistics and power (defects 24–26)
 
 - **The leaderboard** scores each arm on its own ok seeds and compares it with `uniform` on the seeds they share (`analysis.py:428` now truncates the whole group).
 - **Pairs (review 1, worst case 7).** Two arms are paired on base seed (`seed % 1000`). An infrastructure reissue keeps its seed (§4.5), so only a training-failure retry (seed ≥ 1000) lies outside the seed block of the other arm's run, and a pair is kept only when both sides ran the same seed: both on the slot's own seed, or both retried on the same base with the same attempt. Every other pair on a base is left out and counted (`n_excluded_retries` on the row).
-- **The test** is an exact paired sign-flip test on the per-seed differences.
+- **The test** is an exact paired sign-flip test on the per-seed differences. `raw_diff_vs_uniform` is now that paired mean difference (the same value as `mean_diff_vs_uniform`).
+- **The final-round normalisation scale** (Task 26) is set by, and given to, the arms with at least as many ok seeds as `uniform`, the same set the report ranks; an arm short of seeds has `normalised` None.
 - **Power is stated with every verdict:** the smallest two-sided p the seed count can reach (2 / 2ⁿ) and the simulated power.
   - With 5 paired seeds the smallest p is 0.0625, so at 0.05 the test cannot reject. **The sweep's own final round therefore gives no "better" or "worse" verdict.** It reports the paired difference and says so.
   - *Decision: a verdict needs at least 8 paired fresh seeds (confirmation, I7). A throwaway simulation of the test gave power 0.94 at 8 seeds for an effect of 1.5 sd of the differences, 0.65 for 1.0 sd, and a false-positive rate of 0.043.*
@@ -336,12 +363,20 @@ The report's arm rows carry `arm_id`. `cross_check` matches on it, and a report 
 
 A task group passes when some ok pilot run, plain PPO included, has an eval after step 0 with success of at least 0.02 and at least 0.02 above its own step-0 success.
 - *Decision: 0.02 (about 10 of 512 episodes), not "non-zero". The dead acrobot peaked at 3 of 512 (AUDIT §3.15), and ramp_deceptive succeeds 12% of the time untrained (W3 §2), so both a floor and a rise are needed.*
-- A group whose pilot meets the storm rule (§4.5) fails with the reason `failure_storm`.
+- A group whose pilot meets the storm rule (§4.5) fails with the reason `failure_storm`. The storm is counted per seed level (a base seed), as the sweep counts per slot, not pooled over the pilot (Task 10; `sweep/learnability.py`).
 - The verdicts are written to `learnability.json` with the budget, env count and PPO settings they were measured at.
 
 ### 9.2 Enforcement
 
 A sweep that is not a smoke run reads `learnability.json` (`SWEEP_LEARNABILITY_FILE`). Without it, it does not start. A task that failed is left out, with a log line. A verdict measured at a longer budget than the sweep's first rung, or with other PPO settings or env count, is stale and the sweep does not start. Task variants (`sweep/arms.py:60-63`) are groups of their own: a variant without a pass is not expanded.
+
+**As built (owner decision D1, 2026-11-29, and the Task 11 rulings; `sweep/main.py`, module docstring):**
+- The gate's `budget_steps` may be up to the sweep's **rung-1** per-run budget (`rungs[1]`); the gate is stale only when `budget_steps` is above it. Slow groups (arm_sparse, maze and maze_infeasible learn only by about 24M steps) are therefore promoted at rung 0 by the no-evidence rule (§4.3).
+- The sweep adopts the gate file's per-family `num_envs` and `ppo.lr`. Its own calibration supplies only throughput at those env counts, the worker count and overhead, so the inputs it checks against the gate are deterministic and two pods that calibrate differently agree.
+- Only the families of admitted groups are adopted.
+- A family the pilot planned on the fallback (`calibrated` false in the gate file) stays on the fallback in the sweep.
+- A refused gate exits with `EXIT_GATE` (8).
+- Pilot seeds lie in [10000, 11000) (`PILOT_SEED_MIN` in `sweep/pilot.py`), apart from every sweep seed and its retry.
 
 ### 9.3 The pilot
 
@@ -365,6 +400,8 @@ Each runs with `uv run sweep-launch --pilot pilots/<name>.toml --cap <USD>` once
 | I6 | The Round 1 budget | From the pilot arm set at the old final budget: per task, the distribution of `steps_to_first_success`. Choose the first-rung budget from it, set it as `budget_steps` in `pilots/learnability.toml`, and run that pilot: it writes the gate file the sweep needs. | `pilots/r0_budget.toml`, then `pilots/learnability.toml` |
 | I7 | Confirmation | The AUDIT §4.1 and §4.2 directions on 8 fresh seeds, paired with `uniform`, tested as in §8.3. The spec is written when the arms are known. | — |
 | I8 | Which methods are still worth testing | A decision from I1–I7, not a run. | — |
+
+**Note on I1 (Task 22).** On CPU, the acrobot NaN reproduced (`acrobot_swingup_sparse`, `uniform`, 64 envs × 24 steps, 2 seeds): the guard reported `max_abs_qvel=inf`, after \|qvel\| of about 40–70 in the last iterations, with finite losses and KL. That is consistent with a simulation blow-up rather than the update; it is an inference from 2 CPU seeds at small scale, not the sweep's GPU setup, and I1 must confirm it.
 
 ## 11. What is not decided here
 
@@ -390,7 +427,7 @@ The owner approved these values; the last column marks each one review 1 changed
 | Seeds per rung | (2, 3, 5), each rung on its own seed range | 4.4 | — |
 | Retries | 1 for every arm, on `seed + 1000`; none after a non-finite failure; an infrastructure reissue (up to 2) keeps the seed | 4.5 | The same-seed reissue is new (ruling R-B): it keeps the seed block. A training retry on an anchor drops that base seed for its group. |
 | When an arm fails | at the rung's last checkpoint, after the storm check | 4.5 | Was on the arrival of its last result (re-review): arrival order decided whether an arm failed or its group halted first. |
-| Failure storm | among at least 8 arms with a result **on the slot a checkpoint completes**, at least `max(3, ceil(0.25 n))` had a training failure there; the group halts for the sweep | 4.5 | Was 25% of at least 8 arms over the whole rung, on every failure. Checkpoints (G1) remove the dependence on arrival order; per slot (ruling R-C) stops isolated failures on different slots adding up; the floor of 3 (ruling R-D) brings an 8-arm group's chance halt at a 5% failure rate from 0.44 to 0.056 per sweep. Acrobot (56% of runs failed) still halts at its first checkpoint with probability 0.9999998. |
+| Failure storm | among at least 8 arms with a result **on the slot a checkpoint completes**, at least `max(3, ceil(0.25 n))` had a training failure there; the group halts for the sweep | 4.5 | Was 25% of at least 8 arms over the whole rung, on every failure. Checkpoints (G1) remove the dependence on arrival order; per slot (ruling R-C) stops isolated failures on different slots adding up; the floor of 3 (ruling R-D) brings an 8-arm group's chance halt at a 5% failure rate from 0.44 to 0.056 per sweep. Acrobot (56% of runs failed, 65 arms) still halts at its first checkpoint with probability 0.9999997. |
 | Cross-group allocation | round-robin by seed level; **every anchor slot of a rung first**; resubmitted jobs before everything | 4.6 | Anchors were first only within each seed level (coverage gap 4, R10). |
 | Tie seed on resume | a different `SWEEP_TIE_SEED` refuses to start | 4.9 | New (worst case 8). |
 | Decision log | in `scheduler.json`, arms named by label | 4.8 | — |
