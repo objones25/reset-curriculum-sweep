@@ -43,6 +43,7 @@ from resetsweep.sweep.scheduler import (
     Scheduler,
     SchedulerConfig,
     StaleResultError,
+    UnknownJobResultError,
     arm_key,
     group_of,
     spec_for,
@@ -748,7 +749,7 @@ def test_report_rejects_result_without_running_job(tmp_path: Path) -> None:
     s = _new(tmp_path, SMALL_A)
     job = Job(arm=V00_A, seed=0, rung=0, step_budget=10)
 
-    with pytest.raises(ValueError, match="no running job"):
+    with pytest.raises(UnknownJobResultError, match="no running job"):
         s.report(_result(job, 0.5))
 
 

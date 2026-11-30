@@ -149,7 +149,9 @@ Budget handling (spec section 8):
   clock, so their cost is in the ledger.
 - Result handling: an ok result with a non-finite AUC is recorded as failed; a conflicting
   duplicate (`ConflictingResultError`) keeps the first result; a result with no running job
-  (a stray worker after a restart) is dropped. Each case is logged.
+  (`UnknownJobResultError`, a stray worker after a restart) is dropped. Each case is logged.
+  Any other error from `Scheduler.report` (its checkpoints, pruning and decision records)
+  is a broken invariant and stops the sweep, as any unexpected error does.
 
 Tunable sizes for tests and CPU smoke runs (not needed on the pod): `SWEEP_NUM_ENVS_GRID`,
 `SWEEP_WORKERS_GRID`, `SWEEP_ROLLOUT_LEN`, `SWEEP_CALIB_STEPS`, `SWEEP_THROUGHPUT_ITERS`,
@@ -259,6 +261,7 @@ from resetsweep.sweep.scheduler import (
     Scheduler,
     SchedulerConfig,
     Status,
+    UnknownJobResultError,
     arm_key,
     spec_for,
 )
@@ -1002,7 +1005,9 @@ class SweepLoop:
                 key,
                 exc_info=True,
             )
-        except ValueError:
+        except UnknownJobResultError:
+            # Only these two: report also runs checkpoints, pruning and decision records,
+            # and any other error there is a broken invariant that must stop the sweep.
             _log.warning(
                 "dropping result for run %s with no running job", key, exc_info=True
             )

@@ -132,7 +132,8 @@ Decisions (all binding rulings unless marked "ours"):
   rung, so Task 23 can stop paying for it. A result that still arrives is recorded.
 - Duplicates. A result for an (arm_id, seed) with no job running is ignored (debug log) if it
   is identical (NaN-aware) to the latest recorded attempt of that key and raises
-  `ConflictingResultError` otherwise. Only one attempt of a seed runs at a time, so `report`
+  `ConflictingResultError` otherwise; one with no recorded attempt raises
+  `UnknownJobResultError`. Only one attempt of a seed runs at a time, so `report`
   matches a result to its job by (arm_id, seed); `RunResult` carries no attempt and the
   pool returns results without their jobs. So a late result is harmless only while no later
   attempt of its seed is running: once an infrastructure failure has reissued the seed, a late
@@ -275,6 +276,10 @@ class StaleResultError(ValueError):
 
 class ConflictingResultError(ValueError):
     """A second, different result for an (arm_id, seed) that already has one."""
+
+
+class UnknownJobResultError(ValueError):
+    """A result for an (arm_id, seed) with no running job and no recorded result."""
 
 
 @dataclass(frozen=True)
@@ -645,7 +650,7 @@ class Scheduler:
             if (r.arm_id, r.seed) == key
         ]
         if not recorded:
-            raise ValueError(f"result {key} matches no running job")
+            raise UnknownJobResultError(f"result {key} matches no running job")
         if _result_to_json(recorded[-1]) != _result_to_json(result):
             raise ConflictingResultError(
                 f"result {key} differs from the recorded one: {recorded[-1]} vs {result}"

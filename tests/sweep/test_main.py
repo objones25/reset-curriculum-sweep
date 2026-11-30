@@ -41,7 +41,11 @@ from resetsweep.sweep.main import (
 )
 from resetsweep.sweep.pilot import load_pilot_spec
 from resetsweep.sweep.pool import RunnerConfig
-from resetsweep.sweep.scheduler import ConflictingResultError, Job
+from resetsweep.sweep.scheduler import (
+    ConflictingResultError,
+    Job,
+    UnknownJobResultError,
+)
 from resetsweep.train import RunResult, RunSpec
 
 ARM_UNIFORM = next(
@@ -1012,12 +1016,25 @@ def test_loop_drops_result_without_running_job(
     tmp_path: Path, clock: Any, pool_factory: Any
 ) -> None:
     sched = StubScheduler(_jobs(2))
-    sched.report_error = ValueError("result ('x', 0) matches no running job")
+    sched.report_error = UnknownJobResultError("result ('x', 0) matches no running job")
 
     reason = _loop(tmp_path, sched, pool_factory, clock).run()
 
     assert reason == "done"
     assert len(sched.reports) == 2
+
+
+def test_loop_stops_on_any_other_error_from_report(
+    tmp_path: Path, clock: Any, pool_factory: Any
+) -> None:
+    # report runs checkpoints, pruning and decision records: a broken invariant there must
+    # stop the sweep (its state was saved before), not be dropped as an unknown result.
+    sched = StubScheduler(_jobs(2))
+    sched.report_error = ValueError("rung 7 out of range 0..2")
+
+    with pytest.raises(ValueError, match="rung 7 out of range"):
+        _loop(tmp_path, sched, pool_factory, clock).run()
+    assert len(sched.reports) == 1
 
 
 def test_loop_turns_ok_result_with_nan_auc_into_failed(
