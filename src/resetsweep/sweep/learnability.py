@@ -43,9 +43,9 @@ anything is computed, so no verdict depends on the order the runs arrive in or a
 (else among the ok runs), ties going to the smallest (arm label, seed): informational, never a
 decision. A verdict is therefore reproducible from the stored pilot results alone.
 
-**The file** (`GateRecord.save` / `GateRecord.load`) is JSON with `format` `GATE_FORMAT` (1),
+**The file** (`GateRecord.save` / `GateRecord.load`) is JSON with `format` `GATE_FORMAT` (2),
 the pilot spec's name and the sha256 of its canonical content (`PilotSpec.digest`), the
-budget, the settings per task family (env count, rollout length, whether calibration measured
+commit the pilot ran at (`code_commit`: its `REPO_REF`, null when unknown), the budget, the settings per task family (env count, rollout length, whether calibration measured
 the family or it ran on the fallback plan, and PPO config) the verdicts were measured at,
 and one verdict per group in group order, each with its reason, statistic, thresholds, storm
 thresholds, counts and per-arm numbers. It is written with sorted keys, so one record is
@@ -83,7 +83,7 @@ from resetsweep.sweep.scheduler import (
 from resetsweep.sweep.selection import storm_halts
 from resetsweep.train import RunResult
 
-GATE_FORMAT: Final = 1
+GATE_FORMAT: Final = 2  # 2: `code_commit` added (final review I2)
 GATE_MIN_SUCCESS: Final = 0.02
 GATE_MIN_RISE: Final = 0.02
 Statistic = Literal["some_ok_run"]
@@ -142,6 +142,8 @@ class GateVerdict:
 class GateRecord:
     spec_name: str
     spec_sha256: str  # PilotSpec.digest(): sha256 of the spec's canonical content
+    # The commit the pilot ran at: its REPO_REF, None when unknown (off the pod).
+    code_commit: str | None
     budget_steps: int
     settings: Mapping[
         str, Mapping[str, Any]
@@ -161,6 +163,7 @@ class GateRecord:
             "format": GATE_FORMAT,
             "spec_name": self.spec_name,
             "spec_sha256": self.spec_sha256,
+            "code_commit": self.code_commit,
             "budget_steps": self.budget_steps,
             "settings": {f: dict(s) for f, s in self.settings.items()},
             "verdicts": [asdict(v) for v in self.verdicts],
@@ -179,7 +182,8 @@ class GateRecord:
 
     @classmethod
     def load(cls, path: Path) -> "GateRecord":
-        """The record in `path`; refuses anything but a format-1 file of exactly this shape."""
+        """The record in `path`; refuses anything but a `GATE_FORMAT` file of exactly this
+        shape."""
         try:
             row = json.loads(
                 path.read_text(encoding="utf-8"), parse_constant=_no_constant
@@ -521,7 +525,15 @@ def _settings_differences(
 # --- the strict loader ------------------------------------------------------------------------
 
 _TOP_FIELDS: Final = frozenset(
-    {"format", "spec_name", "spec_sha256", "budget_steps", "settings", "verdicts"}
+    {
+        "format",
+        "spec_name",
+        "spec_sha256",
+        "code_commit",
+        "budget_steps",
+        "settings",
+        "verdicts",
+    }
 )
 _VERDICT_FIELDS: Final = frozenset(f.name for f in fields(GateVerdict))
 _ARM_FIELDS: Final = frozenset(f.name for f in fields(ArmNumbers))
@@ -678,12 +690,13 @@ def _settings_from_json(value: object) -> dict[str, dict[str, Any]]:
 
 
 def _record_from_json(row: object) -> GateRecord:
-    r = _keys(row, _TOP_FIELDS, "gate file")
-    version = r["format"]
+    # The format first: an older file also lacks the fields its format did not have.
+    version = row.get("format") if isinstance(row, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # JSON object
     if type(version) is not int or version != GATE_FORMAT:
         raise ValueError(
             f"gate file format {version!r} is not {GATE_FORMAT}, the one this code reads"
         )
+    r = _keys(row, _TOP_FIELDS, "gate file")
     digest = _str(r, "spec_sha256")
     if len(digest) != 64 or not set(digest) <= _HEX:
         raise ValueError(
@@ -692,6 +705,7 @@ def _record_from_json(row: object) -> GateRecord:
     return GateRecord(
         spec_name=_str(r, "spec_name"),
         spec_sha256=digest,
+        code_commit=_opt_str(r, "code_commit"),
         budget_steps=_int(r, "budget_steps", low=1),
         settings=_settings_from_json(r["settings"]),
         verdicts=tuple(_verdict_from_json(v) for v in _list(r, "verdicts")),

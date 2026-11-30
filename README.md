@@ -124,9 +124,11 @@ SHA is recorded in the ledger.
 4. **Full sweep (costs money, not run for this README),** on the pilot's volume, so that
    `sweep-run` finds the gate file at its default `SWEEP_LEARNABILITY_FILE`. It checks the
    gate before calibrating and refuses one that is stale (another `pilots/learnability.toml`,
-   or settings this sweep cannot run), runs each family at the gate's env count and learning
-   rate, refuses a gate whose budget exceeds the rung-1 budget (set `--r0-steps` so that 3 x
-   r0 reaches it), and leaves out each task that failed.
+   or settings this sweep cannot run), refuses a gate measured at another commit than the
+   one this sweep runs (`REPO_REF`; launched with `--volume-id`, the pod checks out the commit
+   recorded for that volume, the pilot's), runs each family at the gate's env count and
+   learning rate, refuses a gate whose budget exceeds the rung-1 budget (set `--r0-steps` so
+   that 3 x r0 reaches it), and leaves out each task that failed.
 
    ```bash
    uv run sweep-launch --volume-id <the pilot's volume id> --r0-steps 8071729
@@ -161,6 +163,7 @@ Settings `sweep-run` reads for this:
 | `SWEEP_PILOT` | Pilot spec to run instead of a sweep (set by `--pilot`). Not with `SWEEP_SMOKE=1`. |
 | `SWEEP_LEARNABILITY_FILE` | Gate file of a full sweep. Default `/workspace/pilot-learnability/learnability.json`, where `--pilot pilots/learnability.toml` writes it. |
 | `SWEEP_LEARNABILITY_SPEC` | Spec the gate file must come from. Default `pilots/learnability.toml`, relative to the checkout. |
+| `SWEEP_GATE_ANY_COMMIT` | `1` accepts a gate file whose commit, or this sweep's, is unknown: a pilot or sweep run off the pod, without `REPO_REF` (possibly on a dirty tree). Default `0`: such a gate exits 8. A gate measured at another known commit always exits 8. |
 | `SWEEP_TIE_SEED` | Seed of the scheduler's random tie draws, an integer in [0, 2**64). Unset: drawn at first start. Saved in `scheduler.json` and `sweep_meta.json`; on resume a different value exits 2. The launcher does not pass it. |
 
 ### Flags

@@ -59,6 +59,9 @@ to fix it) when:
 - it is stale: its spec name or `spec_sha256` is not that of `SWEEP_LEARNABILITY_SPEC`
   (default `pilots/learnability.toml`, relative to the checkout) as it loads now, or its
   `budget_steps` is not that spec's;
+- it is not bound to this code (final review I2, `_gate_commit_problems`): its `code_commit`
+  (the pilot's `REPO_REF`) is another commit than this sweep's `REPO_REF`, or either is
+  unknown (a run off the pod) and `SWEEP_GATE_ANY_COMMIT=1` is not set;
 - its settings cannot be run here (`learnability.gate_settings_problems`, ruling D2-A): a
   family of the gated tasks without settings, a `rollout_len` other than
   `SWEEP_ROLLOUT_LEN`, a `num_envs` outside `SWEEP_NUM_ENVS_GRID`, an `lr` outside
@@ -431,6 +434,8 @@ class Settings:
     learnability_spec: (
         Path  # SWEEP_LEARNABILITY_SPEC: the spec that gate file must come from
     )
+    # SWEEP_GATE_ANY_COMMIT=1: accept a gate whose commit, or this sweep's, is unknown
+    gate_any_commit: bool
 
 
 def _positive_float(env: Mapping[str, str], name: str) -> float:
@@ -501,6 +506,9 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
     smoke_raw = environ.get("SWEEP_SMOKE", "0")
     if smoke_raw not in ("", "0", "1"):
         raise SettingsError("SWEEP_SMOKE must be 0 or 1")
+    gate_any_commit_raw = environ.get("SWEEP_GATE_ANY_COMMIT", "0")
+    if gate_any_commit_raw not in ("", "0", "1"):
+        raise SettingsError("SWEEP_GATE_ANY_COMMIT must be 0 or 1")
     pilot = environ.get("SWEEP_PILOT") or None
     if pilot is not None and smoke_raw == "1":
         raise SettingsError(
@@ -569,6 +577,7 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
         learnability_spec=Path(
             environ.get("SWEEP_LEARNABILITY_SPEC") or LEARNABILITY_SPEC_DEFAULT
         ),
+        gate_any_commit=gate_any_commit_raw == "1",
     )
 
 
@@ -1805,6 +1814,7 @@ def _read_gate(settings: Settings) -> tuple[_Gate | None, list[str]]:
             f"{spec_path} runs {spec.budget_steps}; rerun the pilot ({PILOT_COMMAND}). "
             f"Tasks {tasks}"
         )
+    problems += _gate_commit_problems(record, path, settings)
     admitted, found = check_gate(record, groups=groups, rung1_steps=None, settings=None)
     problems += found
     problems += [
@@ -1838,6 +1848,47 @@ def _read_gate(settings: Settings) -> tuple[_Gate | None, list[str]]:
         fixed=gate_fixed(record.settings, {family_of(t) for t, _ in admitted}),
         spec_path=spec_path,
     ), []
+
+
+def _gate_commit_problems(
+    record: GateRecord, path: Path, settings: Settings
+) -> list[str]:
+    """Why the gate does not bind to this sweep's code (final review I2). A gate measured at
+    another known commit is always refused: its verdicts and settings came from other code. A
+    commit that is unknown on either side (a pilot or a sweep run off the pod, without
+    `REPO_REF`, possibly on a dirty tree) is refused unless `SWEEP_GATE_ANY_COMMIT=1`, which
+    is logged as a warning."""
+    gate, here = record.code_commit, settings.repo_ref
+    if gate is not None and here is not None:
+        if gate == here:
+            return []
+        other = (
+            f"gate file {path} was measured at commit {gate}, but this sweep runs commit "
+            f"{here} (REPO_REF): rerun the pilot ({PILOT_COMMAND}) on this commit, or "
+            f"launch the sweep with sweep-launch --ref {gate}"
+        )
+        return [other]
+    missing = [
+        what
+        for what, commit in (
+            (f"the commit gate file {path} was measured at", gate),
+            ("this sweep's commit (REPO_REF is unset)", here),
+        )
+        if commit is None
+    ]
+    unknown = " and ".join(missing) + (" are" if len(missing) > 1 else " is")
+    if settings.gate_any_commit:
+        _log.warning(
+            "learnability gate: %s unknown; accepted because SWEEP_GATE_ANY_COMMIT=1",
+            unknown,
+        )
+        return []
+    refused = (
+        f"{unknown} unknown, so the gate cannot be bound to this code: run the pilot "
+        "and the sweep through sweep-launch (which sets REPO_REF), or set "
+        "SWEEP_GATE_ANY_COMMIT=1 to accept it"
+    )
+    return [refused]
 
 
 def _refuse_gate(problems: Sequence[str]) -> int:
@@ -2073,7 +2124,10 @@ def _run_pilot(ctx: _Context, spec: PilotSpec) -> int:
     )
     if spec.gate and complete:
         gate = pilot_gate_record(
-            spec, scheduler.results(), settings=gate_settings(plan, spec_families)
+            spec,
+            scheduler.results(),
+            settings=gate_settings(plan, spec_families),
+            code_commit=settings.repo_ref,
         )
         gate.save(state / LEARNABILITY_FILE)
         _log.info(

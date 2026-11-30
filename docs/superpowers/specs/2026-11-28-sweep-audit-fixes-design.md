@@ -376,6 +376,7 @@ A sweep that is not a smoke run reads `learnability.json` (`SWEEP_LEARNABILITY_F
 - Only the families of admitted groups are adopted.
 - A family the pilot planned on the fallback (`calibrated` false in the gate file) stays on the fallback in the sweep.
 - A refused gate exits with `EXIT_GATE` (8).
+- **Final review I2:** the gate file (format 2) records the commit the pilot ran at (`code_commit`, its `REPO_REF`). The sweep refuses a gate measured at another commit than its own `REPO_REF`. When either commit is unknown (a run off the pod, possibly on a dirty tree) it refuses too, unless `SWEEP_GATE_ANY_COMMIT=1`, which is logged as a warning. A format-1 file is refused.
 - Pilot seeds lie in [10000, 11000) (`PILOT_SEED_MIN` in `sweep/pilot.py`), apart from every sweep seed and its retry.
 
 ### 9.3 The pilot

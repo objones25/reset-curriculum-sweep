@@ -724,7 +724,7 @@ def _gate_file(
     results = s.results()
     if rng is not None:
         rng.shuffle(results)
-    record = pilot_gate_record(spec, results, settings=GATE_SETTINGS)
+    record = pilot_gate_record(spec, results, settings=GATE_SETTINGS, code_commit=None)
     record.save(tmp_path / name)
     return (tmp_path / name).read_bytes()
 
@@ -757,9 +757,16 @@ def test_the_gate_record_is_rebuilt_from_the_stored_results(tmp_path: Path) -> N
     spec = _gate_spec(tmp_path, None, "a.toml")
     s = PilotScheduler(spec, state_dir=tmp_path, arm_id_of=_id_for(spec))
     _drive(s, _scripted(spec), batch=7, rng=random.Random(3))
-    live = pilot_gate_record(spec, s.results(), settings=GATE_SETTINGS)
+    live = pilot_gate_record(
+        spec, s.results(), settings=GATE_SETTINGS, code_commit=None
+    )
     stored = PilotScheduler(spec, state_dir=tmp_path, arm_id_of=_id_for(spec))
-    assert pilot_gate_record(spec, stored.results(), settings=GATE_SETTINGS) == live
+    assert (
+        pilot_gate_record(
+            spec, stored.results(), settings=GATE_SETTINGS, code_commit=None
+        )
+        == live
+    )
     assert (live.spec_name, live.spec_sha256, live.budget_steps) == (
         "gate",
         spec.digest(),
@@ -769,16 +776,16 @@ def test_the_gate_record_is_rebuilt_from_the_stored_results(tmp_path: Path) -> N
 
 def test_the_gate_record_needs_a_gate_spec_and_every_familys_settings() -> None:
     with pytest.raises(ValueError, match="gate"):
-        pilot_gate_record(SPEC, [], settings=GATE_SETTINGS)
+        pilot_gate_record(SPEC, [], settings=GATE_SETTINGS, code_commit=None)
     spec = replace(SMALL, gate=True)
     with pytest.raises(ValueError, match="maze_dense"):
-        pilot_gate_record(spec, [], settings={})
+        pilot_gate_record(spec, [], settings={}, code_commit=None)
 
 
 def test_a_group_with_no_result_has_no_verdict_to_give() -> None:
     spec = replace(SMALL, gate=True)
     with pytest.raises(ValueError, match="maze"):
-        pilot_gate_record(spec, [], settings=GATE_SETTINGS)
+        pilot_gate_record(spec, [], settings=GATE_SETTINGS, code_commit=None)
 
 
 def test_a_variant_may_set_the_kl_policy(tmp_path: Path) -> None:

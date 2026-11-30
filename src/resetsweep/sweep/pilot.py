@@ -666,9 +666,11 @@ def pilot_gate_record(
     results: Sequence[tuple[PilotJob, RunResult]],
     *,
     settings: Mapping[str, Mapping[str, Any]],
+    code_commit: str | None,
 ) -> GateRecord:
     """The gate record of a gate spec: one verdict per group from its results alone, with the
-    settings (per task family: env count and PPO config) the pilot ran at."""
+    settings (per task family: env count and PPO config) and the commit (`REPO_REF`, None when
+    unknown) the pilot ran at."""
     if not spec.gate:
         raise ValueError(f"spec {spec.name} is not a gate spec (gate = false)")
     families = sorted({family_of(task) for task, _ in spec.groups})
@@ -689,6 +691,7 @@ def pilot_gate_record(
     return GateRecord(
         spec_name=spec.name,
         spec_sha256=spec.digest(),
+        code_commit=code_commit,
         budget_steps=spec.budget_steps,
         settings={f: dict(settings[f]) for f in families},
         verdicts=tuple(gate_verdict(g, rs) for g, rs in sorted(runs.items())),

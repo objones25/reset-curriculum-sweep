@@ -1,5 +1,6 @@
 """The learnability gate (spec 9.1): verdicts per group, the gate file, and `check_gate`."""
 
+import dataclasses
 import itertools
 import json
 import random
@@ -366,10 +367,14 @@ SETTINGS: dict[str, dict[str, Any]] = {
 }
 
 
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
 def _record(make_result: MakeResult) -> GateRecord:
     return GateRecord(
         spec_name="learnability",
         spec_sha256="ab" * 32,
+        code_commit=COMMIT,
         budget_steps=24215187,
         settings=SETTINGS,
         verdicts=(
@@ -419,6 +424,7 @@ def test_verdicts_are_written_in_group_order(
     b = GateRecord(
         spec_name=a.spec_name,
         spec_sha256=a.spec_sha256,
+        code_commit=a.code_commit,
         budget_steps=a.budget_steps,
         settings=dict(reversed(list(SETTINGS.items()))),
         verdicts=tuple(reversed(a.verdicts)),
@@ -434,6 +440,7 @@ def test_two_verdicts_for_one_group_are_refused(make_result: MakeResult) -> None
         GateRecord(
             spec_name="s",
             spec_sha256="ab" * 32,
+            code_commit=None,
             budget_steps=1,
             settings={},
             verdicts=(v, v),
@@ -448,6 +455,40 @@ def _saved(tmp_path: Path, record: GateRecord) -> dict[str, Any]:
 def _load_row(tmp_path: Path, row: dict[str, Any]) -> GateRecord:
     (tmp_path / "bad.json").write_text(json.dumps(row))
     return GateRecord.load(tmp_path / "bad.json")
+
+
+def test_the_file_states_the_commit_it_was_measured_at(
+    tmp_path: Path, record: GateRecord
+) -> None:
+    row = _saved(tmp_path, record)
+    assert (row["format"], row["code_commit"]) == (2, COMMIT)
+    assert GateRecord.load(tmp_path / "g.json").code_commit == COMMIT
+
+
+def test_a_gate_measured_off_the_pod_states_an_unknown_commit(
+    tmp_path: Path, record: GateRecord
+) -> None:
+    off_pod = dataclasses.replace(record, code_commit=None)
+    assert _saved(tmp_path, off_pod)["code_commit"] is None
+    assert GateRecord.load(tmp_path / "g.json") == off_pod
+
+
+def test_a_format_1_gate_file_is_refused_loudly(
+    tmp_path: Path, record: GateRecord
+) -> None:
+    row = _saved(tmp_path, record)
+    del row["code_commit"]
+    with pytest.raises(ValueError, match="format 1 is not 2"):
+        _load_row(tmp_path, {**row, "format": 1})
+
+
+def test_a_gate_file_without_its_commit_is_refused(
+    tmp_path: Path, record: GateRecord
+) -> None:
+    row = _saved(tmp_path, record)
+    del row["code_commit"]
+    with pytest.raises(ValueError, match="code_commit"):
+        _load_row(tmp_path, row)
 
 
 def test_loader_refuses_another_format(tmp_path: Path, record: GateRecord) -> None:
@@ -627,6 +668,7 @@ def test_check_gate_reports_a_family_the_file_does_not_hold(record: GateRecord) 
         GateRecord(
             spec_name=record.spec_name,
             spec_sha256=record.spec_sha256,
+            code_commit=record.code_commit,
             budget_steps=record.budget_steps,
             settings=settings,
             verdicts=record.verdicts,
@@ -642,6 +684,7 @@ def test_check_gate_reads_variant_groups_by_label(make_result: MakeResult) -> No
     rec = GateRecord(
         spec_name="s",
         spec_sha256="ab" * 32,
+        code_commit=None,
         budget_steps=10,
         settings=SETTINGS,
         verdicts=(
@@ -677,6 +720,7 @@ def _with_settings(record: GateRecord, settings: dict[str, Any]) -> GateRecord:
     return GateRecord(
         spec_name=record.spec_name,
         spec_sha256=record.spec_sha256,
+        code_commit=record.code_commit,
         budget_steps=record.budget_steps,
         settings=settings,
         verdicts=record.verdicts,

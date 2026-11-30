@@ -58,11 +58,18 @@ ARM_VISITED = next(
 )
 
 
+# The commit the tests' sweeps and pilots run at (REPO_REF) and their gate files record.
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+OTHER_COMMIT = "fedcba9876543210fedcba9876543210fedcba98"
+
+
 def _env(tmp_path: Path, **kw: str) -> dict[str, str]:
-    """The test settings. Unless `kw` names a gate file, a passing learnability gate (every
-    sparse task and task variant learned, at the fake world's plan) is written under
-    `tmp_path/"gate"` and used (preflight ruling F11)."""
+    """The test settings, on commit `COMMIT`. Unless `kw` names a gate file, a passing
+    learnability gate (every sparse task and task variant learned, at the fake world's plan,
+    measured at `COMMIT`) is written under `tmp_path/"gate"` and used (preflight ruling
+    F11)."""
     env = {
+        "REPO_REF": COMMIT,
         "SWEEP_CAP_USD": "20",
         "SWEEP_GPU_USD_PER_H": "36",
         "SWEEP_STATE_DIR": str(tmp_path / "sweep"),
@@ -179,6 +186,7 @@ def _write_gate(
     spec_sha256: str | None = None,
     best_success: float = 0.5,
     uncalibrated: dict[str, tuple[int, float]] | None = None,
+    code_commit: str | None = COMMIT,
 ) -> Path:
     """A gate file for the tests' spec. `ppo` overrides PPO fields after the rest is built;
     `uncalibrated` gives families the pilot planned on the fallback, at (num_envs, lr)."""
@@ -200,6 +208,7 @@ def _write_gate(
     record = GateRecord(
         spec_name="learnability",
         spec_sha256=spec_sha256 or digest,
+        code_commit=code_commit,
         budget_steps=budget_steps,
         settings=settings,
         verdicts=tuple(verdicts),
@@ -1203,7 +1212,7 @@ def test_main_records_null_repo_ref_off_pod_and_skips_the_check(
 ) -> None:
     # a local run has no REPO_REF: null is recorded, and a missing value on either side
     # (recorded null, or no env on resume) skips the comparison
-    _run(_env(tmp_path, SWEEP_SMOKE="1"), clock, pool_factory)
+    _run(_env(tmp_path, SWEEP_SMOKE="1", REPO_REF=""), clock, pool_factory)
     assert _meta(tmp_path)["repo_ref"] is None
     assert (
         _run(_env(tmp_path, SWEEP_SMOKE="1", REPO_REF=SHA_1), clock, pool_factory) == 0
@@ -1211,7 +1220,7 @@ def test_main_records_null_repo_ref_off_pod_and_skips_the_check(
 
     other = tmp_path / "other"
     _run(_env(other, SWEEP_SMOKE="1", REPO_REF=SHA_1), clock, pool_factory)
-    assert _run(_env(other, SWEEP_SMOKE="1"), clock, pool_factory) == 0
+    assert _run(_env(other, SWEEP_SMOKE="1", REPO_REF=""), clock, pool_factory) == 0
     assert _meta(other)["repo_ref"] == SHA_1
 
 
@@ -1780,12 +1789,12 @@ def test_a_gate_file_of_an_unknown_format_stops_the_sweep(
 ) -> None:
     path = _write_gate(tmp_path, passed=ALL_GROUPS)
     row = json.loads(path.read_text())
-    path.write_text(json.dumps({**row, "format": 2}))
+    path.write_text(json.dumps({**row, "format": 3}))
 
     code = _run(_gate_env(tmp_path), clock, pool_factory)
 
     assert code == sweep_main.EXIT_GATE
-    assert "format 2" in _errors(caplog)
+    assert "format 3" in _errors(caplog)
     assert _sweep_jobs(world) == []
 
 
@@ -1806,6 +1815,76 @@ def test_a_gate_file_with_other_thresholds_stops_the_sweep(
     assert code == sweep_main.EXIT_GATE
     assert "min_success" in _errors(caplog)
     assert _sweep_jobs(world) == []
+
+
+def test_a_gate_measured_at_another_commit_stops_the_sweep(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _write_gate(tmp_path, passed=ALL_GROUPS, code_commit=OTHER_COMMIT)
+
+    code = _run(_gate_env(tmp_path), clock, pool_factory)
+
+    assert code == sweep_main.EXIT_GATE
+    errors = _errors(caplog)
+    assert OTHER_COMMIT in errors and COMMIT in errors and "REPO_REF" in errors
+    assert _sweep_jobs(world) == []
+
+
+@pytest.mark.parametrize(
+    ("gate_commit", "repo_ref"), [(None, COMMIT), (COMMIT, ""), (None, "")]
+)
+def test_an_unknown_commit_stops_the_sweep(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    world: Any,
+    caplog: pytest.LogCaptureFixture,
+    gate_commit: str | None,
+    repo_ref: str,
+) -> None:
+    _write_gate(tmp_path, passed=ALL_GROUPS, code_commit=gate_commit)
+
+    code = _run(_gate_env(tmp_path, REPO_REF=repo_ref), clock, pool_factory)
+
+    assert code == sweep_main.EXIT_GATE
+    errors = _errors(caplog)
+    assert "unknown" in errors and "SWEEP_GATE_ANY_COMMIT=1" in errors
+    assert _sweep_jobs(world) == []
+
+
+def test_the_override_accepts_an_unknown_commit_and_says_so(
+    tmp_path: Path,
+    clock: Any,
+    pool_factory: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _write_gate(tmp_path, passed=ALL_GROUPS, code_commit=None)
+    env = _gate_env(
+        tmp_path, REPO_REF="", SWEEP_GATE_ANY_COMMIT="1", SWEEP_R0_STEPS="10000000"
+    )
+
+    assert _run(env, clock, pool_factory) == 0
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("SWEEP_GATE_ANY_COMMIT" in w and "unknown" in w for w in warnings)
+
+
+def test_the_override_never_accepts_a_known_other_commit(
+    tmp_path: Path, clock: Any, pool_factory: Any, world: Any
+) -> None:
+    _write_gate(tmp_path, passed=ALL_GROUPS, code_commit=OTHER_COMMIT)
+    env = _gate_env(tmp_path, SWEEP_GATE_ANY_COMMIT="1")
+
+    assert _run(env, clock, pool_factory) == sweep_main.EXIT_GATE
+    assert _sweep_jobs(world) == []
+
+
+def test_the_gate_override_must_be_0_or_1(tmp_path: Path) -> None:
+    with pytest.raises(SettingsError, match="SWEEP_GATE_ANY_COMMIT"):
+        load_settings(_env(tmp_path, SWEEP_GATE_ANY_COMMIT="yes"))
 
 
 def test_a_task_that_failed_the_gate_is_left_out(
@@ -2099,6 +2178,7 @@ def test_the_gate_a_pilot_writes_admits_the_sweep(
     assert _run(pilot_env, clock, pool_factory) == 0
     gate = pilot_state / sweep_main.LEARNABILITY_FILE
     record = GateRecord.load(gate)
+    assert record.code_commit == COMMIT  # the pilot's REPO_REF
     passed = {group_label(g) for g in variant_groups()} | ALL_SPARSE
     assert {v.group for v in record.verdicts} == passed
     # the sweep calibrates again, in the same (deterministic) fake world
@@ -2214,7 +2294,7 @@ def test_a_bad_gate_is_refused_before_calibration(
         gate = tmp_path / "none.json"
     elif case == "format":
         path = _write_gate(tmp_path, passed=ALL_GROUPS)
-        path.write_text(json.dumps({**json.loads(path.read_text()), "format": 2}))
+        path.write_text(json.dumps({**json.loads(path.read_text()), "format": 3}))
     elif case == "spec_sha256":
         _write_gate(tmp_path, passed=ALL_GROUPS, spec_sha256="cd" * 32)
     elif case == "coverage":
