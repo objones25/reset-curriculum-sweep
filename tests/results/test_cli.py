@@ -3,6 +3,7 @@ import json
 import logging
 from collections.abc import Iterable, Mapping
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -45,22 +46,35 @@ class FakeClient:
 
     def __init__(self) -> None:
         self.payloads = self.make_payloads()
+        self.cutoffs: list[str | None] = []
 
-    def list_runs(self, project: str, group: str) -> Iterable[Mapping[str, Any]]:
+    def list_runs(
+        self, project: str, group: str, *, created_before: str | None = None
+    ) -> Iterable[Mapping[str, Any]]:
         assert (project, group) == (PROJECT, GROUP)
+        self.cutoffs.append(created_before)
         return copy.deepcopy(self.payloads)
 
     def history(self, project: str, wandb_id: str) -> list[dict[str, Any]]:
         return copy.deepcopy(_HISTORY)
 
 
+@pytest.fixture
+def clients() -> list[FakeClient]:
+    return []
+
+
 @pytest.fixture(autouse=True)
-def fakes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[tuple[str, str]]:
+def fakes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clients: list[FakeClient]
+) -> list[tuple[str, str]]:
     made: list[tuple[str, str]] = []
 
     def make_client(api_key: str, base_url: str) -> FakeClient:
         made.append((api_key, base_url))
-        return FakeClient()
+        client = FakeClient()
+        clients.append(client)
+        return client
 
     monkeypatch.setattr(cli, "load_secrets", lambda path: Secrets("r", SENTINEL))
     monkeypatch.setattr(cli, "_make_client", make_client)
@@ -82,6 +96,42 @@ def test_cli_ingest_uses_load_secrets_and_never_prints_key(
     assert SENTINEL not in out.out + out.err + caplog.text
     assert "listed" in caplog.text
     assert connect(db).execute("SELECT COUNT(*) FROM runs").fetchone()[0] > 0
+
+
+def test_cli_ingest_leaves_out_runs_created_in_the_last_30_minutes(
+    tmp_path: Path, clients: list[FakeClient]
+) -> None:
+    # The W&B server answers HTTP 500 for runs it created minutes ago, and a live sweep keeps
+    # creating them; a later ingest picks them up.
+    before = datetime.now(UTC)
+    assert (
+        cli.main(["ingest", "--group", GROUP, "--db", str(tmp_path / "s.sqlite")]) == 0
+    )
+    after = datetime.now(UTC)
+    (cutoff,) = clients[0].cutoffs
+    assert cutoff is not None
+    at = datetime.strptime(cutoff, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC)
+    settle = timedelta(minutes=30)
+    assert before - settle - timedelta(seconds=1) <= at <= after - settle
+
+
+def test_cli_ingest_settle_minutes_zero_lists_every_run(
+    tmp_path: Path, clients: list[FakeClient]
+) -> None:
+    args = ["ingest", "--group", GROUP, "--db", str(tmp_path / "s.sqlite")]
+    assert cli.main([*args, "--settle-minutes", "0"]) == 0
+    assert clients[0].cutoffs == [None]
+
+
+def test_cli_ingest_refuses_negative_settle_minutes(
+    tmp_path: Path, fakes: list[tuple[str, str]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = ["ingest", "--group", GROUP, "--db", str(tmp_path / "s.sqlite")]
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*args, "--settle-minutes", "-1"])
+    assert exc.value.code == 2
+    assert "--settle-minutes must be >= 0" in capsys.readouterr().err
+    assert fakes == []  # W&B was not asked
 
 
 def test_cli_ingest_requires_the_group(
