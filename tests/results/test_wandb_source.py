@@ -2,6 +2,7 @@ import copy
 import logging
 import os
 import sqlite3
+import types
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,12 @@ from resetsweep.results.store import (
     read_runs,
     read_snapshot,
 )
-from resetsweep.results.wandb_source import IngestSummary, WandbClient, ingest
+from resetsweep.results.wandb_source import (
+    _LIST_PAGE_SIZE,
+    IngestSummary,
+    WandbClient,
+    ingest,
+)
 
 PROJECT = "objones25/reset-curriculum-sweep"
 GROUP = "sweep-20261126-044842"
@@ -43,9 +49,13 @@ class FakeClient:
         self.fail: dict[str, list[BaseException]] = {}
         self.history_calls: list[str] = []
         self.progress = _PROGRESS
+        self.cutoffs: list[str | None] = []
 
-    def list_runs(self, project: str, group: str) -> Iterable[Mapping[str, Any]]:
+    def list_runs(
+        self, project: str, group: str, *, created_before: str | None = None
+    ) -> Iterable[Mapping[str, Any]]:
         assert (project, group) == (PROJECT, GROUP)
+        self.cutoffs.append(created_before)
         return list(self.payloads)
 
     def history(self, project: str, wandb_id: str) -> list[dict[str, Any]]:
@@ -170,6 +180,37 @@ def test_transient_error_is_retried_then_succeeds(tmp_path: Path) -> None:
     # delay = backoff_s * 2**attempt * (0.5 + jitter in [0, 1))
     assert 1.0 <= sleeps[0] < 3.0
     assert 2.0 <= sleeps[1] < 6.0
+    assert _count(conn, "curve_points") == 3 * 21
+
+
+def test_ingest_asks_only_for_runs_created_before_the_cutoff(tmp_path: Path) -> None:
+    client = FakeClient(_ladder())
+    _ingest(
+        connect(tmp_path / "s.sqlite"), client, created_before="2026-12-01T20:00:00"
+    )
+    assert client.cutoffs == ["2026-12-01T20:00:00"]
+
+
+def test_ingest_without_a_cutoff_asks_for_every_run(tmp_path: Path) -> None:
+    client = FakeClient(_ladder())
+    _ingest(connect(tmp_path / "s.sqlite"), client)
+    assert client.cutoffs == [None]
+
+
+def test_wandb_api_failed_error_is_retried_then_succeeds(tmp_path: Path) -> None:
+    # The wandb service process raises WandbApiFailedError when it is briefly too busy to
+    # answer a request (seen while paging a 3,400-run group). It is transient, so ingest must
+    # retry it with backoff rather than abandon the whole download.
+    from wandb.sdk.lib.service.service_connection import WandbApiFailedError
+
+    conn = connect(tmp_path / "s.sqlite")
+    client = FakeClient(_ladder())
+    rid = rung0_payload()["id"]
+    client.fail[rid] = [WandbApiFailedError("busy"), WandbApiFailedError("busy")]
+    sleeps: list[float] = []
+    summary = _ingest(conn, client, sleeps, backoff_s=2.0)
+    assert summary.fetched_history == 3
+    assert len(sleeps) == 2
     assert _count(conn, "curve_points") == 3 * 21
 
 
@@ -403,9 +444,135 @@ def test_list_runs_loads_full_data_with_the_pages(
 
     monkeypatch.setattr(wandb, "Api", Api)
     WandbClient(_KEY, base_url="https://example.invalid").list_runs(PROJECT, GROUP)
-    assert seen["lazy"] is False
-    assert seen["per_page"] == 500
+    assert seen["lazy"] is False  # full config/summary arrive with each page
+    assert seen["per_page"] == _LIST_PAGE_SIZE
     assert seen["filters"] == {"group": GROUP}
+
+
+def test_list_runs_filters_on_the_creation_cutoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wandb
+
+    seen: dict[str, Any] = {}
+
+    class Api:
+        def __init__(self, **_: Any) -> None: ...
+
+        def runs(self, path: str, **kwargs: Any) -> list[Any]:
+            seen.update(kwargs)
+            return []
+
+    monkeypatch.setattr(wandb, "Api", Api)
+    client = WandbClient(_KEY, base_url="https://example.invalid")
+    client.list_runs(PROJECT, GROUP, created_before="2026-12-01T20:00:00")
+    assert seen["filters"] == {
+        "group": GROUP,
+        "createdAt": {"$lt": "2026-12-01T20:00:00"},
+    }
+
+
+def _fake_run(rid: str) -> Any:
+    return types.SimpleNamespace(
+        id=rid,
+        name=rid,
+        state="finished",
+        job_type="tuning",
+        created_at="2026-11-30T13:08:00Z",
+        config={"seed": 0},
+        summary=types.SimpleNamespace(_json_dict={"auc": 1.0}),
+    )
+
+
+def _scripted_paginator(pages: list[list[Any]], fail_loads: list[int]) -> Any:
+    """The real wandb Paginator (its own `__next__` and `_load_page`) over scripted pages.
+    `fail_loads` lists page numbers whose fetch raises the service-busy error, once per
+    entry, before the response is stored -- as the real fetch does."""
+    from wandb.apis.paginator import Paginator
+    from wandb.sdk.lib.service.service_connection import WandbApiFailedError
+
+    class Scripted(Paginator[Any]):
+        QUERY = None
+
+        def __init__(self) -> None:
+            super().__init__(service_api=None, variables={}, per_page=2)  # type: ignore[arg-type]  # never queried
+            self.loaded = 0
+            self.fails = list(fail_loads)
+
+        @property
+        def more(self) -> bool:
+            return self.loaded < len(pages)
+
+        @property
+        def cursor(self) -> str | None:
+            return str(self.loaded)
+
+        def _update_response(self) -> None:
+            if self.loaded in self.fails:
+                self.fails.remove(self.loaded)
+                raise WandbApiFailedError("the service process is busy")
+            self.last_response = pages[self.loaded]
+
+        def convert_objects(self) -> list[Any]:
+            page = pages[self.loaded]  # the response `_update_response` just stored
+            self.loaded += 1
+            return list(page)
+
+    return Scripted()
+
+
+def _client_listing(
+    monkeypatch: pytest.MonkeyPatch,
+    paginator: Any,
+    sleeps: list[float],
+    retries: int = 4,
+) -> list[Mapping[str, Any]]:
+    import wandb
+
+    class Api:
+        def __init__(self, **_: Any) -> None: ...
+
+        def runs(self, path: str, **kwargs: Any) -> Any:
+            return paginator
+
+    monkeypatch.setattr(wandb, "Api", Api)
+    client = WandbClient(
+        _KEY, base_url="https://example.invalid", retries=retries, sleep=sleeps.append
+    )
+    return client.list_runs(PROJECT, GROUP)
+
+
+def test_list_runs_retries_a_failed_page_without_restarting_or_skipping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The real paginator bumps its index before fetching a page, so a naive retry of
+    # `next()` would skip the first run of the page that failed.
+    pages = [
+        [_fake_run("r0"), _fake_run("r1")],
+        [_fake_run("r2"), _fake_run("r3")],
+        [_fake_run("r4")],
+    ]
+    paginator = _scripted_paginator(pages, fail_loads=[1, 1, 2])
+    sleeps: list[float] = []
+    listed = _client_listing(monkeypatch, paginator, sleeps)
+    assert [p["id"] for p in listed] == ["r0", "r1", "r2", "r3", "r4"]
+    assert len(sleeps) == 3
+    # Each page fetched successfully once: no restart from the first page.
+    assert paginator.loaded == 3
+
+
+def test_list_runs_gives_up_after_the_retries_on_one_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from wandb.sdk.lib.service.service_connection import WandbApiFailedError
+
+    pages = [[_fake_run("r0")], [_fake_run("r1")]]
+    paginator = _scripted_paginator(pages, fail_loads=[1] * 10)
+    sleeps: list[float] = []
+    with pytest.raises(WandbApiFailedError):
+        _client_listing(monkeypatch, paginator, sleeps, retries=3)
+    # Bounded: `retries` retries on the page, then the error propagates.
+    assert len(sleeps) == 3
 
 
 def test_wandb_client_repr_hides_the_key() -> None:

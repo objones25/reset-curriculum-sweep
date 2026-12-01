@@ -316,7 +316,11 @@ uv run sweep-results report-tables --report docs/results/<file>.md   # fill the 
 It reads the project `objones25/reset-curriculum-sweep` at `https://api.forge.coreweave.com`
 (`--project`, `--base-url`) and the group named by `--group`, which has no default. A database
 holds one group: `ingest` refuses a `--db` that already holds another group (give a new sweep
-its own file, `--db results/<group>.sqlite`). Without state files the
+its own file, `--db results/<group>.sqlite`). It leaves out runs created in the last 30 minutes
+(`--settle-minutes N`, 0 for none): the W&B server answers HTTP 500 for runs that new, and a
+rerun picks them up, fetching history only for runs it does not yet hold as finished. A page of the run listing
+that fails with a transient error is retried where it failed, after a backoff, not from the
+first page. Without state files the
 arm and run statuses are inferred from W&B and every table says so; copy the sweep's
 `results.jsonl`, `scheduler.json`, `sweep_meta.json` and `report.json` to `results/state/` and
 rerun `ingest` and `analyse` to make them authoritative. `dashboard` leaves the upload addresses

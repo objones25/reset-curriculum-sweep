@@ -15,10 +15,23 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, NoReturn, Protocol
 
 import requests
 from wandb.errors import CommError
+
+try:
+    # The client<->local-service IPC error raised when the service process is briefly too busy
+    # to answer (seen while paging a 3,400-run group). Only Exception in its bases, so it must
+    # be caught by name. Imported defensively: if a wandb upgrade moves it, retry coverage for
+    # this one class is lost, but the import (and ingest) keep working.
+    from wandb.sdk.lib.service.service_connection import (
+        WandbApiFailedError as _WandbApiFailedError,
+    )
+
+    _WANDB_SERVICE_BUSY: tuple[type[BaseException], ...] = (_WandbApiFailedError,)
+except ImportError:  # pragma: no cover - wandb moved the symbol
+    _WANDB_SERVICE_BUSY = ()
 
 from resetsweep.results.records import (
     RunKind,
@@ -41,15 +54,28 @@ W_AND_B_RUNNING = "running"
 W_AND_B_FINISHED = "finished"
 # The sweep's code at launch; `sweep_meta.json` may say otherwise (a later task reads it).
 CODE_COMMIT = "827bf3e79a45faae0716135d93482f817b963e83"
-_LIST_PAGE_SIZE = 500
+# Runs are listed one page at a time with their full config and summary (lazy=False). Against
+# the CoreWeave forge backend a 500-wide eager page can take ~90s and intermittently exceeds the
+# service-process deadline, raising WandbApiFailedError part-way through a large group; 100-wide
+# pages return in well under 10s each and list a 3,400-run group reliably.
+_LIST_PAGE_SIZE = 100
 # wandb 0.31.2 turns requests.HTTPError and wandb-core failures into CommError
-# (wandb/apis/normalize.py:21-60); requests errors and TimeoutError are the raw transport faults.
-TRANSIENT_ERRORS = (CommError, requests.exceptions.RequestException, TimeoutError)
+# (wandb/apis/normalize.py:21-60); requests errors and TimeoutError are the raw transport faults;
+# _WANDB_SERVICE_BUSY is the service process reporting itself briefly busy. All are transient.
+TRANSIENT_ERRORS = (
+    CommError,
+    requests.exceptions.RequestException,
+    TimeoutError,
+    *_WANDB_SERVICE_BUSY,
+)
 
 
 class RunsClient(Protocol):
-    def list_runs(self, project: str, group: str) -> Iterable[Mapping[str, Any]]:
-        """Payload dicts (id, name, state, job_type, created_at, config, summary), no history."""
+    def list_runs(
+        self, project: str, group: str, *, created_before: str | None = None
+    ) -> Iterable[Mapping[str, Any]]:
+        """Payload dicts (id, name, state, job_type, created_at, config, summary), no history.
+        With `created_before` (UTC, `YYYY-MM-DDTHH:MM:SS`), only runs created before it."""
         ...
 
     def history(self, project: str, wandb_id: str) -> list[dict[str, Any]]: ...
@@ -70,13 +96,25 @@ class WandbClient:
     """Read-only W&B public API. The key is held privately and scrubbed from any error text."""
 
     def __init__(
-        self, api_key: str, *, base_url: str, timeout_s: float = 120.0
+        self,
+        api_key: str,
+        *,
+        base_url: str,
+        timeout_s: float = 120.0,
+        retries: int = 4,
+        backoff_s: float = 2.0,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if not api_key:
             raise ValueError("api_key is empty")
+        if retries < 0:
+            raise ValueError(f"need retries >= 0, got {retries}")
         self._api_key = api_key
         self._base_url = base_url
         self._timeout_s = timeout_s
+        self._retries = retries  # per page of the listing
+        self._backoff_s = backoff_s
+        self._sleep = sleep
         self._api: Any = None
 
     def __repr__(self) -> str:
@@ -87,18 +125,23 @@ class WandbClient:
     def _scrubbed[T](self, call: Callable[[], T]) -> T:
         try:
             return call()
-        except Exception as exc:
-            if not self._leaks_key(exc):
-                raise
-            # Same retry class, key removed, no chained original (its text holds the key).
-            message = str(exc).replace(self._api_key, "***")
-            if isinstance(exc, CommError):
-                raise CommError(message) from None
-            if isinstance(exc, requests.exceptions.RequestException):
-                raise requests.exceptions.RequestException(message) from None
-            if isinstance(exc, TimeoutError):
-                raise TimeoutError(message) from None
-            raise RuntimeError(f"{type(exc).__name__}: {message}") from None
+        except Exception as exc:  # noqa: BLE001 - _reraise_scrubbed always raises
+            self._reraise_scrubbed(exc)
+
+    def _reraise_scrubbed(self, exc: Exception) -> NoReturn:
+        """Raise `exc` as it is, or, when its text holds the key, a copy without it. Call it
+        from the `except` block that caught `exc`."""
+        if not self._leaks_key(exc):
+            raise exc
+        # Same retry class, key removed, no chained original (its text holds the key).
+        message = str(exc).replace(self._api_key, "***")
+        if isinstance(exc, CommError):
+            raise CommError(message) from None
+        if isinstance(exc, requests.exceptions.RequestException):
+            raise requests.exceptions.RequestException(message) from None
+        if isinstance(exc, TimeoutError):
+            raise TimeoutError(message) from None
+        raise RuntimeError(f"{type(exc).__name__}: {message}") from None
 
     def _leaks_key(self, exc: BaseException | None) -> bool:
         for _ in range(10):  # bounded walk of the cause chain
@@ -121,15 +164,50 @@ class WandbClient:
             )
         return self._api
 
-    def list_runs(self, project: str, group: str) -> list[Mapping[str, Any]]:
-        def call() -> list[Mapping[str, Any]]:
-            runs = self._connect().runs(
-                project,
-                filters={"group": group},
-                per_page=_LIST_PAGE_SIZE,
-                lazy=False,  # full config/summary come with each page (runs.py:134-137, 206-208)
+    def list_runs(
+        self, project: str, group: str, *, created_before: str | None = None
+    ) -> list[Mapping[str, Any]]:
+        """Every run of the group (created before `created_before` when given), one page at a
+        time. A page whose fetch fails with a transient error is fetched again after a backoff,
+        up to `retries` times; the runs already read are kept, so a failure costs that one page,
+        never the listing so far."""
+        filters: dict[str, Any] = {"group": group}
+        if created_before is not None:
+            filters["createdAt"] = {"$lt": created_before}
+        pages: Any = self._scrubbed(
+            lambda: iter(
+                self._connect().runs(
+                    project,
+                    filters=filters,
+                    per_page=_LIST_PAGE_SIZE,
+                    lazy=False,  # full config/summary come with each page (runs.py:134-137, 206-208)
+                )
             )
-            return [
+        )
+        rng = random.Random(f"list:{group}")  # jitter, not security
+        out: list[Mapping[str, Any]] = []
+        attempt = 0
+        while True:
+            try:
+                run = next(pages)
+            except StopIteration:
+                return out
+            except TRANSIENT_ERRORS as exc:
+                if attempt == self._retries:
+                    self._reraise_scrubbed(exc)
+                # wandb 0.31.2's Paginator.__next__ bumps `index` before it fetches the next page
+                # (apis/paginator.py:119-125), and a failed fetch stores nothing
+                # (paginator.py:96). Step the index back so the retry fetches the same page from
+                # the same cursor; without this it would skip that page's first run.
+                pages.index -= 1
+                self._sleep(self._backoff_s * 2**attempt * (0.5 + rng.random()))
+                attempt += 1
+                continue
+            except Exception as exc:  # noqa: BLE001 - _reraise_scrubbed always raises
+                self._reraise_scrubbed(exc)
+            # The page came through: the next one gets the whole retry budget.
+            attempt = 0
+            out.append(
                 {
                     "id": run.id,
                     "name": run.name,
@@ -139,10 +217,7 @@ class WandbClient:
                     "config": dict(run.config),
                     "summary": dict(run.summary._json_dict),  # as the export did
                 }
-                for run in runs
-            ]
-
-        return self._scrubbed(call)
+            )
 
     def history(self, project: str, wandb_id: str) -> list[dict[str, Any]]:
         def call() -> list[dict[str, Any]]:
@@ -201,8 +276,12 @@ def ingest(
     retries: int = 4,
     backoff_s: float = 2.0,
     sleep: Callable[[float], None] = time.sleep,
+    created_before: str | None = None,
 ) -> IngestSummary:
     """Fetch the group's runs into `conn`; resumable, and safe to rerun while the sweep runs.
+
+    With `created_before`, runs created at or after it are left for a later ingest (see
+    `RunsClient.list_runs`).
 
     Snapshot statuses are never authoritative here: the sweep's state files are applied by the
     caller afterwards. The first write puts the listed runs' inferred statuses back, so it
@@ -225,13 +304,16 @@ def ingest(
             sleep=sleep,
         )
 
-    payloads = _with_retries(
-        lambda: [dict(p) for p in client.list_runs(project, group)],
-        key=f"list:{group}",
-        retries=retries,
-        backoff_s=backoff_s,
-        sleep=sleep,
-    )
+    # Not wrapped in `_with_retries`: a retry of the whole call would list the group again from
+    # its first page. `WandbClient.list_runs` retries each page that fails where it failed.
+    if created_before is not None:
+        _log.info(
+            "listing runs created before %sZ only: newer ones are left for a later ingest",
+            created_before,
+        )
+    payloads = [
+        dict(p) for p in client.list_runs(project, group, created_before=created_before)
+    ]
     kinds: dict[str, RunKind] = {
         p["id"]: run_kind(p.get("config") or {}, p.get("job_type")) for p in payloads
     }
