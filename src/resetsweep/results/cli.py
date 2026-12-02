@@ -20,6 +20,7 @@ from typing import Any, Final
 from resetsweep.launch.env_file import MissingSecret, load_secrets
 from resetsweep.results.analysis import DUPLICATE, FINGERPRINT_UNKNOWN
 from resetsweep.results.dashboard.datasets import export_datasets, store_batch
+from resetsweep.results.dashboard.site import write_site
 from resetsweep.results.questions import (
     ANALYSIS_META,
     CROSS_CHECK_MISMATCH,
@@ -53,6 +54,7 @@ DATASETS_DIR_DEFAULT: Final = Path("results/datasets")
 PROJECT_DEFAULT: Final = "objones25/reset-curriculum-sweep"
 BASE_URL_DEFAULT: Final = "https://api.forge.coreweave.com"
 ENV_FILE_DEFAULT: Final = Path(".env")
+SITE_DIR_DEFAULT: Final = Path("results/site")
 STORE_BATCH_FILE: Final = "store_batch.json"
 # Each address passes `store_batch`'s "/_blob/" check; the controller swaps in the upload's.
 _PLACEHOLDER: Final = "/_blob/<upload:{id}>"
@@ -120,6 +122,15 @@ def _parser() -> argparse.ArgumentParser:
         "--project",
         default=PROJECT_DEFAULT,
         help="W&B entity/project the run links use",
+    )
+
+    site = sub.add_parser(
+        "site",
+        help="write the dashboard as a static website (no claude.ai account needed)",
+    )
+    add_db(site)
+    site.add_argument(
+        "--out", type=Path, default=SITE_DIR_DEFAULT, help="output directory"
     )
 
     rep = sub.add_parser("report-tables", help="fill the table markers of a report")
@@ -277,6 +288,16 @@ def _dashboard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _site(args: argparse.Namespace) -> int:
+    _require_db(args.db)
+    with closing(connect(args.db)) as conn:
+        written = write_site(conn, args.out)
+    print(
+        f"wrote {len(written)} files to {args.out}; open {args.out / 'index.html'} through a web server"
+    )
+    return 0
+
+
 def _report_tables(args: argparse.Namespace) -> int:
     _require_db(args.db)
     text = args.report.read_text(encoding="utf-8")
@@ -296,6 +317,7 @@ _COMMANDS: Final = {
     "ingest": _ingest,
     "analyse": _analyse,
     "dashboard": _dashboard,
+    "site": _site,
     "report-tables": _report_tables,
 }
 

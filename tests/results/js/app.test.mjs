@@ -77,6 +77,20 @@ test('groupArms partitions the arms of one round without loss', () => {
   }
 });
 
+test('groupArms gives the best and median success of each group, with the best arm and its runs', () => {
+  const rows = [
+    { arm: 'maze/genetic/a', group: 'maze', method: 'genetic', round: 2, round_name: 'Final round', iqm_auc: 0.6, seeds_ok: 2 },
+    { arm: 'maze/genetic/b', group: 'maze', method: 'genetic', round: 2, round_name: 'Final round', iqm_auc: 0.8, seeds_ok: 1 },
+    { arm: 'maze/genetic/c', group: 'maze', method: 'genetic', round: 2, round_name: 'Final round', iqm_auc: 0.1, seeds_ok: 2 },
+    { arm: 'maze/genetic/d', group: 'maze', method: 'genetic', round: 1, round_name: 'Round 2', iqm_auc: 0.99, seeds_ok: 3 },
+  ];
+  const [g] = H.groupArms(rows, ['method'], 2);
+  assert.equal(g.best_success, 0.8); // this round only
+  assert.equal(g.best_success_arm, 'maze/genetic/b');
+  assert.equal(g.best_success_runs, 1);
+  assert.equal(g.median_success, 0.6);
+});
+
 test('groupArms aggregates the normalised score and counts verdicts by claim', () => {
   const [ball, point, uniform, walk] = H.groupArms(ROWS, ['method'], 2);
   assert.deepEqual([ball.method, point.method, uniform.method, walk.method],
@@ -213,12 +227,12 @@ test('a final-round verdict under authoritative statuses that is no claim says w
 });
 
 test('flagsText says a group flag in plain words', () => {
-  assert.equal(H.flagsText('["unscaled"]'), 'no arm beats uniform');
+  assert.equal(H.flagsText('["unscaled"]'), 'no arm with as many runs as plain PPO beats it');
   assert.equal(H.flagsText('["anchorless"]'), 'no uniform at this round');
   assert.equal(H.flagsText('["insufficient_seeds"]'), 'fewer than 2 common seeds');
   assert.equal(
     H.flagsText('["unscaled","insufficient_seeds"]'),
-    'no arm beats uniform; fewer than 2 common seeds',
+    'no arm with as many runs as plain PPO beats it; fewer than 2 common seeds',
   );
   assert.equal(H.flagsText('[]'), '—');
   assert.equal(H.flagsText(null), '—');
@@ -299,54 +313,183 @@ test('matrix_cells carries the seed count and evidence behind each cell', () => 
   assert.equal(cells.point.evidence, null);
 });
 
-// --- the provisional banner (dash.onData) ----------------------------------------------------------
+// --- who leads each task (leaders) ------------------------------------------------------------------
 
-function bannerAfter(snapshot) {
-  const made = {};
-  const element = (selector) => {
-    made[selector] ??= { hidden: false, dataset: {}, style: {} };
-    return made[selector];
-  };
-  state.params = {};
-  state.data = (id) => (id === 'snapshot' ? snapshot : { status: 'loading', data: [] });
-  state.elements = (selector) => (selector.startsWith('#') ? [element(selector)] : []);
-  for (const hook of hooks) hook();
-  return {
-    banner: !made['#provisional-banner'].hidden,
-    inferred: !made['#banner-inferred'].hidden,
-    unfinished: !made['#banner-unfinished'].hidden,
-  };
-}
-const snap = (finished, authoritative) => ({
-  status: 'ok', data: [{ sweep_finished: finished, statuses_authoritative: authoritative }],
+const lb = (group, method, score, rank, iqm, n, extra = {}) => ({
+  row_id: `${group}-${method}`, arm: `${group}/${method}/${score ?? '-'}`, group, method, score, rank, iqm_k: iqm, n_iqm: n,
+  config: `${method}/${score ?? '-'}`, raw_diff_vs_uniform: null, group_flags: '[]', ...extra,
+});
+const LEADER_ROWS = [
+  // maze: the leader has 2 seeds, plain PPO 5; the analysis flags the group `unscaled`.
+  lb('maze', 'uniform', null, 9, 0.0, 5, { group_flags: '["unscaled"]' }),
+  lb('maze', 'genetic', 'slope', 1, 0.75, 2, { raw_diff_vs_uniform: 0.75, group_flags: '["unscaled"]' }),
+  lb('maze', 'walk', 'rnd', 2, 0.5, 2, { group_flags: '["unscaled"]' }),
+  // claw: the leader has as many seeds as plain PPO.
+  lb('claw', 'uniform', null, 2, 0.9, 5),
+  lb('claw', 'walk', 'rnd', 1, 0.95, 5, { raw_diff_vs_uniform: 0.04 }),
+  // arm_dense: no plain-PPO run.
+  lb('arm_dense', 'buffer_scored', 'slope', 1, 0.7, 1, { group_flags: '["anchorless"]' }),
+];
+
+// The final-round cost rows of the same arms (arm_rounds): run time against plain PPO, and
+// success when the arm gets only plain PPO's run time.
+const ar = (group, method, score, extra) => ({ arm: `${group}/${method}/${score ?? '-'}`, group, round: 2, ...extra });
+const COST_ROWS = [
+  ar('maze', 'uniform', null, { wall_vs_uniform: 1, auc_equal_wall: 0.0 }),
+  ar('maze', 'genetic', 'slope', { wall_vs_uniform: 1.25, auc_equal_wall: 0.7 }),
+  ar('maze', 'genetic', 'slope', { round: 1, wall_vs_uniform: 9, auc_equal_wall: 0.1 }),
+  ar('claw', 'uniform', null, { wall_vs_uniform: 1, auc_equal_wall: 0.9 }),
+  ar('claw', 'walk', 'rnd', { wall_vs_uniform: 1.1, auc_equal_wall: 0.93 }),
+];
+
+test('a run-time ratio reads as a multiple, a missing one as a dash', () => {
+  assert.equal(H.fmtTimes(1.2367), '1.24×');
+  assert.equal(H.fmtTimes(1), '1.00×');
+  assert.equal(H.fmtTimes(null), '—');
 });
 
-test('the banner hides only when the snapshot proves finished and authoritative', () => {
-  assert.deepEqual(bannerAfter(snap(true, true)), { banner: false, inferred: false, unfinished: false });
-  assert.deepEqual(bannerAfter(snap(false, false)), { banner: true, inferred: true, unfinished: true });
-  assert.deepEqual(bannerAfter(snap(false, true)), { banner: true, inferred: false, unfinished: true });
-  assert.deepEqual(bannerAfter(snap(true, false)), { banner: true, inferred: true, unfinished: false });
+test('leaders gives the run time against plain PPO and success at plain PPO\'s run time', () => {
+  const rows = Object.fromEntries(calcs.leaders.fn(LEADER_ROWS, COST_ROWS).map((r) => [r.group, r]));
+  assert.equal(rows.maze.time_vs_ppo, 1.25); // the final-round row, never another round's
+  assert.equal(rows.maze.auc_equal_time, 0.7);
+  assert.equal(rows.maze.ppo_auc_equal_time, 0.0);
+  assert.equal(rows.claw.time_vs_ppo, 1.1);
+  assert.equal(rows.claw.ppo_auc_equal_time, 0.9);
+  assert.equal(rows.arm_dense.time_vs_ppo, null); // no cost row for it
+  assert.equal(rows.arm_dense.auc_equal_time, null);
 });
 
-test('the banner stays up when the snapshot is loading, failed, empty or not boolean', () => {
-  const all = { banner: true, inferred: true, unfinished: true };
-  assert.deepEqual(bannerAfter({ status: 'loading', data: [] }), all);
-  assert.deepEqual(bannerAfter({ status: 'error', data: [] }), all);
-  assert.deepEqual(bannerAfter({ status: 'ok', data: [] }), all);
-  assert.deepEqual(bannerAfter(snap(1, 1)), all);
-  // A banner hidden by an earlier good snapshot comes back when the data stops proving it.
-  bannerAfter(snap(true, true));
-  assert.deepEqual(bannerAfter({ status: 'error', data: [] }), all);
+test('leaders names the rank-1 arm of every task, even in a group flagged unscaled', () => {
+  const rows = Object.fromEntries(calcs.leaders.fn(LEADER_ROWS, COST_ROWS).map((r) => [r.group, r]));
+  assert.deepEqual(Object.keys(rows).sort(), ['arm_dense', 'claw', 'maze']);
+  assert.equal(rows.maze.method, 'genetic');
+  assert.equal(rows.maze.config, 'genetic/slope');
+  assert.equal(rows.maze.auc, 0.75);
+  assert.equal(rows.maze.seeds, 2);
+});
+
+test('leaders gives plain PPO, both gaps, and its seed count', () => {
+  const rows = Object.fromEntries(calcs.leaders.fn(LEADER_ROWS, COST_ROWS).map((r) => [r.group, r]));
+  assert.equal(rows.maze.ppo_auc, 0.0);
+  assert.equal(rows.maze.ppo_seeds, 5);
+  assert.equal(rows.maze.gap_vs_ppo, 0.75); // against plain PPO's own score on its seeds
+  assert.equal(rows.maze.gap_same_seeds, 0.75); // paired, on the leader's seeds only
+  assert.ok(Math.abs(rows.claw.gap_vs_ppo - 0.05) < 1e-12);
+  assert.equal(rows.claw.gap_same_seeds, 0.04);
+  assert.equal(rows.arm_dense.ppo_auc, null);
+  assert.equal(rows.arm_dense.gap_vs_ppo, null);
+});
+
+test('leaders stars a leader on fewer seeds than plain PPO, or with no plain PPO to compare', () => {
+  const rows = Object.fromEntries(calcs.leaders.fn(LEADER_ROWS, COST_ROWS).map((r) => [r.group, r]));
+  assert.equal(rows.maze.starred, true);
+  assert.equal(rows.claw.starred, false);
+  assert.equal(rows.arm_dense.starred, true);
+});
+
+test('a "not tested" verdict says nothing and is never shown', () => {
+  assert.equal(H.shownVerdict('not tested'), false);
+  assert.equal(H.shownVerdict(null), false);
+  assert.equal(H.shownVerdict('1 seed — no verdict'), false);
+  assert.equal(H.shownVerdict('better'), true);
+});
+
+test('leaders puts the largest gap over plain PPO first, tasks without one last', () => {
+  assert.deepEqual(calcs.leaders.fn(LEADER_ROWS, COST_ROWS).map((r) => r.group), ['maze', 'claw', 'arm_dense']);
+});
+
+test('the method-by-score grid gives the best final-round success of a pair and its runs', () => {
+  const rows = [
+    { arm: 'maze/genetic/slope', group: 'maze', method: 'genetic', score: 'slope', round: 2, round_name: 'Final round', iqm_auc: 0.6, seeds_ok: 2 },
+    { arm: 'maze/genetic[p]/slope', group: 'maze', method: 'genetic', score: 'slope', round: 2, round_name: 'Final round', iqm_auc: 0.8, seeds_ok: 1 },
+    { arm: 'maze/genetic/slope', group: 'maze', method: 'genetic', score: 'slope', round: 1, round_name: 'Round 2', iqm_auc: 0.99, seeds_ok: 3 },
+    { arm: 'maze/walk/rnd', group: 'maze', method: 'walk', score: 'rnd', round: 1, round_name: 'Round 2', iqm_auc: 0.4, seeds_ok: 3 },
+  ];
+  state.params = { mx_group: 'maze' };
+  const cells = Object.fromEntries(calcs.matrix_cells.fn(rows).map((c) => [c.method, c]));
+  assert.equal(cells.genetic.best_success, 0.8); // final round only, never Round 2's 0.99
+  assert.equal(cells.genetic.best_success_runs, 1);
+  assert.equal(cells.walk.best_success, null); // never reached the final round
+  assert.equal(cells.walk.best_success_runs, null);
+});
+
+test('cost_shares gives each method its share of GPU time and its average run length', () => {
+  const [row] = calcs.cost_shares.fn([{
+    row_id: 'r0', kind: 'method', key: 'genetic', env_steps_total: 10, env_steps_walk: 0,
+    env_steps_screen: 0, env_steps_scout: 0, worker_s: 1200, n_runs_timed: 4, worker_share: 0.32,
+  }]);
+  assert.equal(row.gpu_share, 0.32);
+  assert.equal(row.avg_run_min, 5); // 1200 s over 4 runs = 300 s
+});
+
+// --- the per-task dot plot: readable names and merged copies --------------------------------------
+
+const fr = (rank, method, score, methodKw, scoreKw, aucs) => ({
+  rank, method, score, method_kw: JSON.stringify(methodKw), score_kw: JSON.stringify(scoreKw),
+  aucs_iqm: JSON.stringify(aucs), arm: `t/${method}${JSON.stringify(methodKw)}/${score}${JSON.stringify(scoreKw)}`,
+});
+
+test('readableArm names the method with its settings, then the score in words', () => {
+  assert.deepEqual(
+    H.readableArm(fr(1, 'genetic', 'inverted', { p_task: 0.8 }, { inner: 'slope', inner_kw: { form: 'signed' } }, [])),
+    { title: 'genetic, p_task 0.8', detail: 'inverted slope (signed)' },
+  );
+  assert.deepEqual(H.readableArm(fr(1, 'walk', 'rnd', { p_task: 0.5 }, {}, [])), { title: 'walk, p_task 0.5', detail: 'rnd' });
+  assert.deepEqual(H.readableArm(fr(1, 'own_success', 'steps_to_reward', { order: 'uniform', p_task: 0.2 }, {}, [])),
+    { title: 'own_success, order uniform, p_task 0.2', detail: 'steps_to_reward' });
+  assert.deepEqual(H.readableArm(fr(1, 'visited', null, { p_task: 0.5 }, {}, [])), { title: 'visited, p_task 0.5', detail: 'no score' });
+  assert.deepEqual(H.readableArm(fr(9, 'uniform', null, {}, {}, [])), { title: 'plain PPO', detail: 'no curriculum' });
+  assert.deepEqual(H.readableArm(fr(9, 'point', null, {}, {}, [])), { title: 'point', detail: 'one fixed start' });
+});
+
+test('mergeSameRuns joins arms of one method and settings whose runs match to 3 decimals', () => {
+  const rows = [
+    fr(1, 'genetic', 'slope', { p_task: 0.8 }, {}, [0.92422, 0.92412]),
+    fr(2, 'genetic', 'rnd', { p_task: 0.8 }, {}, [0.92412, 0.92418]), // same runs, other order
+    fr(3, 'genetic', 'slope', { p_task: 0.5 }, {}, [0.92422, 0.92412]), // other settings
+    fr(4, 'walk', 'slope', { p_task: 0.8 }, {}, [0.92422, 0.92412]), // other method
+    fr(5, 'genetic', 'critic_loss', { p_task: 0.8 }, {}, [0.9, 0.92412]), // other runs
+    fr(9, 'uniform', null, {}, {}, [0, 0]),
+    fr(10, 'point', null, {}, {}, [0, 0]), // controls are never merged
+  ];
+  const groups = H.mergeSameRuns(rows);
+  assert.deepEqual(groups.map((g) => g.rows.map((r) => r.rank)), [[1, 2], [3], [4], [5], [9], [10]]);
+});
+
+// --- how the cuts went (round_cuts) ----------------------------------------------------------------
+
+const cutRow = (group, round, method, aucs) => ({ group, round, method, arm: `${group}/${method}/${aucs.join('-')}`, aucs_ok: JSON.stringify(aucs) });
+const CUT_ROWS = [
+  // maze, Round 1: two of three candidates at 0 (more than half), the anchors not counted.
+  cutRow('maze', 0, 'uniform', [0, 0]),
+  cutRow('maze', 0, 'walk', [0, 0]),
+  cutRow('maze', 0, 'ball', [0, 0]),
+  cutRow('maze', 0, 'genetic', [0.1, 0]),
+  // ramp, Round 1: one of two at 0 (half, not more).
+  cutRow('ramp', 0, 'walk', [0, 0]),
+  cutRow('ramp', 0, 'genetic', [0.5, 0.3]),
+  // maze, Round 2: none at 0. Final-round rows are not a cut.
+  cutRow('maze', 1, 'walk', [0.2, 0.1, 0.0]),
+  cutRow('maze', 2, 'walk', [0, 0]),
+];
+
+test('round_cuts counts, per cut round, the task groups where most candidate arms scored 0', () => {
+  const rows = Object.fromEntries(calcs.round_cuts.fn(CUT_ROWS).map((r) => [r.round, r]));
+  assert.deepEqual(Object.keys(rows).sort(), ['0', '1']);
+  assert.equal(rows[0].groups, 2);
+  assert.equal(rows[0].groups_mostly_zero, 1);
+  assert.equal(rows[0].candidates, 5);
+  assert.equal(rows[0].candidates_zero, 3);
+  assert.equal(rows[1].groups, 1);
+  assert.equal(rows[1].groups_mostly_zero, 0);
 });
 
 // --- every field the page marks exists -------------------------------------------------------------
 
 test('every field marked on a calc is a column the calc returns', () => {
   const samples = {
-    headline: () => calcs.headline.fn([
-      { group: 'maze', verdict: 'better', claim: true },
-      { group: 'claw', verdict: null, claim: false },
-    ]),
+    leaders: () => calcs.leaders.fn(LEADER_ROWS, COST_ROWS),
+    round_cuts: () => calcs.round_cuts.fn(CUT_ROWS),
     explorer_groups: () => {
       state.params = { ex_round: '2', ex_by: ['method'] };
       return calcs.explorer_groups.fn(ROWS);
@@ -355,13 +498,6 @@ test('every field marked on a calc is a column the calc returns', () => {
       row_id: 'r0', kind: 'method', key: 'walk', env_steps_total: 10, env_steps_walk: 2,
       env_steps_screen: 1, env_steps_scout: 0,
     }]),
-    health_by_method: () => {
-      state.params = {};
-      return calcs.health_by_method.fn([{
-        kind: 'sweep', status: 'ok', round: 2, round_name: 'Final round', method: 'walk',
-        ppo_approx_kl: 0.01, ppo_clip_frac: 0.1, ppo_explained_var: 0.9, steps_per_s: 5e5,
-      }]);
-    },
   };
   const marks = [];
   for (const [, attrs, body] of indexHtml.matchAll(/<table\b([^>]*)>([\s\S]*?)<\/table>/g)) {

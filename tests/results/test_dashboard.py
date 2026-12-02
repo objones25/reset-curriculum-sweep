@@ -36,7 +36,6 @@ from resetsweep.results.dashboard.datasets import (
     DATASET_IDS,
     FILE_BYTES_MAX,
     PAGE_FILES,
-    DashboardSchemaError,
     DatasetFile,
     export_datasets,
     page_text,
@@ -509,14 +508,15 @@ def test_every_marked_field_is_a_column_of_its_dataset(exported):
     # what they return in tests/results/js/app.test.mjs.
     columns["task_board"] = columns["leaderboard_r2"]
     marks = _marked_fields()
-    assert len(marks) > 150
+    # The page dropped its empty tables on 2026-12-02 (owner): about 120 fields remain.
+    assert len(marks) > 100
     checked = 0
     for source, field in marks:
         if source in _CALCS and source != "task_board":
             continue
         assert field in columns[source], f"{source} has no column {field}"
         checked += 1
-    assert checked > 150
+    assert checked > 60
 
 
 def test_arm_rounds_dataset_joins_the_leaderboard_of_its_round(exported):
@@ -855,47 +855,40 @@ def _text(html: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", html)).strip()
 
 
-def test_provisional_banner_is_stored_visible_with_its_two_reasons():
-    match = re.search(
-        r'<div[^>]*\bid="provisional-banner"[^>]*>(.*?)</div>', INDEX, flags=re.DOTALL
-    )
-    assert match, "no banner element"
-    # Stored visible: only a snapshot that proves otherwise hides it (app.test.mjs).
-    assert not re.search(r"\bhidden\b", match.group(0).split(">", 1)[0])
-    body = match.group(1)
-    assert "Provisional" in _text(body)
-    parts = dict(
-        re.findall(r'<span id="(banner-[a-z]+)"[^>]*>(.*?)</span>', body, re.DOTALL)
-    )
-    assert set(parts) == {"banner-inferred", "banner-unfinished"}
-    assert not re.search(r"\bhidden\b", body)
-    inferred, unfinished = (
-        _text(parts["banner-inferred"]),
-        _text(parts["banner-unfinished"]),
-    )
-    # "Nothing here is a finding" holds only while the statuses are inferred.
-    assert "inferred" in inferred
-    assert 'no "better" or "worse" on this page is a finding' in inferred
-    # An unfinished sweep with authoritative statuses can already hold findings.
-    assert "not finished" in unfinished
-    assert "any findings can still change as the sweep adds seeds" in unfinished
-    assert "findings so far" not in unfinished
-    # No verdict is a finding until the sweep ends, and each is labelled so.
-    assert "provisional (sweep unfinished)" in unfinished
-    outside = _text(re.sub(r"<span id=\"banner-.*?</span>", "", body, flags=re.DOTALL))
-    assert outside == "Provisional results."
-    assert "dash.onData(" in APP and "provisional-banner" in APP
-    assert "statuses_authoritative" in APP and "sweep_finished" in APP
+def test_the_page_carries_no_banner_about_validity_or_provisional_status():
+    # The first sweep's "not valid" notice and the provisional banner are gone: the owner
+    # asked for them removed (2026-12-02). Nothing is hidden by the old "retired" class.
+    for gone in (
+        "audit-banner",
+        "These results are not valid",
+        "provisional-banner",
+        "banner-inferred",
+        "banner-unfinished",
+        "rs-retired",
+    ):
+        assert gone not in INDEX, gone
+        assert gone not in APP, gone
+
+
+def test_the_front_runner_table_is_shown():
+    summary = INDEX.split('id="summary"', 1)[1].split("</section>", 1)[0]
+    heading = re.search(r'<h2[^>]*\bid="leaders-title"[^>]*>', summary)
+    wrapper = re.search(r'<div[^>]*>\s*<table[^>]*\bid="leaders-table"', summary)
+    assert heading and wrapper
+    for tag in (heading.group(0), wrapper.group(0)):
+        assert not re.search(r"\bhidden\b|retired", tag), tag
 
 
 def test_group_flags_are_shown_in_the_summary_and_task_views():
     summary = INDEX.split('id="summary"', 1)[1].split("</section>", 1)[0]
     task = INDEX.split('id="task"', 1)[1].split("</section>", 1)[0]
-    # The front-runner table says why a group has none, from its flags.
-    assert 'data-fmt="leader"' in summary
-    assert "none: no run beat plain PPO" in APP
-    assert "none: no plain-PPO run to compare with" in APP
-    assert 'data-field="group_flags"' in task
+    # The leaders table names a leader in every group, whatever its flags: the old
+    # "none: no run beat plain PPO" was false where the leader had fewer seeds (2026-12-02).
+    assert 'data-fmt="leadername"' in summary
+    assert "none: no run beat plain PPO" not in APP
+    # "no arm beats uniform" was false wherever the leader had fewer runs than plain PPO.
+    assert "no arm beats uniform" not in APP
+    assert 'id="task-flags-line"' not in task
 
 
 def test_every_section_id_present():
@@ -1112,19 +1105,136 @@ def test_summary_names_front_runners_and_says_one_run_decides_nothing():
     summary = _section("summary")
     heading = re.search(r'<h2[^>]*id="leaders-title"[^>]*>(.*?)</h2>', summary)
     assert heading is not None
-    assert _text(heading.group(1)) == "Front-runner on each task"
-    sub = _text(summary.split('id="leaders-title"', 1)[1].split("</p>", 1)[0])
-    assert "not a winner" in sub
-    # The headline counts front-runners and how many rest on a single run.
-    lede = _text(INDEX.split('id="lede-none"', 1)[1].split("</p>", 1)[0])
-    assert "No conclusions yet" in lede and "single run" in lede
+    assert _text(heading.group(1)) == "Who leads each task"
+    # The note under the table says what the asterisk means and what a test needs.
+    note = _text(summary.split('id="leaders-note">', 1)[1].split("</p>", 1)[0])
+    assert note.startswith("* Fewer runs than plain PPO")
+    # Plain PPO is defined, and a 0 is its failure to solve the task, not a missing run.
+    assert "no curriculum" in note and "never solved the task" in note
+    assert "did not run" not in note
+    # The headline says where plain PPO failed and a curriculum did not, from help_summary.
+    lede_html = INDEX.split('id="lede-none"', 1)[1].split("</p>", 1)[0]
+    assert "Plain PPO never succeeded on" in _text(lede_html)
+    assert 'data-source="help_summary" data-field="curriculum_only"' in lede_html
+    assert 'id="lede-findings"' not in INDEX
+
+
+def test_the_leaders_table_defines_success():
+    # train.py: 20 evaluations per run (main.EVALS_PER_RUN), each on 512 episodes
+    # (RunSpec.eval_n) from the task's own start states; AUC is the area under that curve.
+    sub = _text(
+        _section("summary").split('id="success-defined">', 1)[1].split("</p>", 1)[0]
+    )
+    for words in (
+        "512 test episodes",
+        "task's normal start",
+        "20 times",
+        "share of",
+        "0.00",
+        "1.00",
+    ):
+        assert words in sub, words
+
+
+def test_the_summary_defines_an_arm_before_using_the_word():
+    # glossary.toml concept.arm: task, method with its settings, and a score.
+    summary = _section("summary")
+    note = re.search(
+        r'<p class="rs-note" id="arm-defined">(.*?)</p>', summary, re.DOTALL
+    )
+    assert note, "no arm definition"
+    text = _text(note.group(1))
+    for words in ("An arm is", "method", "score", "p_task", "seed"):
+        assert words in text, words
+    assert summary.index('id="arm-defined"') < summary.index('id="leaders-table"')
+
+
+def test_the_round_tiles_state_this_sweeps_rules_and_how_the_cuts_went():
+    # scheduler.SchedulerConfig: seeds_per_rung (2, 3, 5), eta 3 (keep the top third),
+    # uniform and point protected; arms.arm_space: p_task 0.2/0.8 added in Round 2, inverted
+    # controls and dense copies added in the final round. Budgets: 1x, 3x, 9x.
+    tiles = _text(
+        INDEX.split('id="overview-rounds"', 1)[1].split('id="field-title"', 1)[0]
+    )
+    for words in (
+        "2 runs each",
+        "3 runs each",
+        "planned 5 runs each",
+        "top third",
+        "plain PPO and point are always kept",
+        "p_task",
+        "inverted",
+        "dense",
+        "drawn at random",
+    ):
+        assert words.lower() in tiles.lower(), words
+    for stale in ("1 seed", "up to 3 seeds", "Only this round can settle anything"):
+        assert stale.lower() not in tiles.lower(), stale
+    assert 'data-source="round_cuts"' in INDEX
+
+
+def test_the_tested_tab_says_where_tasks_methods_and_scores_come_from():
+    # pyproject: mujoco / mujoco-warp; glossary.toml and the method/score modules give each
+    # one's source, or call it this project's own.
+    origins = _text(INDEX.split('id="origins"', 1)[1].split("</div>", 1)[0])
+    for words in (
+        "MuJoCo",
+        "built for this project",
+        "Made up for this sweep",
+        "genetic",
+        "Prioritized Level Replay",
+        "Reverse Curriculum Generation",
+        "First return, then explore",
+    ):
+        assert words in origins, words
+
+
+def test_the_data_tab_carries_only_what_this_sweep_can_fill():
+    data = _section("data")
+    # Gone: normalised scores (blank: no group is scaled), tasks this sweep did not run,
+    # tests it cannot make, and PPO internals with no plain reading (owner, 2026-12-02).
+    for gone in (
+        'id="overall-table"',
+        'id="variants-table"',
+        'id="trap-table"',
+        'id="ic-table"',
+        'id="dense-table"',
+        'id="pruning-table"',
+        'id="agreement-table"',
+        'id="health-table"',
+    ):
+        assert gone not in data, gone
+    text = _text(data).lower()
+    for gone in ("normalised", "scaled", "worker time", "spearman", "adjusted p"):
+        assert gone not in text, gone
+    # Cost comes first and says what the hours mean.
+    assert data.index('id="cost-title"') < data.index('id="explorer-title"')
+    cost = _text(data.split('id="cost-title"', 1)[1].split('id="explorer-title"', 1)[0])
+    assert "share of the sweep's GPU time" in cost and "about four runs at once" in cost
+
+
+def test_no_column_header_says_its():
+    # "Its runs" left the reader to guess whose (owner, 2026-12-02): name the subject.
+    headers = [_text(h) for h in re.findall(r"<th\b[^>]*>(.*?)</th>", INDEX)]
+    assert not [h for h in headers if h.lower().startswith("its ")]
+    assert "Leader's runs" in headers
+
+
+def test_the_page_shows_no_untested_verdicts():
+    # Every verdict in this sweep reads "not tested" (no arm has the seeds a test needs), so
+    # the page carries no verdict column, no "why not tested" column and no talk of
+    # statistical tests (owner, 2026-12-02).
+    text = _text(INDEX).lower()
+    for gone in ("not tested", "statistical", "8 seeds", "verdict"):
+        assert gone not in text, gone
+    assert 'data-fmt="verdict"' not in INDEX
 
 
 def test_the_page_never_says_best_arm_where_one_seed_may_decide():
     assert "best arm" not in _text(INDEX).lower()
     headers = [_text(h) for h in re.findall(r"<th\b[^>]*>(.*?)</th>", INDEX)]
     assert "Best arm" not in headers
-    assert headers.count("Front-runner") == 1
+    assert "Leading arm" in headers
     assert "best arm" not in APP.lower().replace("hasbestarm", "")
 
 
@@ -1279,8 +1389,8 @@ def test_arm_rounds_has_the_median_end_of_training_values_of_the_ok_seeds(end_va
     assert (row["end_ppo_explained_var"], row["end_ppo_approx_kl"]) == (0.7, 0.02)
     assert row["end_ppo_approx_kl_seeds"] == 3  # the failed seed's 9.0 is not in it
     assert (row["first_reward_step"], row["first_reward_step_seeds"]) == (4096.0, 1)
-    assert row["steps_to_first_reward"] == pytest.approx(6144.0)
-    assert row["steps_to_first_reward_seeds"] == 2
+    assert row["steps_to_first"] == pytest.approx(6144.0)
+    assert row["steps_to_first_seeds"] == 2
 
 
 def test_arm_rounds_overhead_share_is_walk_scout_and_screen_over_total(end_values):
@@ -2297,11 +2407,6 @@ def test_arm_rounds_reads_runs_that_log_the_share_and_no_entropy(tmp_path):
 
 # --- the dashboard reads the first sweep's summary keys -------------------------------------------
 
-_V2_REFUSAL = (
-    "the dashboard reads the first sweep's summary keys and would mislabel runs from "
-    "this code; it is disabled for this data until the dashboard rebuild (D3)"
-)
-
 
 def _with_one_v2_run(path: Path) -> sqlite3.Connection:
     runs = _small_runs()
@@ -2311,19 +2416,100 @@ def _with_one_v2_run(path: Path) -> sqlite3.Connection:
     return _database(path, runs)
 
 
-def test_export_refuses_a_database_with_a_v2_run(tmp_path: Path):
+def test_export_reads_a_database_with_current_summaries(tmp_path: Path):
+    # The current train.py writes `reached_success` and `steps_to_first_success` (schema v2;
+    # the step-0 evaluation does not count); the runs dataset reads them for such a run.
     conn = _with_one_v2_run(tmp_path / "s.sqlite")
-    with pytest.raises(DashboardSchemaError, match=re.escape(_V2_REFUSAL)):
-        export_datasets(conn, tmp_path / "out")
-    assert not (tmp_path / "out").exists()
+    files = export_datasets(conn, tmp_path / "out")
+    runs = {f.id: _load(f.path) for f in files}["runs"]["rows"]
+    v2 = one_row(runs, wandb_id=_small_runs()[0].wandb_id)
+    assert (v2["reached"], v2["steps_to_first"]) == (1.0, 4096.0)
 
 
-def test_cli_dashboard_refuses_a_database_with_a_v2_run(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-):
+def test_export_reads_the_first_sweeps_summaries_in_the_same_columns(tmp_path: Path):
+    runs = [
+        dataclasses.replace(r, reached_reward=1.0, steps_to_first_reward=2048.0)
+        for r in _small_runs()
+    ]
+    files = export_datasets(_database(tmp_path / "s.sqlite", runs), tmp_path / "out")
+    row = {f.id: _load(f.path) for f in files}["runs"]["rows"][0]
+    assert (row["reached"], row["steps_to_first"]) == (1.0, 2048.0)
+    # The first sweep's own columns are not exported under their old names any more.
+    for gone in ("reached_reward", "steps_to_first_reward", "ever_succeeded_share"):
+        assert gone not in row, gone
+
+
+def test_cli_dashboard_exports_a_database_with_current_summaries(tmp_path: Path):
     _with_one_v2_run(tmp_path / "s.sqlite").close()
     out = tmp_path / "ds"
     argv = ["dashboard", "--db", str(tmp_path / "s.sqlite"), "--out", str(out)]
-    assert cli.main(argv) == 1
-    assert _V2_REFUSAL in capsys.readouterr().err
-    assert not out.exists()
+    assert cli.main(argv) == 0
+    assert (out / "runs.json").exists()
+
+
+# --- the standalone site (sweep-results site) ------------------------------------------------------
+
+
+def _page_datasets() -> set[str]:
+    """The datasets the page reads: table and mark sources, dash.data, drawTable and calc
+    inputs, less the calcs themselves."""
+    calcs = set(re.findall(r"dash\.calc\('([a-z_0-9]+)'", APP))
+    used = {
+        s
+        for group in re.findall(r'data-source="([^"]+)"', INDEX)
+        for s in group.split()
+    }
+    used |= set(re.findall(r"dash\.data\('([a-z_0-9]+)'", APP))
+    used |= set(re.findall(r"drawTable\(el, '([a-z_0-9]+)'", APP))
+    for args in re.findall(r"ready\(el, ([^)]*)\)", APP):
+        used |= set(re.findall(r"'([a-z_0-9]+)'", args))
+    for body in re.findall(r"inputs: \[([^\]]*)\]", APP):
+        used |= set(re.findall(r"'([a-z_0-9]+)'", body))
+    return used - calcs
+
+
+def test_the_site_ships_every_dataset_the_page_reads_and_no_other():
+    from resetsweep.results.dashboard.site import SITE_DATASETS
+
+    assert set(SITE_DATASETS) == _page_datasets()
+
+
+def test_write_site_makes_a_self_contained_static_folder(tmp_path: Path):
+    from resetsweep.results.dashboard.site import SITE_DATASETS, write_site
+
+    conn = _database(tmp_path / "s.sqlite", _small_runs())
+    out = tmp_path / "site"
+    write_site(conn, out)
+    names = {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()}
+    assert names == {
+        "index.html",
+        "app.js",
+        "standalone.js",
+        "standalone.css",
+        *(f"data/{d}.json" for d in SITE_DATASETS),
+    }
+    page = (out / "index.html").read_text(encoding="utf-8")
+    assert page.startswith("<!doctype html>")
+    assert '<meta charset="utf-8">' in page and 'name="viewport"' in page
+    assert "<title>Reset-curriculum sweep results</title>" in page
+    # d3 pinned to one version; the runtime before the page's own script.
+    assert re.search(
+        r'src="https://cdnjs\.cloudflare\.com/ajax/libs/d3/7\.\d+\.\d+/d3\.min\.js"',
+        page,
+    )
+    assert page.index('src="standalone.js"') < page.index('src="app.js"')
+    assert '<div id="dash-root">' in page and 'id="leaders-table"' in page
+    assert (out / "app.js").read_text(encoding="utf-8") == APP
+    rows = json.loads(
+        (out / "data" / "leaderboard_r2.json").read_text(encoding="utf-8")
+    )["rows"]
+    assert rows  # the export's own rows
+
+
+def test_cli_site_writes_the_folder(tmp_path: Path):
+    _database(tmp_path / "s.sqlite", _small_runs()).close()
+    out = tmp_path / "site"
+    assert (
+        cli.main(["site", "--db", str(tmp_path / "s.sqlite"), "--out", str(out)]) == 0
+    )
+    assert (out / "index.html").exists() and (out / "data" / "runs.json").exists()

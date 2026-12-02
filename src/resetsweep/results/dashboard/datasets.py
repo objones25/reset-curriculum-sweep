@@ -67,7 +67,12 @@ from resetsweep.results.dashboard.history_curves import (
     with_shares,
 )
 from resetsweep.results.glossary import Glossary, load_glossary
-from resetsweep.results.records import RunRecord, summary_values
+from resetsweep.results.records import (
+    RunRecord,
+    reached_of,
+    steps_to_first_of,
+    summary_values,
+)
 from resetsweep.results.store import (
     iter_histories,
     read_curve_points,
@@ -151,10 +156,6 @@ _STATUSES_TEXT: Final[Mapping[bool, str]] = {
 }
 
 Row = dict[str, Any]
-
-
-class DashboardSchemaError(ValueError):
-    """The database holds runs the dashboard cannot label correctly."""
 
 
 @dataclass(frozen=True)
@@ -399,9 +400,8 @@ def _run_rows(inputs: _Inputs) -> list[Row]:
                 "error": r.error,
                 "auc": r.auc,
                 "final_success": r.final_success,
-                "reached_reward": r.reached_reward,
-                "steps_to_first_reward": r.steps_to_first_reward,
-                "ever_succeeded_share": r.ever_succeeded_share,
+                "reached": reached_of(r, summary_values(r)),
+                "steps_to_first": steps_to_first_of(r, summary_values(r)),
                 "env_steps_total": r.env_steps_total,
                 "env_steps_train": r.env_steps_train,
                 "env_steps_walk": r.env_steps_walk,
@@ -796,11 +796,12 @@ _END_SUMMARY: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 # Median columns read from the stored run record: column -> `RunRecord` field.
-_END_RECORD: Final = ("steps_to_first_reward", "wall_s", "steps_per_s")
+_END_RECORD: Final = ("wall_s", "steps_per_s")
 # Median columns computed per run by `results.derived`: column -> function of the run.
 _DERIVED_MEDIANS: Final[Mapping[str, Callable[[RunRecord], float | None]]] = (
     MappingProxyType(
         {
+            "steps_to_first": lambda r: steps_to_first_of(r, summary_values(r)),
             "env_steps_per_s": derived.env_steps_per_s,
             "effective_pool_share": derived.effective_pool_share,
             "turnover": derived.turnover,
@@ -844,10 +845,11 @@ _ARM_ROUND_COLUMNS_TEXT: Final = (
     "a training (curriculum) episode first got a reward. A seed whose training never got "
     "a reward logs NaN and is left out of the median, so `first_reward_step_seeds` is "
     "the number of seeds that did get one.\n"
-    "`steps_to_first_reward`: env steps charged when an evaluation first reached the "
-    "reward, as `train.py` stored it: the evaluation at step 0 counts, so it is 0 "
-    "wherever an untrained policy is paid. A seed that never reached it is left out "
-    "(see `reached_share`). Prefer `first_reward_after_start`.\n"
+    "`steps_to_first`: env steps charged when an evaluation first succeeded, in the "
+    "run's own summary: `steps_to_first_success` for current runs (the evaluation at step 0 "
+    "does not count), `steps_to_first_reward` for the first sweep's (it counts, so it is 0 "
+    "wherever an untrained policy is paid). A seed that never got there is left out "
+    "(see `reached_share`).\n"
     "`first_reward_applicable`: false on a dense-reward task group "
     "(`sweep.arms.DENSE_TASKS`), where every policy is paid at once; the two columns "
     "below are then null. Null when the arm-round has no ok run, or none whose eval "
@@ -925,8 +927,8 @@ _RUN_COLUMNS_TEXT: Final = (
     "the reward; null when the eval curve does not say.\n"
     "`first_reward_after_start`: env steps charged at the first evaluation after step 0 "
     "in which any eval episode reached the reward; null when none did. "
-    "`steps_to_first_reward` and `reached_reward` are what `train.py` stored, which "
-    "counts the evaluation at step 0.\n"
+    "`reached` and `steps_to_first` are what the run's summary stored: for the first "
+    "sweep's runs they count the evaluation at step 0, for current runs they do not.\n"
     "`env_steps_per_s`: total env steps charged / `wall_s`.\n"
     "`side_model`: rnd, success_classifier or step_distance when the run trains one, "
     "else null.\n"
@@ -1621,13 +1623,6 @@ def _load(conn: sqlite3.Connection, wandb_project: str | None) -> _Inputs:
             "(`questions.analyse`) before the export"
         )
     runs = [*read_runs(conn, kind="sweep"), *read_runs(conn, kind="tuning")]
-    n_v2 = sum(summary_values(r).schema == "v2" for r in runs)
-    if n_v2:
-        raise DashboardSchemaError(
-            f"{n_v2} runs have schema v2 summaries: the dashboard reads the first sweep's "
-            "summary keys and would mislabel runs from this code; it is disabled for this "
-            "data until the dashboard rebuild (D3)"
-        )
     derived_values = _derive(tables, runs, read_curve_points(conn))
     return _Inputs(
         tables=tables,
@@ -1656,8 +1651,7 @@ def export_datasets(
     to its W&B page, ``https://forge.coreweave.com/wandb/<entity>/<project>/runs/<id>``
     (the id percent-encoded).
 
-    Raises DashboardSchemaError (a ValueError) when any run's summary is schema v2, and
-    ValueError when `wandb_project` is not two plain parts joined by one slash
+    Raises ValueError when `wandb_project` is not two plain parts joined by one slash
     (letters, digits, ``_``, ``.`` and ``-``; never ``.`` or ``..``), when the database has
     no snapshot row or no analysis tables (run the ingest and `questions.analyse` first),
     when the tables were computed from another snapshot or disagree with the sweep's own
