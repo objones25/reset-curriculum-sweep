@@ -17,8 +17,10 @@ A sweep of reset-curriculum methods for GPU MuJoCo PPO, run on one RunPod pod un
   calibration leaves, each job weighted by its measured calibration-probe slowdown. Task variants and other `p_task` values join at rung 1; `inverted(x)`
   controls and the dense tasks run only for finalists. If the rung-0 budget would fall below
   `SWEEP_MIN_R0_STEPS` (default 2,000,000 env steps) the sweep refuses to start.
-- **Budget.** Account-wide cap of $100 (`--cap` accepts at most 100), with a $5 margin ($0.50
-  for a `--smoke` run, so `--cap 5 --smoke` leaves $4.50 to spend).
+- **Budget.** Account-wide cap of $100 by default, with a $5 margin ($0.50
+  for a `--smoke` run, so `--cap 5 --smoke` leaves $4.50 to spend). `--cap` accepts up to 200 to
+  top up an account that already spent most of $100; the launcher still refuses (exit 3) when
+  the pod's own cap would pass 100, which `sweep-run` does not accept.
 - **Output.** A final per-task and overall ranking (IQM with bootstrap intervals).
 
 ## Setup
@@ -172,7 +174,7 @@ Settings `sweep-run` reads for this:
 |---|---|
 | `--gpu ID` | RunPod GPU type id. Default `NVIDIA GeForce RTX 4090`. Tried first; if it has no stock the launcher tries fallbacks (`NVIDIA RTX A5000`, `NVIDIA A40`, `NVIDIA L4`, `NVIDIA RTX A6000`, `NVIDIA L40S`, `NVIDIA RTX 6000 Ada Generation`, `NVIDIA A100-SXM4-80GB`) by ascending live price. A GPU named with `--gpu` ignores `--max-usd-per-h`. |
 | `--max-usd-per-h X` | Price ceiling for automatic picks (the default GPU and the fallbacks). Default 1.20. If nothing at or under it has stock, the launcher exits 2 and lists the in-stock GPUs above it with the command that picks each. |
-| `--cap X` | Account-wide cap in USD, at most 100 (default 100). |
+| `--cap X` | Account-wide cap in USD, at most 200 (default 100). Exit 3 if the pod's own cap (`SWEEP_CAP_USD`, see Cost model) would pass 100. |
 | `--volume-id ID` | Reuse this network volume (and its data center) to resume a sweep. |
 | `--ref REF` | Branch, tag or SHA the pod checks out, resolved to a commit the remote serves. Default: the SHA recorded for `--volume-id`, else `git rev-parse HEAD`. A resume with a different SHA prints a warning: `sweep-run` records the commit (`REPO_REF`) in `sweep_meta.json` on first start and refuses to resume that state dir on another commit (exit 4). |
 | `--repo-url URL` | Repo the pod clones. Default: `git remote get-url origin`. |
