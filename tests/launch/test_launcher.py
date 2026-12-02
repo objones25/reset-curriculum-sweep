@@ -507,8 +507,8 @@ def test_422_on_create_pod_does_not_try_other_gpus(
     assert "vol-1" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("cap", ["0", "-1", "100.01", "nan"])
-def test_cap_outside_0_to_100_is_a_usage_error(
+@pytest.mark.parametrize("cap", ["0", "-1", "200.01", "nan", "inf"])
+def test_cap_outside_0_to_200_is_a_usage_error(
     fake_runpod: FakeRunPod, env_file: Path, tmp_path: Path, cap: str
 ) -> None:
     with pytest.raises(SystemExit) as info:
@@ -921,6 +921,52 @@ def test_resume_cap_subtracts_other_volumes_spend_and_a_setup_allowance_per_laun
     _run(fake_runpod, env_file, tmp_path, "--volume-id", "vol-old", ledger=ledger)
 
     assert _pod_env(fake_runpod)["SWEEP_CAP_USD"] == "85.50"  # 100 - 10.5 - 2 * 2
+
+
+def test_cap_above_100_resumes_when_the_pods_own_cap_stays_within_100(
+    fake_runpod: FakeRunPod, env_file: Path, tmp_path: Path
+) -> None:
+    # Topping up an account that already spent most of $100: the account cap goes above
+    # 100, but the pod still gets a cap the pod's code accepts (SWEEP_CAP_USD <= 100).
+    _existing_volume(fake_runpod)
+    ledger = tmp_path / "ledger.json"
+    other = _old_launch(pod_id="pod-x", volume_id="vol-other")
+    _write_ledger(ledger, [_old_launch(), other])
+    fake_runpod.pod_spend_usd.update({"pod-old": 30.0, "pod-x": 60.0})
+    fake_runpod.volume_spend_usd["vol-other"] = 0.5
+
+    code = _run(
+        fake_runpod,
+        env_file,
+        tmp_path,
+        "--cap",
+        "130",
+        "--volume-id",
+        "vol-old",
+        ledger=ledger,
+    )
+
+    assert code == 0
+    assert _pod_env(fake_runpod)["SWEEP_CAP_USD"] == "67.50"  # 130 - 60.5 - 2 * 1
+
+
+def test_cap_whose_pod_cap_would_pass_100_is_refused_before_anything_is_created(
+    fake_runpod: FakeRunPod,
+    env_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Nothing spent yet: the pod's cap would be 150, which sweep-run refuses (exit 2 on the
+    # pod, after paying for setup). Refuse here instead, before any POST.
+    code = _run(fake_runpod, env_file, tmp_path, "--cap", "150")
+
+    assert code == 3
+    assert fake_runpod.sent("POST", "/v2/network-volumes") == []
+    assert fake_runpod.sent("POST", "/v2/pods") == []
+    assert (
+        "the pod's cap would be 150.00 USD, above the 100.00 USD sweep-run accepts"
+        in (capsys.readouterr().err)
+    )
 
 
 def test_pod_create_5xx_then_found_by_name_proceeds_as_created(
