@@ -148,6 +148,9 @@ REDACTED: Final = "***"
 SECRET_ENV: Final = (POD_KEY_ENV, "WANDB_API_KEY")
 API_V2: Final = "https://api.runpod.io/v2"
 GIT_TIMEOUT_S: Final = 30
+# `--cap` may pass CAP_USD_DEFAULT only to top up an account that already spent most of it:
+# the pod's own cap must still be within CAP_USD_DEFAULT (sweep-run's limit, checked in main).
+CAP_USD_MAX: Final = 200.0
 SETUP_ALLOWANCE_USD: Final = (
     2.0  # per earlier launch on a reused volume; see _pod_cap_usd
 )
@@ -321,6 +324,12 @@ def _launch(
         raise LaunchRefused(
             f"{spent:.2f} USD already spent of the {args.cap:.2f} USD cap; "
             f"{remaining:.2f} left is not above the {margin:.2f} USD margin"
+        )
+    if (pod_cap := _pod_cap_usd(args.cap, launches, args.volume_id)) > CAP_USD_DEFAULT:
+        # sweep-run refuses SWEEP_CAP_USD above it, but only after the pod has paid for setup.
+        raise LaunchRefused(
+            f"the pod's cap would be {pod_cap:.2f} USD, above the {CAP_USD_DEFAULT:.2f} USD "
+            "sweep-run accepts; lower --cap"
         )
     balance = client.balance_usd()
     if balance < remaining:
@@ -1081,10 +1090,8 @@ def _cap(text: str) -> float:
         value = float(text)
     except ValueError as e:
         raise argparse.ArgumentTypeError(f"not a number: {text!r}") from e
-    if not 0 < value <= CAP_USD_DEFAULT:  # also rejects nan
-        raise argparse.ArgumentTypeError(
-            f"must be in (0, {CAP_USD_DEFAULT}], got {text}"
-        )
+    if not 0 < value <= CAP_USD_MAX:  # also rejects nan
+        raise argparse.ArgumentTypeError(f"must be in (0, {CAP_USD_MAX}], got {text}")
     return value
 
 
@@ -1119,7 +1126,8 @@ def _parser() -> argparse.ArgumentParser:
         "--cap",
         type=_cap,
         default=CAP_USD_DEFAULT,
-        help="account-wide USD cap, at most 100",
+        help=f"account-wide USD cap (default {CAP_USD_DEFAULT:g}, at most {CAP_USD_MAX:g}); "
+        "above the default only to top up an account that already spent most of it",
     )
     p.add_argument(
         "--ref",

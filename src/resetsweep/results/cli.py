@@ -13,7 +13,7 @@ import logging
 import sys
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
@@ -55,6 +55,10 @@ PROJECT_DEFAULT: Final = "objones25/reset-curriculum-sweep"
 BASE_URL_DEFAULT: Final = "https://api.forge.coreweave.com"
 ENV_FILE_DEFAULT: Final = Path(".env")
 SITE_DIR_DEFAULT: Final = Path("results/site")
+# The W&B server answered HTTP 500 for every run created in the last few minutes while the
+# 2026-11-30 sweep was live (each request retried until the client gave up); runs created more
+# than 30 minutes earlier listed cleanly.
+SETTLE_MINUTES_DEFAULT: Final = 30
 STORE_BATCH_FILE: Final = "store_batch.json"
 # Each address passes `store_batch`'s "/_blob/" check; the controller swaps in the upload's.
 _PLACEHOLDER: Final = "/_blob/<upload:{id}>"
@@ -66,6 +70,22 @@ class WandbUnreachable(Exception):
 
 def _make_client(api_key: str, base_url: str) -> RunsClient:
     return WandbClient(api_key, base_url=base_url)
+
+
+def _settle_minutes(text: str) -> int:
+    minutes = int(text)
+    if minutes < 0:
+        raise argparse.ArgumentTypeError(
+            f"--settle-minutes must be >= 0, got {minutes}"
+        )
+    return minutes
+
+
+def _created_before(settle_minutes: int, now: datetime) -> str | None:
+    """The creation cutoff (UTC, as W&B's `createdAt` filter takes it), None for no cutoff."""
+    if settle_minutes == 0:
+        return None
+    return (now - timedelta(minutes=settle_minutes)).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -108,6 +128,14 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=ENV_FILE_DEFAULT,
         help="file holding WANDB_API_KEY (its value is never shown)",
+    )
+    ing.add_argument(
+        "--settle-minutes",
+        type=_settle_minutes,
+        default=SETTLE_MINUTES_DEFAULT,
+        help="leave out runs created in the last N minutes, which the W&B server cannot serve "
+        f"yet (HTTP 500); a later ingest picks them up. 0 lists every run "
+        f"(default {SETTLE_MINUTES_DEFAULT})",
     )
 
     ana = sub.add_parser("analyse", help="compute the result tables")
@@ -201,6 +229,7 @@ def _ingest(args: argparse.Namespace) -> int:
                 project=args.project,
                 group=args.group,
                 now=lambda: datetime.now(UTC).isoformat(timespec="seconds"),
+                created_before=_created_before(args.settle_minutes, datetime.now(UTC)),
             )
         except TRANSIENT_ERRORS as e:
             # After the retries. One line, and the key scrubbed here too: the client scrubs
