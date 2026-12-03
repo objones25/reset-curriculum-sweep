@@ -1159,7 +1159,7 @@ dash.draw('forest', (el) => {
   svg.append('g').attr('class', 'rs-axis').attr('transform', `translate(0,${bottom})`)
     .call(d3.axisBottom(x).tickValues(ticks).tickFormat(d3.format('.2f')).tickSizeOuter(0));
   svg.append('text').attr('class', 'rs-dim').attr('x', right).attr('y', bottom + 30)
-    .attr('text-anchor', 'end').text('success (0 = never, 1 = from the start)');
+    .attr('text-anchor', 'end').text('AUC (0 = never succeeded, 1 = succeeded from the first step)');
   if (ppo && isNum(ppo.iqm_k)) {
     const px = x(ppo.iqm_k);
     svg.append('line').attr('x1', px).attr('x2', px).attr('y1', topPad - 6).attr('y2', bottom)
@@ -1682,6 +1682,15 @@ function timeRow(a, extra) {
   };
 }
 
+/** Median time an arm saves against plain PPO. Against a plain PPO that never trained the
+ *  saving is a lower bound ("at least"); against one that trained in some runs but whose
+ *  median run never did, a median saving hides seeds where the arm was slower: say so. */
+function savedText(ppo, top) {
+  if (isNum(ppo.median_trained_s)) return fmtTime(top.time_saved_s);
+  if (ppo.n_trained > 0) return 'mixed: see Details';
+  return `at least ${fmtTime(top.time_saved_s)}`;
+}
+
 /** Plain PPO's median time to trained, and when that is never, why. */
 function ppoTimeText(ppo) {
   if (ppo.n_trained === 0) return `never (whole run ${fmtTime(ppo.ppo_bar_median_s)})`;
@@ -1713,8 +1722,7 @@ dash.calc('task_times', {
         score: top?.score ?? null,
         top_trained: top ? `${fmtInt(top.n_trained)} of ${fmtInt(top.n_runs)}` : DASH,
         top_time: top ? fmtTime(top.median_trained_s) : DASH,
-        // Against a plain PPO whose median run never trained, the saving is a lower bound.
-        saved: top ? `${isNum(ppo.median_trained_s) ? '' : 'at least '}${fmtTime(top.time_saved_s)}` : DASH,
+        saved: top ? savedText(ppo, top) : DASH,
         confidence: top?.confidence ?? null,
         contenders: cont.length ? `${cont.length} (${n('high')} high, ${n('medium')} medium, ${n('low')} low)` : 'none',
       });

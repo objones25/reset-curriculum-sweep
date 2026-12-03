@@ -509,8 +509,11 @@ test('task_times gives each final task plain PPO, its fastest contender and the 
 
 test('task_times says when plain PPO trained in some runs but its median is never', () => {
   const ramp = timeArm('ramp', 'uniform/-', { ...PPO_FIELDS, n_trained: 2, ppo_n_trained: 2, ppo_bar_median_s: 161 });
-  const [row] = calcs.task_times.fn([ramp], []);
+  const top = timeArm('ramp', 'genetic[p_task=0.8]/rnd', { median_trained_s: 21, ppo_n_trained: 2, ppo_bar_median_s: 161, time_saved_s: 140 });
+  const [row] = calcs.task_times.fn([ramp, top], []);
   assert.equal(row.ppo_time, 'never (median: 3 of 5 runs never trained)');
+  // A median saving against a plain PPO that trained in some runs misleads: say so instead.
+  assert.equal(row.saved, 'mixed: see Details');
 });
 
 test('task_contenders lists plain PPO, then contenders by rank', () => {

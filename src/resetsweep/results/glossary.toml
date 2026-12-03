@@ -73,8 +73,8 @@ Every run trains one policy with Proximal Policy Optimization, an on-policy
 reinforcement-learning algorithm, on a batch of MuJoCo Warp environments stepped in
 lockstep. Each environment is reset by the run's reset method whenever its episode ends.
 One PPO configuration is used per task family. It was tuned once, before the sweep, by running
-`uniform` (plain PPO) on the family's dense sibling task, comparing two learning rates; claw had no
-tuning runs and used fallback settings. It is reused unchanged for every arm, so arms differ only
+`uniform` (plain PPO) on the family's dense sibling task with two learning rates and three
+environment counts; claw had no tuning runs and used fallback settings. It is reused unchanged for every arm, so arms differ only
 in their reset method, score and settings. Tuning with plain PPO may favour plain PPO.
 """
 
@@ -97,8 +97,8 @@ explain = """
 A score ranks a method's start states. `buffer_scored` and `own_success` turn the ranking
 into sampling probabilities with weight 1/rank (ties share their average rank), so the
 top-ranked state gets twice the weight of the second; `success_band` in its `sgs` form and
-`critic_value` use a softmax instead. `buffer_scored` then mixes in its staleness and
-rehearsal terms. `walk`, `ball` and `genetic` use the ranking to decide
+`critic_value` use a softmax instead. `buffer_scored` then mixes in its staleness term and its share for
+"forgotten" entries (ones that succeeded before and now mostly fail). `walk`, `ball` and `genetic` use the ranking to decide
 which start states to keep and which to replace. A start state with too few outcomes is
 untrusted: it gets the median of the trusted scores, and `walk`, `ball` and `genetic`
 neither cull it nor use it as a parent.
@@ -160,7 +160,7 @@ reproducible run to run, which is why conclusions rest on several seeds.
 """
 
 [concept.round]
-title = "Round (rung)"
+title = "Round"
 short = "A stage of the sweep: each round gives the surviving arms three times the steps and more seeds."
 explain = """
 The sweep is not a full grid. Round 1 runs every compatible pair with 2 seeds. In each
@@ -168,9 +168,8 @@ task group about the top third of non-control arms move on; the rest are pruned.
 uses three times the step budget and up to 3 seeds, and adds `p_task` variants of the
 survivors. The final round uses nine times the first budget and up to 5
 seeds, and adds `inverted` controls and dense-task copies. Budgets differ between rounds,
-so numbers from different rounds are never averaged or ranked together. Round 1, Round 2
-and the Final round are rounds 0, 1 and 2 in the code and the database, which call them
-rungs.
+so numbers from different rounds are never averaged or ranked together.
+Round 1, Round 2 and the Final round are rounds 0, 1 and 2 in the code and the database.
 """
 
 [concept.pruning]
@@ -203,9 +202,10 @@ short = "The number of seeds an arm shares with `uniform`, on which the two are 
 explain = """
 Each arm's own number uses all its finished seeds, in every round, so an arm short of seeds
 changes no other arm's number. Its comparison with `uniform` pairs the two seed by seed:
-k counts the seeds both finished. A slot one side retried after a training failure ran on
-a different seed from the other side, so it is left out of the pairing and counted, not
-dropped silently. Failed seeds are counted and shown.
+k counts the seeds both finished. In these AUC comparisons, a slot one side retried after a training
+failure ran on a different seed from the other side, so it is left out of the pairing and
+counted, not dropped silently. The time comparison (confidence) instead pairs a retry with the
+seed it replaced. Failed seeds are counted and shown.
 """
 
 [concept.trained]
@@ -334,7 +334,7 @@ on_page = false
 title = "doesn't hurt"
 short = "On a dense task, the whole 95% interval of (arm - uniform) lies at or above -0.05 AUC."
 explain = """
-The dense sanity tasks ask whether a curriculum harms learning where plain PPO already
+The dense tasks ask whether a curriculum harms learning where plain PPO already
 works. The 95% bootstrap interval of the difference in mean AUC between the arm and
 `uniform` is compared with a margin of -0.05, a threshold this project chose. If even the
 low end is at or above the margin, the arm "doesn't hurt".
@@ -819,18 +819,17 @@ short = "Keep a population of start states; replace low-scored ones by random-ac
 family = "Keep a population and breed it"
 points = [
   "Next start: the environment's own member of a population of start states; four environments share each member. A `p_task` share goes to the task start.",
-  "Needs a score: yes. Every 2 episode lengths it keeps the top 20% of members with a trusted score and replaces the other trusted ones.",
+  "Needs a score: yes. Every 2 episode lengths, if the trusted scores differ enough, it keeps the top 20% and replaces the other trusted ones.",
   "Note: a replacement is the state reached after 20 control steps of random actions from a kept member. Those steps count against the budget.",
 ]
 explain = """
 The population has one start state per 4 environments, which restart from it (outside the
-`p_task` share), and begins as task-start draws. Every 2 episode lengths, among start states with
-a trusted score, the top 20% are kept and the rest replaced. Each replacement is the state
+`p_task` share), and begins as task-start draws. Every 2 episode lengths, if the trusted scores differ
+enough (relative spread of at least 0.1), the top 20% are kept and the rest replaced; otherwise
+a tenth of the measured members are replaced by walks. Each replacement is the state
 reached after 20 control steps of random actions from a kept parent, better-ranked ones more
 often. Walk steps count against the budget. An invalid child is walked again, up to 8 tries in
-total; if all fail it is replaced by a task start. The Reverse Curriculum Generation and
-Bidirectional Voronoi-biased Exploration Curriculum papers grow start sets by random-action
-walks, the second from a known goal state; here walks start from the population.
+total; if all fail it is replaced by a task start.
 """
 source = "arXiv:1707.05300 — Reverse Curriculum Generation for Reinforcement Learning; arXiv:2610.03395 — Bidirectional Voronoi-biased Exploration Curriculum for Reinforcement Learning"
 
@@ -1076,8 +1075,7 @@ points = [
 explain = """
 The number is drawn uniformly once per start state and kept until that start state is
 replaced. Everything else about the method is unchanged: the same buffer or population,
-the same sampling and replacement rules. It runs with every method that takes a general
-score (`buffer_scored`, `walk`, `ball`, `genetic`).
+the same sampling and replacement rules. It runs in Round 1 with every method that takes a general score (`buffer_scored`, `walk`, `ball`, `genetic`) and goes on only if selected.
 """
 tests_for = """
 Whether the score matters. If a method does as well with `random` as with a real score,
@@ -1201,7 +1199,7 @@ family = "Built to break one mechanism"
 points = [
   "The job: the maze, evaluated from the maze start. Training starts are a mix: 90% near the goal, 0.01% at the maze start, 9.99% in sealed pockets.",
   "The catch: a pocket has no path to the goal, so no episode started there can succeed. `uniform` and every `p_task` share train from this mix.",
-  "What it tells you: whether a method keeps spending resets on start states that can never succeed.",
+  "What it tells you: it was built to show whether a method wastes resets on hopeless starts; this page does not measure that.",
 ]
 explain = """
 The task-start distribution is a mix: 90% of starts lie within 4 cells of the goal (easy),
@@ -1224,7 +1222,7 @@ family = "Built to break one mechanism"
 points = [
   "The job: the maze, rewarded in the goal cell, except that an episode started in the block is decided by its coin.",
   "The catch: an episode that starts inside the block succeeds or fails by a fair coin drawn at the reset, whatever the policy does.",
-  "What it tells you: whether a score is drawn to noise. Block starts stay near 50% success, and nothing can be learned there.",
+  "What it tells you: it was built to show whether a score is drawn to noise (block starts stay near 50%); this page does not measure that.",
 ]
 explain = """
 A row of 4 cells in the second lane is the block. An episode that starts inside it succeeds or
@@ -1297,7 +1295,7 @@ points = [
 ]
 explain = """
 Reward runs from 0 hanging to 1 upright, minus a small action cost; the success rule is
-that of `pendulum_sparse`. It is one of three dense sanity tasks, which only finalists and
+that of `pendulum_sparse`. It is one of three dense tasks, which only finalists and
 the controls run, in the final round. It is also the dense sibling on which PPO was tuned
 for the pendulum tasks.
 """
@@ -1424,7 +1422,7 @@ points = [
 ]
 explain = """
 Reward is minus the sum of the two distances, plus 1 while the puck is in the goal, minus
-a small action cost. It is one of three dense sanity tasks, which only finalists and the
+a small action cost. It is one of three dense tasks, which only finalists and the
 controls run, in the final round, and the dense sibling on which PPO was tuned for the arm
 tasks. The `critic_value` score is not run here.
 """
