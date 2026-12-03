@@ -9,10 +9,10 @@
 [summary.thesis]
 title = "Can choosing reset states train a policy in less time than plain PPO?"
 text = '''
-**In this sweep: yes, with high confidence, on the four maze tasks, where plain PPO did not
-train within the budget; weakly on two more tasks where it did not; sometimes where it trained
-in only some runs; and rarely where it trained in every run.** A run counts as trained
-once its success stays at 0.95 or more until the run ends.
+**Choosing start states helped most where plain PPO failed to train.** On the four maze tasks
+plain PPO never trained, and genetic arms trained in every run. On the three tasks where plain
+PPO trained in most of its runs, few arms were faster. A run counts
+as trained once its success stays at 0.95 or more until the run ends.
 
 - **Plain PPO trained in no run** on {{tasks:ppo_never}} of the {{tasks:final}} tasks that
   reached the final round. On each of them some arms trained in less time than plain PPO's
@@ -45,7 +45,9 @@ checks = [
   "{{ppo:pendulum_sparse:n_trained}} == 3",
   "{{count:ramp_deceptive:contenders}} >= 1",
   "{{top:ramp_deceptive:1:n_trained}} == 5",
-  "{{count:pendulum_sparse:contenders}} == 0",
+    "{{count:pendulum_sparse:contenders}} == 0",
+  "{{count:claw:contenders}} <= 2",
+  "{{count:pendulum_dense:contenders}} <= 18",
   "{{ppo:claw:n_trained}} == 5",
   "{{ppo:pendulum_dense:n_trained}} == 5",
   "{{count:claw:contenders}} == 2",
