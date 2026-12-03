@@ -2560,6 +2560,19 @@ def test_write_site_makes_a_self_contained_static_folder(tmp_path: Path):
     assert rows  # the export's own rows
 
 
+def test_write_site_removes_datasets_an_earlier_build_left(tmp_path: Path):
+    from resetsweep.results.dashboard.site import write_site
+
+    conn = _database(tmp_path / "s.sqlite", _small_runs())
+    out = tmp_path / "site"
+    (out / "data").mkdir(parents=True)
+    (out / "data" / "cost.json").write_text("{}", encoding="utf-8")  # a removed view's
+    (out / "notes.txt").write_text("mine", encoding="utf-8")  # not the site's to delete
+    write_site(conn, out)
+    assert not (out / "data" / "cost.json").exists()
+    assert (out / "notes.txt").read_text(encoding="utf-8") == "mine"
+
+
 def test_cli_site_writes_the_folder(tmp_path: Path):
     _database(tmp_path / "s.sqlite", _small_runs()).close()
     out = tmp_path / "site"

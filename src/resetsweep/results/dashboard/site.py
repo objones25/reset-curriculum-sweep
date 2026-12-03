@@ -72,10 +72,15 @@ def _document(page: str) -> str:
 
 def write_site(conn: sqlite3.Connection, out_dir: Path) -> list[Path]:
     """Write the static site into `out_dir` (created when missing; files it writes are
-    replaced) and return the files written. Raises what `export_datasets` raises."""
+    replaced) and return the files written. Datasets an earlier build left in `data/` that
+    the page no longer reads are removed, so a published folder holds no stale data; other
+    files are left alone. Raises what `export_datasets` raises."""
     out_dir.mkdir(parents=True, exist_ok=True)
     data_dir = out_dir / "data"
     data_dir.mkdir(exist_ok=True)
+    for old in data_dir.glob("*.json"):
+        if old.stem not in SITE_DATASETS:
+            old.unlink()
     written: list[Path] = []
     with tempfile.TemporaryDirectory() as tmp:
         exported = {f.id: f.path for f in export_datasets(conn, Path(tmp))}
