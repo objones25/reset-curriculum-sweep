@@ -413,15 +413,6 @@ test('the method-by-score grid gives the best final-round success of a pair and 
   assert.equal(cells.walk.best_success_runs, null);
 });
 
-test('cost_shares gives each method its share of GPU time and its average run length', () => {
-  const [row] = calcs.cost_shares.fn([{
-    row_id: 'r0', kind: 'method', key: 'genetic', env_steps_total: 10, env_steps_walk: 0,
-    env_steps_screen: 0, env_steps_scout: 0, worker_s: 1200, n_runs_timed: 4, worker_share: 0.32,
-  }]);
-  assert.equal(row.gpu_share, 0.32);
-  assert.equal(row.avg_run_min, 5); // 1200 s over 4 runs = 300 s
-});
-
 // --- the per-task dot plot: readable names and merged copies --------------------------------------
 
 const fr = (rank, method, score, methodKw, scoreKw, aucs) => ({
@@ -456,32 +447,158 @@ test('mergeSameRuns joins arms of one method and settings whose runs match to 3 
   assert.deepEqual(groups.map((g) => g.rows.map((r) => r.rank)), [[1, 2], [3], [4], [5], [9], [10]]);
 });
 
-// --- how the cuts went (round_cuts) ----------------------------------------------------------------
+// --- time to a trained policy ----------------------------------------------------------------------
 
-const cutRow = (group, round, method, aucs) => ({ group, round, method, arm: `${group}/${method}/${aucs.join('-')}`, aucs_ok: JSON.stringify(aucs) });
-const CUT_ROWS = [
-  // maze, Round 1: two of three candidates at 0 (more than half), the anchors not counted.
-  cutRow('maze', 0, 'uniform', [0, 0]),
-  cutRow('maze', 0, 'walk', [0, 0]),
-  cutRow('maze', 0, 'ball', [0, 0]),
-  cutRow('maze', 0, 'genetic', [0.1, 0]),
-  // ramp, Round 1: one of two at 0 (half, not more).
-  cutRow('ramp', 0, 'walk', [0, 0]),
-  cutRow('ramp', 0, 'genetic', [0.5, 0.3]),
-  // maze, Round 2: none at 0. Final-round rows are not a cut.
-  cutRow('maze', 1, 'walk', [0.2, 0.1, 0.0]),
-  cutRow('maze', 2, 'walk', [0, 0]),
+const timeArm = (group, config, fields) => ({
+  group,
+  round: 2,
+  arm: `${group}/${config}`,
+  method: config.split('/')[0].split('[')[0],
+  score: config.split('/')[1] === '-' ? null : config.split('/')[1].split('[')[0],
+  n_runs: 5,
+  n_trained: 5,
+  median_trained_s: 50,
+  median_trained_steps: 7_264_556,
+  median_stability: 1,
+  n_reached: 5,
+  n_dipped: 0,
+  median_first_reach_s: 50,
+  ppo_n_runs: 5,
+  ppo_n_trained: 0,
+  ppo_bar_median_s: 200,
+  wins: 5,
+  losses: 0,
+  contender: true,
+  confidence: 'high',
+  time_saved_s: 150,
+  rank: 1,
+  ...fields,
+});
+const PPO_FIELDS = { n_trained: 0, median_trained_s: null, median_trained_steps: null, n_reached: 0, median_first_reach_s: null, wins: null, losses: null, contender: null, confidence: null, time_saved_s: null, rank: null };
+const TIME_ARMS = [
+  timeArm('maze', 'uniform/-', PPO_FIELDS),
+  timeArm('maze', 'genetic[p_task=0.5]/rnd', {}),
+  timeArm('maze', 'walk[p_task=0.5]/rnd', { rank: 2, median_trained_s: 90, time_saved_s: 110, confidence: 'medium', wins: 3, losses: 2 }),
+  timeArm('maze', 'ball[p_task=0.5]/rnd', { contender: false, confidence: null, rank: null, n_trained: 1, median_trained_s: null }),
+  timeArm('claw', 'uniform/-', { ...PPO_FIELDS, n_trained: 5, median_trained_s: 47, ppo_n_trained: 5, ppo_bar_median_s: 47 }),
+  timeArm('claw', 'genetic[p_task=0.8]/rnd', { contender: false, confidence: null, rank: null, median_trained_s: 60, ppo_n_trained: 5, ppo_bar_median_s: 47 }),
+  timeArm('claw', 'point/-', { contender: false, confidence: null, rank: null, n_trained: 4, median_trained_s: 40, ppo_n_trained: 5, ppo_bar_median_s: 47 }),
+  timeArm('claw', 'walk[p_task=0.5]/rnd', { contender: false, confidence: null, rank: null, n_trained: 0, median_trained_s: null, ppo_n_trained: 5, ppo_bar_median_s: 47 }),
+  { ...timeArm('maze', 'genetic[p_task=0.5]/rnd', {}), round: 1, rank: null, contender: null },
+];
+const VERDICTS = [
+  { key: 'task.maze', section: 'task', name: 'maze', tier: 'short' },
+  { key: 'task.claw', section: 'task', name: 'claw', tier: 'case' },
 ];
 
-test('round_cuts counts, per cut round, the task groups where most candidate arms scored 0', () => {
-  const rows = Object.fromEntries(calcs.round_cuts.fn(CUT_ROWS).map((r) => [r.round, r]));
-  assert.deepEqual(Object.keys(rows).sort(), ['0', '1']);
-  assert.equal(rows[0].groups, 2);
-  assert.equal(rows[0].groups_mostly_zero, 1);
-  assert.equal(rows[0].candidates, 5);
-  assert.equal(rows[0].candidates_zero, 3);
-  assert.equal(rows[1].groups, 1);
-  assert.equal(rows[1].groups_mostly_zero, 0);
+test('task_times gives each final task plain PPO, its fastest contender and the depth', () => {
+  const rows = calcs.task_times.fn(TIME_ARMS, VERDICTS);
+  assert.deepEqual(rows.map((r) => r.group), ['maze', 'claw']); // short before case
+  const [maze, claw] = rows;
+  assert.equal(maze.ppo_trained, '0 of 5');
+  assert.equal(maze.ppo_time, 'never (whole run 200 s)');
+  assert.equal(maze.top_config, 'genetic[p_task=0.5]/rnd');
+  assert.equal(maze.saved, '150 s');
+  assert.equal(maze.confidence, 'high');
+  assert.equal(maze.contenders, '2 (1 high, 1 medium, 0 low)');
+  assert.equal(claw.ppo_time, '47 s');
+  assert.equal(claw.top_config, null);
+  assert.equal(claw.contenders, 'none');
+  assert.equal(claw.tier, 'case');
+});
+
+test('task_contenders lists plain PPO, then contenders by rank', () => {
+  state.params = { task_group: 'maze' };
+  const rows = calcs.task_contenders.fn(TIME_ARMS, [], []);
+  assert.deepEqual(rows.map((r) => [r.place, r.config]), [
+    ['plain PPO', 'uniform/-'],
+    ['1', 'genetic[p_task=0.5]/rnd'],
+    ['2', 'walk[p_task=0.5]/rnd'],
+  ]);
+  assert.equal(rows[2].wins, '3–2');
+  assert.equal(rows[1].steps, '7.3M');
+  assert.equal(rows[0].time, 'never');
+});
+
+test('task_contenders shows the three closest arms when none beats plain PPO', () => {
+  state.params = { task_group: 'claw' };
+  const rows = calcs.task_contenders.fn(TIME_ARMS, [], []);
+  // most runs trained first, then median time: genetic (5, 60 s), point (4), walk (0)
+  assert.deepEqual(rows.map((r) => [r.place, r.config]), [
+    ['plain PPO', 'uniform/-'],
+    ['closest (slower)', 'genetic[p_task=0.8]/rnd'],
+    ['closest (slower)', 'point/-'],
+    ['closest (slower)', 'walk[p_task=0.5]/rnd'],
+  ]);
+});
+
+test('combo_counts counts the tasks where a method and score beat plain PPO', () => {
+  const rows = calcs.combo_counts.fn(TIME_ARMS);
+  const genetic = rows.find((r) => r.method === 'genetic' && r.score === 'rnd');
+  assert.deepEqual([genetic.tasks_final, genetic.tasks_won, genetic.tasks_high, genetic.where], [2, 1, 1, 'maze']);
+  assert.equal(rows.find((r) => r.method === 'point').score, '-');
+  assert.equal(rows[0].method, 'genetic'); // most tasks won first
+});
+
+const METHOD_PRICE = [
+  { group: 'maze', round: 2, method: 'genetic', price_vs_ppo: 1.2 },
+  { group: 'claw', round: 2, method: 'genetic', price_vs_ppo: 1.4 },
+  { group: 'pend', round: 2, method: 'genetic', price_vs_ppo: 1.3 },
+  { group: 'maze', round: 1, method: 'genetic', price_vs_ppo: 9 }, // not the final round
+  { group: 'maze', round: 2, method: 'uniform', price_vs_ppo: 1 },
+];
+
+test('price_summary takes the median over tasks and its break-even share', () => {
+  const [row, ...rest] = calcs.price_summary.fn(METHOD_PRICE);
+  assert.equal(rest.length, 0); // plain PPO left out
+  assert.deepEqual([row.method, row.tasks, row.price, row.price_low, row.price_high], ['genetic', 3, 1.3, 1.2, 1.4]);
+  assert.ok(Math.abs(row.break_even - 1 / 1.3) < 1e-12);
+});
+
+const SCORE_PAIRS = [
+  { method: 'genetic', control: 'inverted', control_arm: 'i1', outcome: 'score' },
+  { method: 'genetic', control: 'inverted', control_arm: 'i2', outcome: 'control' },
+  { method: 'genetic', control: 'random', control_arm: 'r1', outcome: 'control' },
+  { method: 'genetic', control: 'random', control_arm: 'r1', outcome: 'control' },
+  { method: 'genetic', control: 'random', control_arm: 'r1', outcome: 'score' },
+  { method: 'walk', control: 'random', control_arm: 'r2', outcome: 'equal' },
+];
+
+test('pair_summary and random_groups count score pairs, random arms once each', () => {
+  const rows = calcs.pair_summary.fn(SCORE_PAIRS);
+  const inv = rows.find((r) => r.control === 'inverted' && r.method === 'genetic');
+  assert.deepEqual([inv.pairs, inv.score_better, inv.control_better, inv.equal], [2, 1, 1, 0]);
+  const rnd = rows.find((r) => r.control === 'random' && r.method === 'genetic');
+  assert.deepEqual([rnd.pairs, rnd.score_better, rnd.control_better], [3, 1, 2]);
+  assert.deepEqual({ ...calcs.random_groups.fn(SCORE_PAIRS)[0] }, { row_id: 'rg', groups: 2, above: 1, below: 0, tie: 1 });
+});
+
+test('dense_cost sorts the dense task arms against plain PPO', () => {
+  const [claw] = calcs.dense_cost.fn(TIME_ARMS);
+  assert.deepEqual(
+    [claw.group, claw.arms, claw.faster, claw.as_often_slower, claw.fewer, claw.never, claw.ppo_time],
+    ['claw', 3, 0, 1, 2, 1, '47 s'],
+  );
+});
+
+test('below_floor counts arms trained in all, some and none of their runs', () => {
+  const finals = [{ arm: 'claw/walk[p_task=0.5]/rnd', round: 2, iqm_final_success: 0.6 }];
+  const claw = calcs.below_floor.fn(TIME_ARMS, finals).find((r) => r.group === 'claw');
+  assert.deepEqual([claw.all, claw.some, claw.none, claw.none_best_final], [1, 1, 1, 0.6]);
+});
+
+const ROUND_ROWS = [
+  { round: 1, seeds: '[100, 101, 102]', seeds_ok: 3 },
+  { round: 1, seeds: '[100, 101]', seeds_ok: 2 }, // dropped after 2
+  { round: 1, seeds: '[100, 101, 102, 1102]', seeds_ok: 2 }, // a retry failed too
+  { round: 2, seeds: '[200, 201, 202, 203, 204]', seeds_ok: 5 },
+];
+
+test('round_runs tells arms that stopped early from arms that lost a run', () => {
+  const rows = calcs.round_runs.fn(ROUND_ROWS);
+  assert.deepEqual([rows[1].planned, rows[1].arms, rows[1].full, rows[1].stopped, rows[1].failed], [3, 3, 1, 1, 1]);
+  assert.deepEqual([rows[2].full, rows[2].stopped, rows[2].failed], [1, 0, 0]);
+  assert.equal(rows[0].arms, 0);
 });
 
 // --- every field the page marks exists -------------------------------------------------------------
@@ -489,15 +606,22 @@ test('round_cuts counts, per cut round, the task groups where most candidate arm
 test('every field marked on a calc is a column the calc returns', () => {
   const samples = {
     leaders: () => calcs.leaders.fn(LEADER_ROWS, COST_ROWS),
-    round_cuts: () => calcs.round_cuts.fn(CUT_ROWS),
     explorer_groups: () => {
       state.params = { ex_round: '2', ex_by: ['method'] };
       return calcs.explorer_groups.fn(ROWS);
     },
-    cost_shares: () => calcs.cost_shares.fn([{
-      row_id: 'r0', kind: 'method', key: 'walk', env_steps_total: 10, env_steps_walk: 2,
-      env_steps_screen: 1, env_steps_scout: 0,
-    }]),
+    task_times: () => calcs.task_times.fn(TIME_ARMS, VERDICTS),
+    task_contenders: () => {
+      state.params = { task_group: 'maze' };
+      return calcs.task_contenders.fn(TIME_ARMS, [], []);
+    },
+    combo_counts: () => calcs.combo_counts.fn(TIME_ARMS),
+    price_summary: () => calcs.price_summary.fn(METHOD_PRICE),
+    pair_summary: () => calcs.pair_summary.fn(SCORE_PAIRS),
+    random_groups: () => calcs.random_groups.fn(SCORE_PAIRS),
+    dense_cost: () => calcs.dense_cost.fn(TIME_ARMS),
+    below_floor: () => calcs.below_floor.fn(TIME_ARMS, []),
+    round_runs: () => calcs.round_runs.fn(ROUND_ROWS),
   };
   const marks = [];
   for (const [, attrs, body] of indexHtml.matchAll(/<table\b([^>]*)>([\s\S]*?)<\/table>/g)) {

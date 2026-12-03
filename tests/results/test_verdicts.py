@@ -12,6 +12,26 @@ from resetsweep.results.dashboard.verdicts import (
 GROUP = "sweep-20261130-130800"
 
 
+def _html(blocks: list[dict[str, Any]]) -> str:
+    """The blocks as the page shows them, written as html for readable assertions."""
+
+    def spans(ss: list[dict[str, Any]]) -> str:
+        tags = {"b": ("<b>", "</b>"), "code": ("<code>", "</code>"), None: ("", "")}
+        return "".join(
+            tags[s["style"]][0] + s["text"] + tags[s["style"]][1] for s in ss
+        )
+
+    out = ""
+    for b in blocks:
+        if b["kind"] == "p":
+            out += f"<p>{spans(b['spans'])}</p>"
+        else:
+            out += (
+                "<ul>" + "".join(f"<li>{spans(i)}</li>" for i in b["items"]) + "</ul>"
+            )
+    return out
+
+
 def _arm(group: str, config: str, **fields: Any) -> dict[str, Any]:
     method = config.split("/")[0].split("[")[0]
     row = {
@@ -102,12 +122,14 @@ def test_placeholders_resolve_and_markup_is_escaped(tmp_path) -> None:
     path.write_text(TOML, encoding="utf-8")
     rows = render_verdicts(load_verdicts(path), ARMS, PAIRS, group=GROUP)
     by_key = {r["key"]: r for r in rows}
-    thesis = by_key["summary.thesis"]["html"]
+    thesis = _html(by_key["summary.thesis"]["blocks"])
     assert "<p>Plain PPO never trained on 1 of 1 tasks.</p>" in thesis
     assert "genetic[p_task=0.5]/rnd" in thesis and "20 s" in thesis
     maze = by_key["task.maze"]
     assert maze["tier"] == "short"
-    assert maze["html"] == "<p><b>1</b> high, 1 medium; <code>x &lt; y</code>.</p>"
+    assert (
+        _html(maze["blocks"]) == "<p><b>1</b> high, 1 medium; <code>x < y</code>.</p>"
+    )
 
 
 def test_a_check_that_no_longer_holds_refuses_the_export(tmp_path) -> None:
@@ -161,7 +183,7 @@ def test_pair_counts_lists_and_method_leads(tmp_path) -> None:
     path = tmp_path / "v.toml"
     path.write_text(LIST_TOML, encoding="utf-8")
     (row,) = render_verdicts(load_verdicts(path), ARMS, PAIRS, group=GROUP)
-    assert row["html"] == (
+    assert _html(row["blocks"]) == (
         "<ul><li>inverted: 1 better, 1 worse</li>"
         "<li>random above most in 1 of 2, below in 1</li>"
         "<li>genetic ranks first on 1 tasks</li></ul>"
@@ -193,7 +215,9 @@ def test_checks_compare_text_and_other_placeholders(tmp_path) -> None:
 REAL_DB = Path(__file__).resolve().parents[2] / "results" / f"{GROUP}.sqlite"
 
 
-@pytest.mark.skipif(not REAL_DB.exists(), reason=f"needs the analysed database {REAL_DB}")
+@pytest.mark.skipif(
+    not REAL_DB.exists(), reason=f"needs the analysed database {REAL_DB}"
+)
 def test_the_shipped_text_still_matches_the_real_sweep() -> None:
     """Every placeholder resolves and every check holds on the sweep the text describes."""
     from contextlib import closing
@@ -206,7 +230,7 @@ def test_the_shipped_text_still_matches_the_real_sweep() -> None:
         load_verdicts(), tables["time_arms"], tables["score_pairs"], group=GROUP
     )
     assert {r["key"] for r in rows} >= {"summary.thesis", "task.pendulum_sparse"}
-    assert all("{{" not in r["html"] for r in rows)
+    assert all("{{" not in _html(r["blocks"]) for r in rows)
 
 
 WRAPPED_TOML = """
@@ -225,7 +249,7 @@ def test_list_items_may_wrap_onto_continuation_lines(tmp_path) -> None:
     path = tmp_path / "v.toml"
     path.write_text(WRAPPED_TOML, encoding="utf-8")
     (row,) = render_verdicts(load_verdicts(path), ARMS, PAIRS, group=GROUP)
-    assert row["html"] == (
+    assert _html(row["blocks"]) == (
         "<p>Intro line.</p>"
         "<ul><li>first item that wraps onto a second line</li><li>second item</li></ul>"
     )

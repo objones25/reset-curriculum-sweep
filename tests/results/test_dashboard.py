@@ -57,9 +57,11 @@ from resetsweep.sweep.stats import bootstrap_ci, iqm
 
 SECTION_IDS = (
     "summary",
-    "tested",
     "task",
     "analysis",
+    "cases",
+    "tested",
+    "algorithms",
     "data",
     "reference",
 )
@@ -587,11 +589,19 @@ def test_curves_use_only_the_checkpoints_every_ok_seed_has(tmp_path: Path):
     assert row["n_points_dropped"] == 2
 
 
-def test_glossary_dataset_has_every_entry(exported):
+def test_glossary_dataset_has_every_entry_the_page_shows(exported):
     _, docs = exported
     rows = docs["glossary"]["rows"]
     entries = load_glossary().entries
-    assert [r["key"] for r in rows] == list(entries)
+    assert [r["key"] for r in rows] == [k for k, e in entries.items() if e.on_page]
+    # Report-only entries (verdicts, statistics, tasks this sweep did not run) stay out.
+    keys = {r["key"] for r in rows}
+    for hidden in (
+        "concept:verdict_better",
+        "metric:permutation_test",
+        "task:maze_trap",
+    ):
+        assert hidden not in keys, hidden
     walk = one_row(rows, key="method:walk")
     assert walk["title"] == "walk" and walk["kind"] == "method"
     assert walk["explain"] == entries["method:walk"].explain
@@ -879,25 +889,25 @@ def test_the_page_carries_no_banner_about_validity_or_provisional_status():
         assert gone not in APP, gone
 
 
-def test_the_front_runner_table_is_shown():
-    summary = INDEX.split('id="summary"', 1)[1].split("</section>", 1)[0]
-    heading = re.search(r'<h2[^>]*\bid="leaders-title"[^>]*>', summary)
-    wrapper = re.search(r'<div[^>]*>\s*<table[^>]*\bid="leaders-table"', summary)
+def test_the_summary_shows_the_time_to_trained_table():
+    # Owner, 2026-12-03: the page answers whether chosen reset states train a policy in less
+    # time than plain PPO; the summary leads with that table, not the AUC leaders.
+    summary = _section("summary")
+    heading = re.search(r'<h2[^>]*\bid="task-times-title"[^>]*>', summary)
+    wrapper = re.search(r'<div[^>]*>\s*<table[^>]*\bid="task-times-table"', summary)
     assert heading and wrapper
     for tag in (heading.group(0), wrapper.group(0)):
         assert not re.search(r"\bhidden\b|retired", tag), tag
+    assert 'id="leaders-table"' not in summary
 
 
-def test_group_flags_are_shown_in_the_summary_and_task_views():
-    summary = INDEX.split('id="summary"', 1)[1].split("</section>", 1)[0]
-    task = INDEX.split('id="task"', 1)[1].split("</section>", 1)[0]
+def test_the_auc_leaders_table_names_a_leader_in_every_group():
     # The leaders table names a leader in every group, whatever its flags: the old
     # "none: no run beat plain PPO" was false where the leader had fewer seeds (2026-12-02).
-    assert 'data-fmt="leadername"' in summary
+    assert 'data-fmt="leadername"' in _section("data")
     assert "none: no run beat plain PPO" not in APP
-    # "no arm beats uniform" was false wherever the leader had fewer runs than plain PPO.
     assert "no arm beats uniform" not in APP
-    assert 'id="task-flags-line"' not in task
+    assert 'id="task-flags-line"' not in _section("task")
 
 
 def test_every_section_id_present():
@@ -1110,22 +1120,16 @@ def _section(section_id: str) -> str:
     return INDEX.split(f'id="{section_id}"', 1)[1].split("</section>", 1)[0]
 
 
-def test_summary_names_front_runners_and_says_one_run_decides_nothing():
-    summary = _section("summary")
-    heading = re.search(r'<h2[^>]*id="leaders-title"[^>]*>(.*?)</h2>', summary)
-    assert heading is not None
-    assert _text(heading.group(1)) == "Who leads each task"
-    # The note under the table says what the asterisk means and what a test needs.
-    note = _text(summary.split('id="leaders-note">', 1)[1].split("</p>", 1)[0])
-    assert note.startswith("* Fewer runs than plain PPO")
-    # Plain PPO is defined, and a 0 is its failure to solve the task, not a missing run.
-    assert "no curriculum" in note and "never solved the task" in note
-    assert "did not run" not in note
-    # The headline says where plain PPO failed and a curriculum did not, from help_summary.
-    lede_html = INDEX.split('id="lede-none"', 1)[1].split("</p>", 1)[0]
-    assert "Plain PPO never succeeded on" in _text(lede_html)
-    assert 'data-source="help_summary" data-field="curriculum_only"' in lede_html
-    assert 'id="lede-findings"' not in INDEX
+def test_the_auc_leaders_note_says_what_the_asterisk_means():
+    data = _section("data")
+    heading = re.search(r'<h2[^>]*id="auc-leaders-title"[^>]*>(.*?)</h2>', data)
+    assert heading is not None and "AUC" in _text(heading.group(1))
+    note = _text(data.split('id="leaders-note">', 1)[1].split("</p>", 1)[0])
+    assert "steps, not seconds" in note and "* Fewer runs than plain PPO" in note
+    # The lede asks the sweep's question instead of counting tasks (owner, 2026-12-03).
+    lede = _text(INDEX.split('id="lede"', 1)[1].split("</p>", 1)[0])
+    assert "less time" in lede and "plain PPO" in lede
+    assert 'id="lede-none"' not in INDEX
 
 
 def test_the_leaders_table_defines_success():
@@ -1146,7 +1150,7 @@ def test_the_leaders_table_defines_success():
         assert words in sub, words
 
 
-def test_the_summary_defines_an_arm_before_using_the_word():
+def test_the_summary_defines_an_arm_success_and_trained_before_the_table():
     # glossary.toml concept.arm: task, method with its settings, and a score.
     summary = _section("summary")
     note = re.search(
@@ -1154,33 +1158,56 @@ def test_the_summary_defines_an_arm_before_using_the_word():
     )
     assert note, "no arm definition"
     text = _text(note.group(1))
-    for words in ("An arm is", "method", "score", "p_task", "seed"):
+    for words in ("one combination", "method", "score", "p_task", "seed"):
         assert words in text, words
-    assert summary.index('id="arm-defined"') < summary.index('id="leaders-table"')
+    table = summary.index('id="task-times-table"')
+    for defined in ('id="arm-defined"', 'id="success-defined"', 'id="trained-defined"'):
+        assert summary.index(defined) < table, defined
+    trained = _text(summary.split('id="trained-defined">', 1)[1].split("</p>", 1)[0])
+    for words in (
+        "0.95",
+        "until the run ends",
+        "whole run",
+        "lower bound",
+        "same 5 seeds",
+    ):
+        assert words in trained, words
 
 
 def test_the_round_tiles_state_this_sweeps_rules_and_how_the_cuts_went():
     # scheduler.SchedulerConfig: seeds_per_rung (2, 3, 5), eta 3 (keep the top third),
-    # uniform and point protected; arms.arm_space: p_task 0.2/0.8 added in Round 2, inverted
-    # controls and dense copies added in the final round. Budgets: 1x, 3x, 9x.
+    # uniform and point protected; pruning from rung 1 on (Round 2 and the final round);
+    # arms.arm_space: p_task 0.2/0.8 added in Round 2 except visited, inverted controls and
+    # dense copies (no critic_value) added in the final round. Budgets: 1x, 3x, 9x.
     tiles = _text(
-        INDEX.split('id="overview-rounds"', 1)[1].split('id="field-title"', 1)[0]
+        INDEX.split('id="overview-rounds"', 1)[1].split('id="limits-title"', 1)[0]
     )
     for words in (
-        "2 runs each",
-        "3 runs each",
-        "planned 5 runs each",
+        "2 runs planned each",
+        "3 runs planned each",
+        "5 runs planned each",
         "top third",
         "plain PPO and point are always kept",
-        "p_task",
+        "except visited",
         "inverted",
-        "dense",
-        "drawn at random",
+        "except critic_value arms",
+        "Round 2 and the final round",
+        "dropped early",
+        "halted",
     ):
         assert words.lower() in tiles.lower(), words
-    for stale in ("1 seed", "up to 3 seeds", "Only this round can settle anything"):
+    # The audit (2026-12-03) found "the kept third was drawn at random" wrong for several
+    # groups; the counts come from round_runs, not hardcoded text.
+    for stale in (
+        "1 seed",
+        "up to 3 seeds",
+        "drawn at random, not chosen",
+        "money ran out",
+    ):
         assert stale.lower() not in tiles.lower(), stale
-    assert 'data-source="round_cuts"' in INDEX
+    assert (
+        'data-source="round_runs"' in INDEX and 'data-source="round_cuts"' not in INDEX
+    )
 
 
 def test_the_tested_tab_says_where_tasks_methods_and_scores_come_from():
@@ -1217,10 +1244,14 @@ def test_the_data_tab_carries_only_what_this_sweep_can_fill():
     text = _text(data).lower()
     for gone in ("normalised", "scaled", "worker time", "spearman", "adjusted p"):
         assert gone not in text, gone
-    # Cost comes first and says what the hours mean.
-    assert data.index('id="cost-title"') < data.index('id="explorer-title"')
-    cost = _text(data.split('id="cost-title"', 1)[1].split('id="explorer-title"', 1)[0])
-    assert "share of the sweep's GPU time" in cost and "about four runs at once" in cost
+    # GPU share by method is gone everywhere: a group total measures how many arms a method
+    # had and how far they got, not what it costs (owner, 2026-12-03). Cost is per step.
+    page = _text(INDEX).lower()
+    assert (
+        "share of the sweep's gpu time" not in page and 'id="cost-title"' not in INDEX
+    )
+    assert data.index('id="price-title"') < data.index('id="explorer-title"')
+    assert "per step" in _text(data.split('id="price-title"', 1)[1].split("</p>", 1)[0])
 
 
 def test_no_column_header_says_its():

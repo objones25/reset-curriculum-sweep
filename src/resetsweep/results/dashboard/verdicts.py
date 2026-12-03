@@ -23,13 +23,12 @@ Placeholders (final round only):
 `<field>` is a `time_arms` column, or `config` (the label without the task). Seconds print
 as "N s", steps as "N.NM steps", stability as a share, anything else as it is. Text markup:
 blank-line paragraphs, a paragraph starting ``- `` is a list (lines not starting ``- ``
-continue the item above), ``**bold**``, ```code```;
-everything else is escaped.
+continue the item above), ``**bold**``, ```code```. The output is structured blocks, not
+html: the page builds them with textContent.
 """
 
 from __future__ import annotations
 
-import html
 import operator
 import re
 import tomllib
@@ -212,9 +211,14 @@ def _show(ref: str, value: Any) -> str:
     return str(value)
 
 
-def _markup(text: str) -> str:
+Span = dict[str, Any]  # {"text": str, "style": None | "b" | "code"}
+
+
+def _blocks(text: str) -> list[dict[str, Any]]:
+    """Paragraphs ({"kind": "p", "spans"}) and lists ({"kind": "ul", "items": [spans]}).
+    The page builds them with textContent, so nothing here is markup."""
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
-    out = []
+    out: list[dict[str, Any]] = []
     for p in paragraphs:
         lines = [line.strip() for line in p.splitlines() if line.strip()]
         if lines[0].startswith("- "):
@@ -224,18 +228,25 @@ def _markup(text: str) -> str:
                     items.append(line[2:])
                 else:
                     items[-1] += " " + line
-            out.append(
-                "<ul>" + "".join(f"<li>{_inline(i)}</li>" for i in items) + "</ul>"
-            )
+            out.append({"kind": "ul", "items": [_spans(i) for i in items]})
         else:
-            out.append(f"<p>{_inline(p)}</p>")
-    return "".join(out)
+            out.append({"kind": "p", "spans": _spans(p)})
+    return out
 
 
-def _inline(text: str) -> str:
-    s = html.escape(" ".join(text.split()), quote=False)
-    s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
-    return re.sub(r"`(.+?)`", r"<code>\1</code>", s)
+def _spans(text: str) -> list[Span]:
+    flat = " ".join(text.split())
+    out: list[Span] = []
+    for part in re.split(r"(\*\*.+?\*\*|`.+?`)", flat):
+        if not part:
+            continue
+        if part.startswith("**") and part.endswith("**") and len(part) > 4:
+            out.append({"text": part[2:-2], "style": "b"})
+        elif part.startswith("`") and part.endswith("`") and len(part) > 2:
+            out.append({"text": part[1:-1], "style": "code"})
+        else:
+            out.append({"text": part, "style": None})
+    return out
 
 
 def _check(data: _Data, key: str, check: str) -> None:
@@ -285,7 +296,7 @@ def render_verdicts(
     *,
     group: str,
 ) -> list[dict[str, Any]]:
-    """One row per entry (`key`, `section`, `name`, `title`, `tier`, `html`), placeholders
+    """One row per entry (`key`, `section`, `name`, `title`, `tier`, `blocks`), placeholders
     resolved from `arm_rows` and `pair_rows` (the `time_arms` and `score_pairs` tables) and
     every check verified; [] when `group`
     is not the sweep the text was written for. Raises `VerdictStale`."""
@@ -307,7 +318,7 @@ def render_verdicts(
                 "name": name,
                 "title": e.title,
                 "tier": e.tier,
-                "html": _markup(text),
+                "blocks": _blocks(text),
             }
         )
     return rows

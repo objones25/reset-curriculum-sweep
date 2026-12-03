@@ -33,17 +33,21 @@ SITE_DATASETS: Final = (
     "contrasts",
     "cost",
     "curves",
-    "dense_check",
     "funnel",
     "glossary",
     "leaderboard_r0",
     "leaderboard_r1",
     "leaderboard_r2",
     "method_effect",
+    "method_price",
     "overall",
     "runs",
     "score_effect",
+    "score_pairs",
     "snapshot",
+    "time_arms",
+    "time_curves",
+    "verdicts",
 )
 _COPIED: Final = ("app.js", "standalone.js", "standalone.css")
 

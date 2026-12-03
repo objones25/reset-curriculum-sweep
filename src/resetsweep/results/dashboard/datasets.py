@@ -736,8 +736,9 @@ def _run_curve_rows(inputs: _Inputs, *, family: str) -> _Built:
 
 
 def _glossary_rows(inputs: _Inputs) -> list[Row]:
-    """One row per glossary entry, in file order: `key` is ``<kind>:<name>``; the text is
-    the entry's own (`glossary.toml`), the same words the report uses.
+    """One row per glossary entry the page shows (`on_page`), in file order: `key` is
+    ``<kind>:<name>``; the text is the entry's own (`glossary.toml`), the same words the
+    report uses.
 
     `family` and `points` are what the "What was tested" tables show for a method, score or
     task, and None for every other kind. `family` is the group the row is listed under.
@@ -757,6 +758,7 @@ def _glossary_rows(inputs: _Inputs) -> list[Row]:
             "points": None if entry.points is None else json.dumps(list(entry.points)),
         }
         for entry in inputs.glossary.entries.values()
+        if entry.on_page
     ]
 
 

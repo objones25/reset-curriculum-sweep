@@ -429,37 +429,6 @@ dash.calc('leaders', {
   },
 });
 
-dash.calc('round_cuts', {
-  title: 'How the cuts went',
-  description: 'For each round that ends in a cut (Round 1 and Round 2): the task groups with arms there, the candidate arms (every arm but uniform and point, which are always kept), how many of those scored exactly 0 on every run, and the task groups where more than half the candidates did. Where most arms tie at 0, the sweep keeps its third by a seeded random draw that first covers every method and score, so those arms were not chosen on merit.',
-  inputs: ['arm_rounds'],
-  fn: (arm_rounds) => {
-    const out = [];
-    for (const round of [0, 1]) {
-      const byGroup = new Map();
-      for (const row of arm_rounds) {
-        if (row.round !== round || CONTROL_METHODS.includes(row.method)) continue;
-        const aucs = jsonList(row.aucs_ok).filter(isNum);
-        const zero = aucs.length > 0 && aucs.every((a) => a === 0);
-        const g = byGroup.get(row.group) ?? { n: 0, zero: 0 };
-        byGroup.set(row.group, { n: g.n + 1, zero: g.zero + (zero ? 1 : 0) });
-      }
-      if (byGroup.size === 0) continue;
-      const groups = [...byGroup.values()];
-      out.push({
-        row_id: `cut-${round}`,
-        round,
-        round_name: ROUND_NAMES[round],
-        groups: groups.length,
-        groups_mostly_zero: groups.filter((g) => g.zero * 2 > g.n).length,
-        candidates: groups.reduce((s, g) => s + g.n, 0),
-        candidates_zero: groups.reduce((s, g) => s + g.zero, 0),
-      });
-    }
-    return out;
-  },
-});
-
 dash.calc('counts', {
   title: 'How many methods, scores and task groups ran',
   description: 'Distinct methods, scores (a method without a score counts for none) and task groups among all arms in the snapshot, any round.',
@@ -472,55 +441,14 @@ dash.calc('counts', {
   }],
 });
 
-dash.calc('help_summary', {
-  title: 'Where only a curriculum succeeded',
-  description: 'Final round, per task group: groups where uniform\'s AUC (iqm_k) is 0; of those, groups where some non-control arm has AUC above 0; and groups where no arm, controls included, has AUC above 0.',
-  inputs: ['leaderboard_r2'],
-  fn: (leaderboard_r2) => {
-    const groups = new Map();
-    for (const row of leaderboard_r2) {
-      const g = groups.get(row.group) ?? { uniform: null, curriculum: 0, any: 0 };
-      if (row.method === 'uniform') g.uniform = row.iqm_k;
-      else if (row.method !== 'point') g.curriculum = Math.max(g.curriculum, row.iqm_k ?? 0);
-      g.any = Math.max(g.any, row.iqm_k ?? 0);
-      groups.set(row.group, g);
-    }
-    const named = [...groups.entries()].filter(([, g]) => g.uniform !== null).sort(([a], [b]) => (a < b ? -1 : 1));
-    const zero = named.filter(([, g]) => g.uniform === 0);
-    const curriculumOnly = zero.filter(([, g]) => g.curriculum > 0).map(([name]) => name);
-    const none = named.filter(([, g]) => g.any === 0).map(([name]) => name);
-    return [{
-      row_id: 'h0',
-      groups: named.length,
-      uniform_zero: zero.length,
-      curriculum_only: curriculumOnly.length,
-      curriculum_only_groups: curriculumOnly.join(', ') || 'none',
-      none_learned: none.length,
-      none_learned_groups: none.join(', ') || 'none',
-    }];
-  },
-});
-
-dash.calc('dense_summary', {
-  title: 'Curricula on the dense-reward checks',
-  description: 'Final round: finalist arms on the dense tasks, how many had a verdict other than "not tested", the margin used, and uniform\'s own AUC on each dense task group.',
-  inputs: ['dense_check', 'leaderboard_r2'],
-  fn: (dense_check, leaderboard_r2) => {
-    const rows = dense_check.filter((r) => r.round === 2);
-    const groups = [...new Set(rows.map((r) => r.group))].sort();
-    const uniform = groups.map((g) => {
-      const u = leaderboard_r2.find((r) => r.group === g && r.method === 'uniform');
-      return `${g} ${u && typeof u.iqm_k === 'number' ? u.iqm_k.toFixed(2) : '—'}`;
-    });
-    return [{
-      row_id: 'd0',
-      arms: rows.length,
-      tested: rows.filter((r) => r.verdict !== 'not tested').length,
-      margin_abs: rows.length ? Math.abs(rows[0].margin) : null,
-      uniform_aucs: uniform.join(', ') || 'none',
-    }];
-  },
-});
+/** The task group the Task view opens on before a choice: groups that ran from Round 1 first,
+ *  then those whose final round has an arm above uniform, then the most final-round arms
+ *  (ties: by name). */
+function openingGroup(funnel, leaderboard_r2) {
+  const above = new Set(leaderboard_r2.filter((r) => r.raw_diff_vs_uniform > 0).map((r) => r.group));
+  return [...funnel].sort((a, b) => ((b.arms_r0 > 0) - (a.arms_r0 > 0)) || (above.has(b.group) - above.has(a.group))
+    || ((b.arms_r2 ?? 0) - (a.arms_r2 ?? 0)) || (a.group < b.group ? -1 : a.group > b.group ? 1 : 0))[0]?.group;
+}
 
 dash.calc('task_board', {
   title: 'Leaderboard of the chosen task group and round',
@@ -529,12 +457,7 @@ dash.calc('task_board', {
   fn: (leaderboard_r0, leaderboard_r1, leaderboard_r2, funnel) => {
     const params = dash.params();
     const round = Number(params.task_round ?? 2);
-    // No group chosen yet: prefer groups that ran from Round 1, then those whose final round
-    // has an arm above uniform, then the most final-round arms (ties: by name).
-    const above = new Set(leaderboard_r2.filter((r) => r.raw_diff_vs_uniform > 0).map((r) => r.group));
-    const opening = [...funnel].sort((a, b) => ((b.arms_r0 > 0) - (a.arms_r0 > 0)) || (above.has(b.group) - above.has(a.group))
-      || ((b.arms_r2 ?? 0) - (a.arms_r2 ?? 0)) || (a.group < b.group ? -1 : a.group > b.group ? 1 : 0))[0];
-    const group = params.task_group ?? opening?.group;
+    const group = params.task_group ?? openingGroup(funnel, leaderboard_r2);
     return [leaderboard_r0, leaderboard_r1, leaderboard_r2][round].filter((r) => r.group === group);
   },
 });
@@ -632,24 +555,6 @@ dash.calc('explorer_groups', {
   },
 });
 
-dash.calc('cost_shares', {
-  title: 'Share of env steps not spent training',
-  description: 'Per method and per score: env steps charged for walks, screening and scouting, divided by all env steps charged to the runs (extra_step_share); the share of the summed run time (gpu_share, the cost row\'s worker_share); and the average run length in minutes, the summed run time over the runs that have one (avg_run_min).',
-  inputs: ['cost'],
-  fn: (cost) => cost
-    .filter((r) => r.kind === 'method' || r.kind === 'score')
-    .map((r) => ({
-      row_id: r.row_id,
-      kind: r.kind,
-      key: r.key,
-      extra_step_share: r.env_steps_total > 0
-        ? (r.env_steps_walk + r.env_steps_screen + r.env_steps_scout) / r.env_steps_total
-        : null,
-      gpu_share: isNum(r.worker_share) ? r.worker_share : null,
-      avg_run_min: isNum(r.worker_s) && r.n_runs_timed > 0 ? r.worker_s / r.n_runs_timed / 60 : null,
-    })),
-});
-
 // --- page state: tabs, filters, banner ------------------------------------------------------------
 
 const param = (name) => pick(dash.params(), name);
@@ -711,10 +616,10 @@ const RESETS = {
 document.addEventListener('click', (event) => {
   const target = event.target.closest('[data-tab], [data-g], [data-gt], [data-set]');
   if (!target) return;
-  if (target.dataset.tab) {
-    showTab(target.dataset.tab, true);
-  } else if (target.dataset.set) {
-    dash.setParams(JSON.parse(target.dataset.set));
+  if (target.dataset.tab || target.dataset.set) {
+    // A link may do both: pick a task, then open the tab that shows it.
+    if (target.dataset.set) dash.setParams(JSON.parse(target.dataset.set));
+    if (target.dataset.tab) showTab(target.dataset.tab, true);
   } else {
     event.preventDefault();
     glossaryTarget = target.dataset.g ? { key: target.dataset.g } : { title: target.dataset.gt };
@@ -896,6 +801,19 @@ function fillCell(td, fmt, field, row) {
       star.textContent = ' *';
       td.append(star);
     }
+  } else if (fmt === 'confidence') {
+    const tag = document.createElement('span');
+    tag.className = `rs-tag ${value === 'high' ? 'rs-tag-ok' : value === 'medium' ? 'rs-tag-warn' : ''}`;
+    tag.append(glossaryLink(`${value} confidence`, { key: 'concept:confidence' }));
+    td.append(tag);
+  } else if (fmt === 'tierlink') {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'rs-linkbtn';
+    button.dataset.tab = TIER_TAB[value] ?? 'task';
+    button.dataset.set = JSON.stringify({ task_group: row.group });
+    button.textContent = TIER_WORDS[value] ?? 'Results by task';
+    td.append(button);
   } else if (fmt === 'bestarm') {
     td.textContent = value === null || value === undefined ? DASH : String(value);
   } else if (fmt === 'pick') {
@@ -1170,12 +1088,6 @@ dash.draw('tbl-explorer-runs', (el) => drawTable(el, 'runs', {
   sort: (a, b) => a.seed - b.seed,
   empty: 'Select an arm in the table above.',
 }));
-dash.draw('tbl-cost-method', (el) => drawTable(el, 'cost', {
-  filter: (r) => r.kind === 'method', sort: desc('worker_s'),
-}));
-dash.draw('tbl-cost-score', (el) => drawTable(el, 'cost', {
-  filter: (r) => r.kind === 'score', sort: desc('worker_s'),
-}));
 dash.draw('tbl-notok', (el) => drawTable(el, 'cost', {
   filter: (r) => r.kind === 'not_ok',
   sort: desc('n_runs'),
@@ -1385,28 +1297,6 @@ dash.draw('curves', (el) => {
     .on('pointerleave blur', () => { rule.attr('visibility', 'hidden'); tip.hide(); });
 });
 
-dash.draw('cost-bars', (el) => {
-  if (!ready(el, 'cost')) return;
-  const kind = el.dataset.kind;
-  const rows = dash.data('cost').data.filter((r) => r.kind === kind)
-    .sort((a, b) => b.worker_s - a.worker_s);
-  if (rows.length === 0) {
-    message(el, 'No run with a wall time yet.');
-    return;
-  }
-  el.replaceChildren();
-  const bars = rows.map((r) => {
-    const text = `${fmtPct(r.worker_share)} of GPU time${isNum(r.attributed_usd) ? `, about ${fmtUsd(r.attributed_usd)}` : ''}`;
-    return {
-      name: String(r.key),
-      value: r.worker_s,
-      text,
-      tip: [`${r.key}: ${text}`, `${fmtInt(r.n_runs)} runs, ${fmtHours(r.worker_s)} of run time added up`, isNum(r.worker_s) && r.n_runs_timed > 0 ? `average run ${fixed(r.worker_s / r.n_runs_timed / 60, 1)} minutes` : 'no run time recorded'],
-    };
-  });
-  horizontalBars(el, bars, `Share of GPU time by ${kind}, largest first: ${bars.slice(0, 5).map((b) => `${b.name} ${b.text}`).join('; ')}.`);
-});
-
 dash.draw('heatmap', (el) => {
   if (!ready(el, 'matrix_cells')) return;
   const cells = dash.data('matrix_cells').data;
@@ -1487,7 +1377,6 @@ function drawValueAt(el) {
   el.textContent = row ? TEXT_FORMATS[el.dataset.fmt ?? 'text'](row[el.dataset.field]) : DASH;
 }
 dash.draw('calc-value', drawValueAt);
-dash.draw('calc-list', drawValueAt);
 dash.draw('counts', drawValueAt);
 
 /** Glossary rows by key, and each task's family and place in the glossary's order. */
@@ -1711,40 +1600,6 @@ dash.draw('field-strip', (el) => {
   slot.append('title').text('most runs any arm of this task has, of 5 planned');
 });
 
-/** How close to the top arm counts as "close" in the seen-once list, in success. */
-const CLOSE_AUC = 0.05;
-
-dash.draw('seen-once', (el) => {
-  const got = dash.data('leaderboard_r2');
-  if (got.status === 'loading') return;
-  if (got.status !== 'ok') {
-    message(el, 'This part did not load.');
-    return;
-  }
-  const items = [];
-  for (const [group, arms] of d3.group(got.data, (r) => r.group)) {
-    const leader = arms.find((r) => r.rank === 1);
-    if (!leader || (leader.n_iqm ?? 0) >= 3) continue;
-    const point = arms.find((r) => r.method === 'point');
-    const uniform = arms.find((r) => r.method === 'uniform');
-    if (leader.score === 'random' || leader.score === 'inverted') {
-      const what = leader.score === 'random' ? 'which ranks starts at random' : "which reverses another score's ranking";
-      items.push(`${group}: the top arm, ${configText(leader)}, uses the ${leader.score} control score, ${what}.`);
-    }
-    if (point && leader.method !== 'point' && isNum(point.iqm_k) && point.iqm_k > 0 && point.iqm_k >= leader.iqm_k - CLOSE_AUC) {
-      items.push(`${group}: point, one fixed start that never changes, scored ${fmtAuc(point.iqm_k)} against the top arm's ${fmtAuc(leader.iqm_k)}.`);
-    }
-    if (uniform && isNum(uniform.iqm_k) && uniform.iqm_k > 0 && isNum(leader.raw_diff_vs_uniform) && leader.raw_diff_vs_uniform < CLOSE_AUC) {
-      items.push(`${group}: plain PPO scored ${fmtAuc(uniform.iqm_k)}, within ${fixed(CLOSE_AUC, 2)} of the top arm.`);
-    }
-  }
-  if (items.length === 0) {
-    el.replaceChildren(Object.assign(document.createElement('li'), { textContent: 'Nothing stands out in this snapshot.' }));
-    return;
-  }
-  el.replaceChildren(...items.sort().map((text) => Object.assign(document.createElement('li'), { textContent: text })));
-});
-
 // --- drawing: glossary -----------------------------------------------------------------------------
 
 dash.draw('glossary', (el) => {
@@ -1768,3 +1623,395 @@ dash.draw('glossary', (el) => {
   }));
   focusGlossary();
 });
+
+// --- time to a trained policy (the sweep's question) ---------------------------------------------
+// "Trained": eval success held >= 0.95 through the end of a run (results/training_time.py).
+// Times are training seconds; plain PPO's bar on a seed is its time to trained, else its whole
+// run, a lower bound. Every number below is read from time_arms, time_curves, score_pairs and
+// method_price; nothing is recomputed from the AUC tables.
+
+const TRAINED_FLOOR = 0.95; // training_time.TRAINED_FLOOR
+const DENSE_TASKS = ['pendulum_dense', 'arm_dense', 'claw']; // sweep.arms.DENSE_TASKS
+const TIER_ORDER = { short: 0, reasoned: 1, case: 2 };
+const TIER_TAB = { short: 'task', reasoned: 'task', case: 'cases' };
+const TIER_WORDS = { short: 'Results by task', reasoned: 'Results by task', case: 'Case studies' };
+const fmtTime = (s) => (isNum(s) ? `${fmtInt(Math.round(s))} s` : 'never');
+const fmtMsteps = (x) => (isNum(x) ? `${(x / 1e6).toFixed(1)}M` : 'never');
+const configOf = (arm) => String(arm).split('/').slice(1).join('/');
+const finalOf = (rows) => rows.filter((r) => r.round === FINAL_ROUND);
+const byGroupOf = (rows) => {
+  const out = new Map();
+  for (const r of rows) out.set(r.group, [...(out.get(r.group) ?? []), r]);
+  return out;
+};
+
+/** The task the Task view shows: the chosen one, else the one it opens on. */
+function shownGroup(funnel, leaderboard_r2) {
+  return dash.params().task_group ?? openingGroup(funnel, leaderboard_r2);
+}
+
+/** Contenders of one task in rank order; with none, the 3 arms that came closest (most runs
+ *  trained, then median time), flagged `closest`. */
+function contendersOf(arms) {
+  const others = arms.filter((a) => a.method !== 'uniform');
+  const ranked = others.filter((a) => a.contender === true).sort((a, b) => a.rank - b.rank);
+  if (ranked.length) return ranked;
+  return others.sort((a, b) => (b.n_trained - a.n_trained)
+    || ((isNum(a.median_trained_s) ? a.median_trained_s : Infinity) - (isNum(b.median_trained_s) ? b.median_trained_s : Infinity)))
+    .slice(0, 3).map((a) => ({ ...a, closest: true }));
+}
+
+function timeRow(a, extra) {
+  return {
+    row_id: `t-${a.arm}`,
+    arm: a.arm,
+    config: configOf(a.arm),
+    method: a.method,
+    score: a.score,
+    trained: `${fmtInt(a.n_trained)} of ${fmtInt(a.n_runs)}`,
+    time: fmtTime(a.median_trained_s),
+    steps: fmtMsteps(a.median_trained_steps),
+    first_reach: fmtTime(a.median_first_reach_s),
+    dipped: a.n_reached ? `${fmtInt(a.n_dipped)} of ${fmtInt(a.n_reached)}` : DASH,
+    wins: isNum(a.wins) ? `${a.wins}–${a.losses}` : DASH,
+    confidence: a.confidence ?? null,
+    ...extra,
+  };
+}
+
+dash.calc('task_times', {
+  title: 'Time to a trained policy, task by task',
+  description: 'Per final-round task: plain PPO\'s runs trained (eval success held >= 0.95 to the end) and median time to trained, its bar (median of: time to trained, or the whole run when never trained), the rank-1 contender (an arm trained on at least as many runs as plain PPO whose median time is below that bar), the time it saves, its confidence, the number of contenders by confidence, and where the page discusses the task (the hand-written tier).',
+  inputs: ['time_arms', 'verdicts'],
+  fn: (time_arms, verdicts) => {
+    const tier = new Map(verdicts.filter((v) => v.section === 'task').map((v) => [v.name, v.tier]));
+    const out = [];
+    for (const [group, arms] of byGroupOf(finalOf(time_arms))) {
+      const ppo = arms.find((a) => a.method === 'uniform');
+      if (!ppo) continue;
+      const cont = arms.filter((a) => a.contender === true);
+      const top = cont.find((a) => a.rank === 1);
+      const n = (c) => cont.filter((a) => a.confidence === c).length;
+      out.push({
+        row_id: `tt-${group}`,
+        group,
+        tier: tier.get(group) ?? null,
+        ppo_trained: `${fmtInt(ppo.n_trained)} of ${fmtInt(ppo.n_runs)}`,
+        ppo_time: ppo.n_trained === 0 ? `never (whole run ${fmtTime(ppo.ppo_bar_median_s)})` : fmtTime(ppo.median_trained_s),
+        top_config: top ? configOf(top.arm) : null,
+        method: top?.method ?? null,
+        score: top?.score ?? null,
+        top_trained: top ? `${fmtInt(top.n_trained)} of ${fmtInt(top.n_runs)}` : DASH,
+        top_time: top ? fmtTime(top.median_trained_s) : DASH,
+        saved: top ? fmtTime(top.time_saved_s) : DASH,
+        confidence: top?.confidence ?? null,
+        contenders: cont.length ? `${cont.length} (${n('high')} high, ${n('medium')} medium, ${n('low')} low)` : 'none',
+      });
+    }
+    return out.sort((a, b) => ((TIER_ORDER[a.tier] ?? 9) - (TIER_ORDER[b.tier] ?? 9)) || byText('group')(a, b));
+  },
+});
+
+dash.calc('task_contenders', {
+  title: 'Arms faster than plain PPO on the chosen task',
+  description: 'Final round of the task chosen in the Task view: plain PPO, then its contenders in rank order (runs trained, then median time to trained); with no contender, the 3 arms that came closest, marked as such. Times are training seconds; "dipped" counts runs that fell below 0.95 after first reaching it.',
+  inputs: ['time_arms', 'funnel', 'leaderboard_r2'],
+  fn: (time_arms, funnel, leaderboard_r2) => {
+    const group = shownGroup(funnel, leaderboard_r2);
+    const arms = finalOf(time_arms).filter((a) => a.group === group);
+    const ppo = arms.find((a) => a.method === 'uniform');
+    return [
+      ...(ppo ? [timeRow(ppo, { place: 'plain PPO' })] : []),
+      ...contendersOf(arms).map((a) => timeRow(a, { place: a.closest ? 'closest (slower)' : String(a.rank) })),
+    ];
+  },
+});
+
+dash.calc('combo_counts', {
+  title: 'Which method and score beat plain PPO on the most tasks',
+  description: 'Per method and score (any settings), over the final round: the tasks where any of its arms ran, where one was a contender (faster to trained than plain PPO), and where one was a high-confidence contender. A pair can only win where it reached the final round.',
+  inputs: ['time_arms'],
+  fn: (time_arms) => {
+    const pairs = new Map();
+    for (const a of finalOf(time_arms)) {
+      if (a.method === 'uniform') continue;
+      const key = `${a.method} | ${a.score ?? '-'}`;
+      const p = pairs.get(key) ?? { method: a.method, score: a.score ?? '-', ran: new Set(), won: new Set(), high: new Set() };
+      p.ran.add(a.group);
+      if (a.contender === true) p.won.add(a.group);
+      if (a.confidence === 'high') p.high.add(a.group);
+      pairs.set(key, p);
+    }
+    return [...pairs.values()].map((p) => ({
+      row_id: `cc-${p.method}-${p.score}`,
+      method: p.method,
+      score: p.score,
+      tasks_final: p.ran.size,
+      tasks_won: p.won.size,
+      tasks_high: p.high.size,
+      where: [...p.won].sort().join(', ') || DASH,
+    })).sort((a, b) => (b.tasks_won - a.tasks_won) || (b.tasks_high - a.tasks_high) || byText('method')(a, b));
+  },
+});
+
+dash.calc('price_summary', {
+  title: 'What a step costs, by method',
+  description: 'Final round, per method: the median over tasks of its median training seconds per env step divided by plain PPO\'s on the same task (method_price.price_vs_ppo), the lowest and highest task, and the break-even: the share of plain PPO\'s steps the method must reach trained within to save time (1 / price).',
+  inputs: ['method_price'],
+  fn: (method_price) => {
+    const byMethod = new Map();
+    for (const r of finalOf(method_price)) byMethod.set(r.method, [...(byMethod.get(r.method) ?? []), r.price_vs_ppo]);
+    return [...byMethod].filter(([m]) => m !== 'uniform').map(([method, prices]) => {
+      const mid = median(prices);
+      return {
+        row_id: `ps-${method}`,
+        method,
+        tasks: prices.length,
+        price: mid,
+        price_low: Math.min(...prices),
+        price_high: Math.max(...prices),
+        break_even: 1 / mid,
+      };
+    }).sort(desc('price'));
+  },
+});
+
+dash.calc('pair_summary', {
+  title: 'Does the score matter?',
+  description: 'score_pairs counted per method and control: arms whose real score did better than the same arm with the score inverted or replaced by random (more runs trained, or as many and sooner), worse, or the same. Random-score pairs share one random arm per task, method and settings, so they are not independent; random_groups counts those random arms once each.',
+  inputs: ['score_pairs'],
+  fn: (score_pairs) => {
+    const out = [];
+    for (const control of ['inverted', 'random']) {
+      const mine = score_pairs.filter((p) => p.control === control);
+      for (const method of [...new Set(mine.map((p) => p.method))].sort()) {
+        const m = mine.filter((p) => p.method === method);
+        const n = (o) => m.filter((p) => p.outcome === o).length;
+        out.push({ row_id: `sp-${control}-${method}`, control, method, pairs: m.length, score_better: n('score'), control_better: n('control'), equal: n('equal') });
+      }
+    }
+    return out;
+  },
+});
+
+dash.calc('random_groups', {
+  title: 'Random score against the real scores, once per group',
+  description: 'Each random-score arm of the final round (one per task, method and settings) against the real-score arms of its group: above when it did better than most of them, below when worse than most, else tied.',
+  inputs: ['score_pairs'],
+  fn: (score_pairs) => {
+    const by = new Map();
+    for (const p of score_pairs.filter((q) => q.control === 'random')) by.set(p.control_arm, [...(by.get(p.control_arm) ?? []), p.outcome]);
+    let above = 0; let below = 0; let tie = 0;
+    for (const outs of by.values()) {
+      const up = outs.filter((o) => o === 'control').length;
+      const down = outs.filter((o) => o === 'score').length;
+      if (up > down) above += 1; else if (down > up) below += 1; else tie += 1;
+    }
+    return [{ row_id: 'rg', groups: by.size, above, below, tie }];
+  },
+});
+
+dash.calc('dense_cost', {
+  title: 'Does a curriculum cost time on the dense tasks?',
+  description: 'Final round, per dense task: its curriculum arms (not plain PPO), those faster to trained than plain PPO (contenders), those trained on as many runs but not sooner, those trained on fewer runs than plain PPO, and those never trained.',
+  inputs: ['time_arms'],
+  fn: (time_arms) => [...byGroupOf(finalOf(time_arms).filter((a) => DENSE_TASKS.includes(a.group)))].map(([group, arms]) => {
+    const others = arms.filter((a) => a.method !== 'uniform');
+    const ppo = arms.find((a) => a.method === 'uniform');
+    const ppoN = ppo ? ppo.n_trained : 0;
+    return {
+      row_id: `dc-${group}`,
+      group,
+      arms: others.length,
+      faster: others.filter((a) => a.contender === true).length,
+      as_often_slower: others.filter((a) => a.contender !== true && a.n_trained >= ppoN && a.n_trained > 0).length,
+      fewer: others.filter((a) => a.n_trained < ppoN).length,
+      never: others.filter((a) => a.n_trained === 0).length,
+      ppo_trained: ppo ? `${fmtInt(ppo.n_trained)} of ${fmtInt(ppo.n_runs)}` : DASH,
+      ppo_time: ppo ? fmtTime(ppo.median_trained_s) : DASH,
+    };
+  }).sort(byText('group')),
+});
+
+dash.calc('below_floor', {
+  title: 'Arms that did not train in every run',
+  description: 'Final round, per task: arms (not plain PPO) trained in every run, in some, and in none, and for the arms trained in none the best IQM of their final evaluation success (arm_rounds.iqm_final_success): how far they got by the end of the budget.',
+  inputs: ['time_arms', 'arm_rounds'],
+  fn: (time_arms, arm_rounds) => {
+    const finalSuccess = new Map(finalOf(arm_rounds).map((r) => [r.arm, r.iqm_final_success]));
+    return [...byGroupOf(finalOf(time_arms))].map(([group, arms]) => {
+      const others = arms.filter((a) => a.method !== 'uniform');
+      const none = others.filter((a) => a.n_trained === 0);
+      const best = none.map((a) => finalSuccess.get(a.arm)).filter(isNum);
+      return {
+        row_id: `bf-${group}`,
+        group,
+        all: others.filter((a) => a.n_trained === a.n_runs && a.n_runs > 0).length,
+        some: others.filter((a) => a.n_trained > 0 && a.n_trained < a.n_runs).length,
+        none: none.length,
+        none_best_final: best.length ? Math.max(...best) : null,
+      };
+    }).sort(byText('group'));
+  },
+});
+
+const PLANNED_RUNS = [2, 3, 5]; // sweep.scheduler SEEDS_PER_RUNG
+dash.calc('round_runs', {
+  title: 'Runs per arm in each round',
+  description: 'Per round: arms, arms with every planned run finished ok, arms stopped before all planned runs started (dropped early as clearly behind the task leader, or their task halted), and arms whose runs all started but some failed. Seeds are matched by seed % 1000, so a retry counts as its seed.',
+  inputs: ['arm_rounds'],
+  fn: (arm_rounds) => [0, 1, 2].map((round) => {
+    const rows = arm_rounds.filter((r) => r.round === round);
+    const planned = PLANNED_RUNS[round];
+    const started = (r) => new Set(jsonList(r.seeds).map((s) => s % 1000)).size;
+    return {
+      row_id: `rr-${round}`,
+      round,
+      planned,
+      arms: rows.length,
+      full: rows.filter((r) => r.seeds_ok >= planned).length,
+      stopped: rows.filter((r) => r.seeds_ok < planned && started(r) < planned).length,
+      failed: rows.filter((r) => r.seeds_ok < planned && started(r) >= planned).length,
+    };
+  }),
+});
+
+// --- drawing: hand-written text, case studies ----------------------------------------------------------
+
+/** Paragraphs and lists from a verdict's blocks, built with textContent only. */
+function verdictNodes(row) {
+  const spans = (list) => list.map((s) => {
+    const node = document.createElement(s.style === 'b' ? 'b' : s.style === 'code' ? 'code' : 'span');
+    if (s.style === 'code') node.className = 'rs-code';
+    node.textContent = s.text;
+    return node;
+  });
+  return jsonList(row.blocks).map((b) => {
+    if (b.kind === 'ul') {
+      const ul = document.createElement('ul');
+      ul.className = 'rs-limits';
+      ul.append(...b.items.map((item) => { const li = document.createElement('li'); li.append(...spans(item)); return li; }));
+      return ul;
+    }
+    const p = document.createElement('p');
+    p.className = 'rs-p';
+    p.append(...spans(b.spans));
+    return p;
+  });
+}
+
+dash.draw('verdict', (el) => {
+  if (!ready(el, 'verdicts', 'funnel', 'leaderboard_r2')) return;
+  const key = el.dataset.key === 'task'
+    ? `task.${shownGroup(dash.data('funnel').data, dash.data('leaderboard_r2').data)}`
+    : el.dataset.key;
+  const row = dash.data('verdicts').data.find((v) => v.key === key);
+  if (!row) {
+    el.replaceChildren();
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  const nodes = verdictNodes(row);
+  if (el.dataset.key === 'task') {
+    const head = document.createElement('h3');
+    head.className = 'rs-h3';
+    head.textContent = row.tier === 'case' ? row.title : `What we conclude about ${row.title}`;
+    nodes.unshift(head);
+    if (row.tier === 'case') {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'rs-linkbtn';
+      more.dataset.tab = 'cases';
+      more.textContent = 'Read the case study, with its graph';
+      nodes.push(more);
+    }
+  }
+  el.replaceChildren(...nodes);
+});
+
+dash.draw('case-studies', (el) => {
+  if (!ready(el, 'verdicts', 'time_curves')) return;
+  const cases = dash.data('verdicts').data.filter((v) => v.tier === 'case');
+  if (!cases.length) {
+    message(el, 'No case studies were written for this sweep.');
+    return;
+  }
+  el.replaceChildren();
+  for (const row of cases) {
+    const article = document.createElement('article');
+    article.className = 'rs-q';
+    article.id = `case-${row.name}`;
+    const head = document.createElement('h3');
+    head.className = 'rs-q-title';
+    head.textContent = row.title;
+    const chart = document.createElement('div');
+    chart.className = 'rs-chart';
+    article.append(head, ...verdictNodes(row), chart);
+    el.append(article);
+    timeChart(chart, dash.data('time_curves').data.filter((p) => p.group === row.name));
+  }
+});
+
+/** Success against training seconds, one line per run: plain PPO muted, the task's leading
+ *  arms in colour; a dashed line at the 0.95 floor. */
+function timeChart(el, points) {
+  const runs = new Map();
+  for (const p of points) runs.set(p.wandb_id, [...(runs.get(p.wandb_id) ?? []), p]);
+  if (!runs.size) {
+    message(el, 'No evaluations are stored for this task.');
+    return;
+  }
+  const arms = new Map();
+  for (const ps of runs.values()) {
+    const first = ps[0];
+    arms.set(first.arm, { arm: first.arm, place: first.place, method: first.method, contender: first.contender });
+  }
+  const order = [...arms.values()].sort((a, b) => a.place - b.place);
+  const colour = (place) => (place === 0 ? 'var(--cds-chart-muted)' : dash.colors[place - 1]);
+  const nameOf = (a) => (a.place === 0 ? 'plain PPO' : `${configOf(a.arm)}${a.contender === true ? '' : ' (not faster than plain PPO)'}`);
+  const legend = d3.select(el).append('ul').attr('class', 'rs-legend');
+  const item = legend.selectAll('li').data(order).join('li').attr('class', 'rs-legend-item');
+  item.append('span').attr('class', 'rs-sw rs-sw-line').style('border-top-color', (a) => colour(a.place));
+  item.append('span').text((a) => nameOf(a));
+  const height = 300;
+  const { svg, width, tip } = chartSvg(el, height, `Success rate against training seconds for each run of ${order.map(nameOf).join('; ')}. The dashed line marks the 0.95 floor a run must hold to count as trained.`);
+  const yTicks = [0, 0.25, 0.5, 0.75, 1];
+  const left = textWidth(svg, yTicks.map(d3.format('.2f')), 'rs-dim') + 10;
+  const [topPad, bottomPad, rightPad] = [22, 40, 16];
+  const maxS = d3.max(points, (p) => p.train_s) || 1;
+  const x = d3.scaleLinear().domain([0, maxS]).range([left, width - rightPad]);
+  const y = d3.scaleLinear().domain([0, 1]).range([height - bottomPad, topPad]);
+  svg.append('g').selectAll('line').data(yTicks).join('line').attr('class', 'rs-gridline')
+    .attr('x1', left).attr('x2', width - rightPad).attr('y1', y).attr('y2', y);
+  svg.append('g').attr('class', 'rs-axis').selectAll('text').data(yTicks).join('text')
+    .attr('x', left - 6).attr('y', y).attr('dy', '0.32em').attr('text-anchor', 'end').text(d3.format('.2f'));
+  svg.append('text').attr('class', 'rs-dim').attr('x', 0).attr('y', 12).text('success rate');
+  svg.append('g').attr('class', 'rs-axis').attr('transform', `translate(0,${height - bottomPad})`)
+    .call(d3.axisBottom(x).ticks(Math.max(2, Math.floor((width - left - rightPad) / 80))).tickFormat((s) => `${s} s`).tickSizeOuter(0));
+  svg.append('text').attr('class', 'rs-dim').attr('x', width - rightPad).attr('y', height - 4)
+    .attr('text-anchor', 'end').text('training seconds');
+  svg.append('line').attr('x1', left).attr('x2', width - rightPad).attr('y1', y(TRAINED_FLOOR)).attr('y2', y(TRAINED_FLOOR))
+    .attr('stroke-dasharray', '4 4').style('stroke', 'var(--color-fg-muted)');
+  svg.append('text').attr('class', 'rs-dim rs-halo').attr('x', width - rightPad).attr('y', y(TRAINED_FLOOR) - 5)
+    .attr('text-anchor', 'end').text('0.95: trained if held to the end');
+  const line = d3.line().x((p) => x(p.train_s)).y((p) => y(p.success));
+  const series = [...runs.values()].map((ps) => ({ arm: arms.get(ps[0].arm), slot: ps[0].slot, ps: [...ps].sort((a, b) => a.train_s - b.train_s) }))
+    .sort((a, b) => b.arm.place - a.arm.place); // plain PPO drawn last, on top
+  const paths = svg.append('g').selectAll('path').data(series).join('path')
+    .attr('d', (s) => line(s.ps)).attr('fill', 'none').attr('stroke-width', 1.5)
+    .attr('stroke-linejoin', 'round').style('stroke', (s) => colour(s.arm.place)).attr('stroke-opacity', 0.85);
+  hover(paths, tip, (s) => [nameOf(s.arm), `seed ${s.slot}: ends at ${fmtAuc(s.ps[s.ps.length - 1].success)} after ${fmtTime(s.ps[s.ps.length - 1].train_s)}`]);
+}
+
+dash.draw('tbl-task-times', (el) => drawTable(el, 'task_times'));
+dash.draw('tbl-task-contenders', (el) => drawTable(el, 'task_contenders', { empty: 'No final-round arm of this task could be timed.' }));
+dash.draw('tbl-combos', (el) => drawTable(el, 'combo_counts', { filter: (r) => r.tasks_won > 0 }));
+dash.draw('tbl-price', (el) => drawTable(el, 'price_summary'));
+dash.draw('tbl-pairs', (el) => drawTable(el, 'pair_summary'));
+dash.draw('tbl-dense-cost', (el) => drawTable(el, 'dense_cost'));
+dash.draw('tbl-below-floor', (el) => drawTable(el, 'below_floor'));
+dash.draw('tbl-method-price', (el) => drawTable(el, 'method_price', {
+  filter: (r) => r.method !== 'uniform' && inGroup('q_group')(r),
+  sort: chain(byText('group'), (a, b) => a.round - b.round, desc('price_vs_ppo')),
+}));

@@ -83,7 +83,7 @@ them was a random draw. With dozens of arms per task, the fastest can look faste
 count how many arms beat plain PPO and require wins on the same seeds, not just the top time.
 Times come from runs that shared a GPU four at a time, and evaluations in the final round are
 3.6 million steps apart, so times are only as precise as that spacing. The confidence labels
-are a rule of thumb, not a statistical test: 5 runs per arm is too few for one. The full list
+are a rule of thumb on 5 runs per arm, not a formal test. The full list
 is under "How it works".
 '''
 checks = ["{{tasks:final}} == 10"]
