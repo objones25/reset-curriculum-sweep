@@ -957,6 +957,7 @@ def analyse(
     time_run_rows = training_time.time_runs(
         rows, {r.wandb_id: r for r in runs}, partial(_history_or_none, conn)
     )
+    time_arm_rows = training_time.time_arms(time_run_rows)
     tag = (
         "statuses "
         + (STATUSES_AUTHORITATIVE if authoritative else STATUSES_INFERRED)
@@ -1072,12 +1073,23 @@ def analyse(
         ),
         (
             "time_arms",
-            training_time.time_arms(time_run_rows),
+            time_arm_rows,
             (
                 "Per arm and round: runs trained, median time to trained; in the final round "
                 "against plain PPO on the seeds both ran, whose bar is its time to trained or, "
                 "never trained, its whole training time (a lower bound): contender, "
                 f"confidence and rank (evidence: descriptive; {tag})."
+            ),
+        ),
+        (
+            "time_curves",
+            training_time.time_curves(
+                time_run_rows, time_arm_rows, partial(_history_or_none, conn)
+            ),
+            (
+                "Evaluation points (env steps, training seconds, success) of the final round's "
+                "plain PPO runs and of each task's 3 leading other arms by runs trained, then "
+                f"median time to trained (evidence: descriptive; {tag})."
             ),
         ),
         (

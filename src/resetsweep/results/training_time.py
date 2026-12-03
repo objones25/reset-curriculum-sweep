@@ -70,10 +70,9 @@ def _clock(row: Mapping[str, Any], *, first: bool) -> float:
     return float(value)
 
 
-def run_time(rows: Sequence[Mapping[str, Any]]) -> RunTime:
-    """`RunTime` of one run from its history rows (any order; rows without `eval/success`
-    are ignored). Raises ValueError with fewer than 2 evaluations, or when an evaluation after
-    the first has no training clock (`NoTrainClock` when none has)."""
+def eval_points(rows: Sequence[Mapping[str, Any]]) -> list[tuple[int, float, float]]:
+    """(env steps, training seconds, eval success) of each evaluation, in step order. Raises
+    as `run_time` does."""
     evals = sorted(
         (r for r in rows if r.get(EVAL_KEY) is not None),
         key=lambda r: float(r.get(STEPS_KEY) or 0),
@@ -82,11 +81,22 @@ def run_time(rows: Sequence[Mapping[str, Any]]) -> RunTime:
         raise TooFewEvaluations(f"need at least 2 evaluations, got {len(evals)}")
     if all(r.get(TRAIN_S_KEY) is None for r in evals):
         raise NoTrainClock(f"no evaluation carries {TRAIN_S_KEY}")
-    success = [float(r[EVAL_KEY]) for r in evals]
-    clock = [_clock(r, first=i == 0) for i, r in enumerate(evals)]
-    steps = [int(r.get(STEPS_KEY) or 0) for r in evals]
+    return [
+        (int(r.get(STEPS_KEY) or 0), _clock(r, first=i == 0), float(r[EVAL_KEY]))
+        for i, r in enumerate(evals)
+    ]
+
+
+def run_time(rows: Sequence[Mapping[str, Any]]) -> RunTime:
+    """`RunTime` of one run from its history rows (any order; rows without `eval/success`
+    are ignored). Raises ValueError with fewer than 2 evaluations, or when an evaluation after
+    the first has no training clock (`NoTrainClock` when none has)."""
+    points = eval_points(rows)
+    steps = [s for s, _, _ in points]
+    clock = [c for _, c, _ in points]
+    success = [y for _, _, y in points]
     held: int | None = None
-    for i in range(len(evals) - 1, -1, -1):
+    for i in range(len(points) - 1, -1, -1):
         if success[i] < TRAINED_FLOOR:
             break
         held = i
@@ -344,6 +354,68 @@ def time_runs(
                     "slot": int(run.seed) % SEED_SLOT_MOD,
                     "untimed": untimed,
                     **times,
+                }
+            )
+    return out
+
+
+def time_curves(
+    run_rows: Sequence[Mapping[str, Any]],
+    arm_rows: Sequence[Mapping[str, Any]],
+    history: Callable[[str], Sequence[Mapping[str, Any]] | None],
+    *,
+    top: int = 3,
+) -> list[Row]:
+    """Evaluation points (env steps, training seconds, success) of every timed final-round run
+    of plain PPO (`place` 0) and of each task's `top` leading other arms (`place` 1..top: runs
+    trained descending, then median time to trained, then name; contender or not, so a task
+    with no contender still shows what came closest). One row per point, with the run's
+    group, arm, method, score, wandb_id and slot, and the arm's `contender` flag."""
+    final = [a for a in arm_rows if a["round"] == FINAL_ROUND]
+    place: dict[tuple[str, str], int] = {}
+    contender: dict[tuple[str, str], Any] = {}
+    for group in sorted({a["group"] for a in final}):
+        arms = [a for a in final if a["group"] == group]
+        others = sorted(
+            (a for a in arms if a["method"] != PPO_METHOD),
+            key=lambda a: (
+                -a["n_trained"],
+                _NEVER if a["median_trained_s"] is None else a["median_trained_s"],
+                a["arm"],
+            ),
+        )
+        for a in arms:
+            contender[(group, a["arm"])] = a["contender"]
+            if a["method"] == PPO_METHOD:
+                place[(group, a["arm"])] = 0
+        for i, a in enumerate(others[:top], start=1):
+            place[(group, a["arm"])] = i
+    out: list[Row] = []
+    for r in run_rows:
+        key = (r["group"], r["arm"])
+        if (
+            int(r["round"]) != FINAL_ROUND
+            or key not in place
+            or r.get("untimed") is not None
+        ):
+            continue
+        rows = history(r["wandb_id"])
+        if rows is None:
+            raise ValueError(f"run {r['wandb_id']} was timed but has no stored history")
+        for steps, seconds, success in eval_points(rows):
+            out.append(
+                {
+                    "group": r["group"],
+                    "arm": r["arm"],
+                    "method": r["method"],
+                    "score": r["score"],
+                    "wandb_id": r["wandb_id"],
+                    "slot": r["slot"],
+                    "place": place[key],
+                    "contender": contender[key],
+                    "env_steps": steps,
+                    "train_s": seconds,
+                    "success": success,
                 }
             )
     return out

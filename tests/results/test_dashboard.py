@@ -131,6 +131,7 @@ def _history(run: RunRecord) -> list[dict[str, Any]]:
             "ppo/approx_kl": 0.01,
             "env_steps/train": float(run.step_budget),
             "perf/wall_s": 2.0,
+            "perf/train_wall_s": 1.5,  # logged beside perf/wall_s since schema v6
             "eval/success": run.final_success or 0.0,
         },
     ]
@@ -232,7 +233,7 @@ def test_read_curves_returns_each_runs_points_in_step_order(tmp_path: Path):
 def test_datasets_written_with_meta_and_no_nan(exported, tmp_path: Path):
     files, docs = exported
     assert [f.id for f in files] == list(DATASET_IDS)
-    assert len(DATASET_IDS) == 30
+    assert len(DATASET_IDS) == 33
     for f in files:
         assert f.path == tmp_path / "out" / f"{f.id}.json"
         assert f.title and f.description
@@ -359,6 +360,12 @@ def test_snapshot_dataset_counts_runs_and_carries_the_provisional_flags(exported
     assert row["runs_not_ok"] == 1
     assert row["arms_final_round"] == 9
     assert row["task_groups"] == 5
+    for round, slug in ((0, "round_1"), (1, "round_2"), (2, "final_round")):
+        at = [r for r in runs if r.round == round]
+        (budget,) = {r.step_budget for r in at}
+        assert row[f"budget_{slug}"] == budget
+        assert row[f"groups_{slug}"] == len({r.group_label for r in at})
+    assert row["code_commit_short"] == row["code_commit"][:7]
     assert (row["spent_usd"], row["tuning_usd"], row["sweep_spend_usd"]) == (
         4.0,
         1.0,
@@ -1121,13 +1128,14 @@ def test_summary_names_front_runners_and_says_one_run_decides_nothing():
 
 def test_the_leaders_table_defines_success():
     # train.py: 20 evaluations per run (main.EVALS_PER_RUN), each on 512 episodes
-    # (RunSpec.eval_n) from the task's own start states; AUC is the area under that curve.
+    # (RunSpec.eval_n) from task.eval_states: a fixed seeded draw from the task's initial-state
+    # distribution mu; AUC is the area under that curve.
     sub = _text(
         _section("summary").split('id="success-defined">', 1)[1].split("</p>", 1)[0]
     )
     for words in (
         "512 test episodes",
-        "task's normal start",
+        "drawn once from μ",
         "20 times",
         "share of",
         "0.00",

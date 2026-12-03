@@ -48,6 +48,7 @@ from resetsweep.results import (
     cost,
     derived,
     questions,
+    training_time,
     wallclock,
 )
 from resetsweep.results.analysis import FINAL_ROUND
@@ -102,6 +103,9 @@ DATASET_IDS: Final = (
     "funnel",
     "metric_agreement",
     "cost",
+    "time_arms",
+    "time_curves",
+    "method_price",
     "curves",
     "train_curves_ic",
     "train_curves_method",
@@ -318,8 +322,9 @@ def _snapshot_rows(inputs: _Inputs) -> list[Row]:
     `sweep_run_states` (the W&B states of the sweep-level runs behind `sweep_finished`),
     `matches_report` (whether the analysis was checked against the sweep's own report:
     "yes" or "not checked"; a mismatch is never exported), and
-    counts over the sweep runs: per round (`runs_<round>`, and `arms_<round>`: distinct arms
-    with any run there), by status, the task groups, the tuning runs, and
+    counts over the sweep runs: per round (`runs_<round>`, `arms_<round>`: distinct arms
+    with any run there, `groups_<round>`: task groups with any run there, and
+    `budget_<round>`: the round's step budget per run; several budgets in one round raise), by status, the task groups, the tuning runs, and
     `duplicate_runs`: runs of a seed that was run again, set aside by `arm_rounds` and in
     no statistic (the run counts here include them). Money is the last
     `spent_usd` the sweep logged, the part of it spent on tuning (`calibration_usd`), and
@@ -335,6 +340,7 @@ def _snapshot_rows(inputs: _Inputs) -> list[Row]:
         "group": snapshot["group"],
         "taken_at": snapshot["taken_at"],
         "code_commit": snapshot["code_commit"],
+        "code_commit_short": str(snapshot["code_commit"])[:7],
         "sweep_finished": finished,
         "statuses_authoritative": authoritative,
         "provisional": not (finished and authoritative),
@@ -352,6 +358,13 @@ def _snapshot_rows(inputs: _Inputs) -> list[Row]:
         at_round = [r for r in sweep if r.round == round]
         row[f"runs_{_slug(round)}"] = len(at_round)
         row[f"arms_{_slug(round)}"] = len({r.arm_label for r in at_round})
+        row[f"groups_{_slug(round)}"] = len({r.group_label for r in at_round})
+        budgets = {r.step_budget for r in at_round}
+        if len(budgets) > 1:
+            raise ValueError(
+                f"{ROUND_NAMES[round]} has several step budgets: {budgets}"
+            )
+        row[f"budget_{_slug(round)}"] = next(iter(budgets), None)
     row["spent_usd"] = spent
     row["tuning_usd"] = tuning
     row["sweep_spend_usd"] = None if spent is None or tuning is None else spent - tuning
@@ -1453,6 +1466,37 @@ _SPECS: Final[tuple[_Spec, ...]] = (
         cost.cost,
         _cost_rows,
         _cost_rows,
+    ),
+    _Spec(
+        "time_arms",
+        "Time to a trained policy, per arm",
+        "Per arm and round: runs trained (success held >= 0.95 to the end) and the median "
+        "training time to get there; in the final round, contender, confidence and rank "
+        "against plain PPO on the seeds both ran.",
+        "analyse",
+        training_time.time_arms,
+        partial(_table_rows, name="time_arms"),
+        _table_rows,
+    ),
+    _Spec(
+        "time_curves",
+        "Success against training time",
+        "Every evaluation of the final round's plain PPO runs and of each task's 3 leading "
+        "arms: env steps, training seconds and success.",
+        "analyse",
+        training_time.time_curves,
+        partial(_table_rows, name="time_curves"),
+        _table_rows,
+    ),
+    _Spec(
+        "method_price",
+        "Price per step against plain PPO",
+        "Per task, round and method: median training seconds per env step over plain PPO's, "
+        "and the share of plain PPO's steps the method must train within to save time.",
+        "analyse",
+        training_time.method_price,
+        partial(_table_rows, name="method_price"),
+        _table_rows,
     ),
     _Spec(
         "curves",

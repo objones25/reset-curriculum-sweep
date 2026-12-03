@@ -313,3 +313,29 @@ def test_a_run_with_no_stored_history_is_counted_not_timed() -> None:
     assert rows[1]["trained_s"] is None and rows[1]["full_s"] is None
     (a,) = time_arms(rows)
     assert (a["n_runs"], a["n_untimed"], a["n_trained"]) == (1, 3, 1)
+
+
+def test_time_curves_hold_ppo_and_the_leading_arms_of_each_final_task() -> None:
+    from resetsweep.results.training_time import time_curves
+
+    runs = _ppo([None] * 2, full_s=200.0)
+    runs += _arm("best", [10.0, 20.0]) + _arm("second", [30.0, None])
+    runs += _arm("third", [None, 50.0]) + _arm("fourth", [None, None])
+    runs += _arm("r0", [10.0, 10.0], round=0)  # not the final round: left out
+    arms = time_arms(runs)
+
+    def history(wandb_id: str) -> list[dict[str, Any]]:
+        return _evals([0.0, 0.5, 1.0])
+
+    points = time_curves(runs, arms, history, top=3)
+    arms_in = sorted({p["arm"] for p in points})
+    assert arms_in == ["best", "ppo", "second", "third"]
+    best = [p for p in points if p["wandb_id"] == "best-200"]
+    assert [(p["env_steps"], p["train_s"], p["success"]) for p in best] == [
+        (0, 0.0, 0.0),
+        (1000, 10.0, 0.5),
+        (2000, 20.0, 1.0),
+    ]
+    assert {p["place"] for p in points if p["arm"] == "ppo"} == {0}
+    assert {p["place"] for p in best} == {1}
+    assert {p["contender"] for p in best} == {True}
