@@ -1,27 +1,119 @@
-# reset-curriculum-sweep
+# Can choosing where training starts get a policy trained faster?
 
-A sweep of reset-curriculum methods for GPU MuJoCo PPO, run on one RunPod pod under a $100 cap.
+**Results dashboard: https://objones25.github.io/reset-curriculum-sweep/**
 
-## What the sweep does
+When reinforcement learning trains a robot policy, every training episode starts from a state
+drawn from the task's own start distribution, written μ. A *reset curriculum* is a rule for
+choosing those start states instead: for example, restarting near states where the agent is
+just starting to succeed. The policy is always tested from one fixed set of starts drawn from μ
+(on maze_infeasible, from the maze start only), so a curriculum only changes how the policy is
+trained, not what it is judged on.
 
-- **Grid.** Tasks x methods x scores, taken from `reset_curriculum_shortlist.md`. The tasks are in
-  `src/resetsweep/tasks/`, the methods in `src/resetsweep/methods/`, the scores in
-  `src/resetsweep/scores/`, and the allowed combinations in `src/resetsweep/sweep/arms.py`.
-- **Training.** MuJoCo Warp (`mujoco-warp`) for batched GPU simulation, and a PyTorch PPO learner.
-- **Scheduling.** A successive-rung scheduler (`src/resetsweep/sweep/scheduler.py`). Rung 0
-  runs every arm on a short step budget. Promising arms are promoted to rungs with 3x and 9x
-  the steps; above rung 0, arms that are clearly beaten on at least 2 common seeds are pruned
-  at seed-level checkpoints, and a group with a failure storm or a failed `uniform` halts. Rung sizes are set from calibration
-  measurements and the remaining budget, not hard-coded: the whole expected ladder (rung 0, the
-  promoted arms and their expansions, with 2, 3 and 5 seeds) is sized to cost 90% of what
-  calibration leaves, each job weighted by its measured calibration-probe slowdown. Task variants and other `p_task` values join at rung 1; `inverted(x)`
-  controls and the dense tasks run only for finalists. If the rung-0 budget would fall below
-  `SWEEP_MIN_R0_STEPS` (default 2,000,000 env steps) the sweep refuses to start.
-- **Budget.** Account-wide cap of $100 by default, with a $5 margin ($0.50
-  for a `--smoke` run, so `--cap 5 --smoke` leaves $4.50 to spend). `--cap` accepts up to 200 to
-  top up an account that already spent most of $100; the launcher still refuses (exit 3) when
-  the pod's own cap would pass 100, which `sweep-run` does not accept.
-- **Output.** A final per-task and overall ranking (IQM with bootstrap intervals).
+This project asks one question: **can a reset curriculum train a policy in less wall-clock time
+(and so less money) than plain PPO?** Some curricula cost more time per step than plain PPO, so
+needing fewer steps is not enough. A run counts as *trained* once its evaluation success stays at
+0.95 or more until the run ends.
+
+To answer it, we ran a sweep of 10 reset methods, two of them controls (plain PPO and one fixed
+start), each paired with the scores it can use, on 11 simulated tasks on one rented GPU. The
+sweep narrowed the field in three rounds; arm_sparse was halted in Round 2, so 10 tasks reached
+the final round.
+
+## What we found
+
+From the valid sweep, `sweep-20261130-130800`. The dashboard has the details, the per-task
+case studies and the limits; most numbers in its findings are filled in from the data, and its
+main claims are checked against the data every time it is rebuilt.
+
+Terms used below. An *arm* is one method, with its settings and score, on one task. An arm
+*beats plain PPO* when it trained in at least as many runs (and at least one) and had a lower
+median time to trained. *High confidence* means it ran all 5 runs and, on the seeds both ran,
+trained sooner than plain PPO on at least 4 and later on none. Policies are evaluated 20 times per run, so a time to trained is only as
+precise as one evaluation (a twentieth of the run).
+
+- **Choosing start states helped most where plain PPO failed to train.** Plain PPO trained in no
+  run on 6 of the 10 final tasks. On the four maze tasks a genetic arm (below) trained in all 5
+  runs, and before plain PPO's run ended on every seed. On cartpole_swingup_sparse and arm_dense
+  some arms also beat plain PPO, with less confidence. Where plain PPO never trained, a saving
+  is measured against its whole run, so it is a lower bound.
+- **Where plain PPO trained in most of its runs (claw, pendulum_dense, pendulum_sparse), few arms
+  were faster.** On claw, where it trained in every run, the 2 arms that counted as faster won by one evaluation or by under a second. On
+  pendulum_dense 18 arms did, but the only one with high confidence was point, a fixed start
+  almost identical to plain PPO's own.
+- **On ramp_deceptive plain PPO trained in 2 of 5 runs, and 28 arms beat it,** mostly by
+  training in every run. On the two seeds where plain PPO did train, the difference is within
+  one evaluation.
+- **On pendulum_sparse, arms that needed fewer steps still took longer.** Each of their steps
+  took more time than plain PPO's, and none had a lower median time to trained.
+- **genetic beat plain PPO most often**: 102 of its 219 final-round arms, against 11 of 95 for
+  walk, the method with the next most finalists.
+- **Whether the score matters is unclear.** Against the same arm with its score inverted,
+  genetic's real score trained faster 38 times and slower 20. But a random score did better
+  than most real scores of the same method and settings on the same task in 15 of 25 such
+  groups, and worse in 6.
+
+How sure: at most 5 runs per arm (388 of the 515 final-round arms ran all 5; arms dropped early
+ran 2 to 4), and no formal statistical tests. Runs shared one GPU four at a time. Runs that
+trained exactly alike differed in seconds per step by about 4% in a typical pair and by more
+than 10% in one pair in ten. Plain PPO ran at the start of each round and most arms over the
+following hours and days, so a time difference of a few percent is not evidence. Arms reached
+the final round by AUC (success over steps), not by time, and PPO's settings were tuned for
+plain PPO.
+
+## How the sweep works
+
+- **Arm.** One cell of the sweep: a task with its settings, a method with its settings, and a
+  score.
+- **Methods** (`src/resetsweep/methods/`):
+
+  | Method | What it does |
+  |---|---|
+  | `uniform` | Control, plain PPO: every episode starts from a fresh draw from μ. |
+  | `point` | Control: every episode restarts from one fixed start state. |
+  | `visited` | Restart from a state the training environments recently passed through. |
+  | `visited_count` | Restart from visited states, favouring rarely visited regions. |
+    | `own_success` | Restart from states along the agent's own successful trajectories, up to the moment of success. |
+  | `buffer_scored` | Restart from a table of visited states, sampled by a score. |
+  | `walk` | Keep a population of start states; replace low-scored ones by random-action walks from good ones. |
+  | `ball` | Keep a population; replace low-scored ones by points near good ones. |
+  | `genetic` | Keep a population; replace the worst fifth by mutated copies of the best fifth. |
+    | `phased` | `visited_count` until it has stored four successful trajectories and trained for at least two episode lengths, then `own_success`. |
+
+  Except for the two controls, each method sends a share `p_task` of resets to μ and the rest
+  to its own start states.
+
+- **Score** (`src/resetsweep/scores/`). A number per start state estimating how much there is to
+  learn from starting there, such as how close its success rate is to one half. Two scores are
+  controls: `random`, and `inverted`, which flips a real score.
+- **Tasks** (`src/resetsweep/tasks/`). Pendulum swing-up, cartpole swing-up, a robot arm, a
+  ramp, four mazes and a claw. Eight tasks with a sparse reward (only success pays) ran from
+  Round 1; dense-reward versions of the pendulum and arm tasks, and claw, joined in the final
+  round. The allowed method, score and task combinations are in `src/resetsweep/sweep/arms.py`.
+- **Rounds.** Round 1 ran every arm for 8.07 million environment steps on 2 seeds. Round 2 gave
+  the top third (rounded up) of each task's non-control arms, by mean AUC, three times the steps
+  and up to 3 seeds, and added `p_task` variants of those arms; the two controls always go on.
+  The final round did the same with nine times Round 1's steps and up to 5 seeds, and added the
+  dense-reward tasks and the inverted-score controls. Arms clearly behind on AUC
+  were dropped early. Training is GPU MuJoCo (MuJoCo Warp) with a PyTorch PPO learner.
+- **Time.** Training seconds, from the runs' `perf/train_wall_s`: rollouts, the method's own work
+  and PPO updates, not evaluations or start-up.
+
+The design note behind the method and score shortlist is `reset_curriculum_shortlist.md`. The
+dashboard's "How it works" tab gives every method's and score's rule, with the formulas.
+
+## Repository map
+
+| Path | What is there |
+|---|---|
+| `src/resetsweep/tasks/`, `methods/`, `scores/`, `ppo/`, `sim/`, `train.py` | Tasks, curriculum methods, scores, the PPO learner, GPU simulation, one training run |
+| `src/resetsweep/sweep/` | The sweep: arm plan, rounds and selection, calibration, budget, worker pool, pilots, report |
+| `src/resetsweep/launch/` | `sweep-launch`: starts the sweep on a RunPod GPU pod under a dollar cap |
+| `src/resetsweep/results/` | `sweep-results`: downloads the runs, analyses them, builds the dashboard |
+| `src/resetsweep/results/dashboard/` | The dashboard page (`index.html`, `app.js`) and its checked text (`verdicts.toml`) |
+| `scripts/` | `pod_bootstrap.sh` (runs on the pod), `publish_pages.sh` (publishes the dashboard) |
+| `pilots/` | Fixed pilot runs, including the learnability gate a full sweep needs |
+| `docs/superpowers/specs/`, `plans/` | Design specs and implementation plans |
+| `tests/` | The test suite |
 
 ## Setup
 
@@ -31,352 +123,312 @@ Requires Python 3.12 (`requires-python = ">=3.12,<3.13"`) and [uv](https://docs.
 uv sync
 ```
 
-Create a `.env` file in the repo root that sets these two keys, written as `NAME=value` lines:
+The commands that call external services read keys from a git-ignored `.env` file in the repo
+root, written as `NAME=value` lines, and never print them:
 
-- `RUNPOD_API_KEY`, from the RunPod console
-- `WANDB_API_KEY`, from Weights & Biases
-
-`.env` is git-ignored. The launcher reads it and never prints a value.
+- `sweep-launch` needs `RUNPOD_API_KEY` (RunPod console) and `WANDB_API_KEY` (Weights & Biases).
+- `sweep-results ingest` needs only `WANDB_API_KEY`.
 
 ## Tests
 
 ```bash
-uv run pytest                 # everything that runs on this machine, including slow tests
+uv run pytest                 # everything that runs on this machine, slow tests included
 uv run pytest -m "not slow"   # skip tests marked slow (more than 10 s)
-uv run pytest -m gpu          # tests that need CUDA
-```
-
-The full suite takes about 20 minutes or more. The `gpu` tests are skipped without CUDA; the
-pod runs them (`uv run pytest -m gpu -q`) before the sweep starts.
-
-Lint and type check:
-
-```bash
+uv run pytest -m gpu          # tests that need CUDA; skipped without it
 uv run ruff check .
 uv run pyright src
 ```
 
-## Usage
+On 2026-12-03, `-m "not slow"` collected about 3,480 tests (the CUDA ones skip without a GPU)
+and took 7.5 minutes on the author's Mac. The dashboard's
+JavaScript tests need Node (`cd tests/results/js && node --test`); a few Python tests skip
+without it. Tests marked `network` run only with `RESETSWEEP_NETWORK_TESTS=1`. The pod runs the
+`gpu` tests before every sweep.
 
-`sweep-launch` (`resetsweep.launch.launcher:main`) creates a network volume and a pod on RunPod.
-The pod fetches this repo at one pinned commit, runs `scripts/pod_bootstrap.sh`, and that runs `sweep-run`
-(`resetsweep.sweep.main:main`).
+## Results: download, analyse, publish
 
-The repo must be reachable by the pod: `--repo-url` (an `https://` URL) defaults to
-`git remote get-url origin`. The pod checks out a commit SHA, never a moving branch: `--ref`
-(a branch, tag or SHA) is resolved on the remote with `git ls-remote`, and without it the launcher
-uses `git rev-parse HEAD`, or with `--volume-id` the SHA recorded for that volume in the ledger.
-If the remote does not serve that commit, the launcher exits 2 with "push your branch first". The
-SHA is recorded in the ledger.
+`sweep-results` turns a sweep's W&B runs into one SQLite file per sweep,
+`results/<group>.sqlite` (`results/` is git-ignored), then into result tables and the dashboard.
 
-1. **Dry run.** Reads from RunPod only (GETs), prints the request bodies, creates nothing. Secrets
-   are printed as `***`.
+```bash
+uv run sweep-results ingest --group sweep-20261130-130800      # writes results/sweep-20261130-130800.sqlite
+uv run sweep-results analyse --db results/sweep-20261130-130800.sqlite
+uv run sweep-results site --db results/sweep-20261130-130800.sqlite      # static site in results/site/
+scripts/publish_pages.sh --db results/sweep-20261130-130800.sqlite       # publish it to GitHub Pages
+```
+
+- **`ingest`** reads the W&B project `objones25/reset-curriculum-sweep` on
+  `https://api.forge.coreweave.com` (`--project`, `--base-url`; you need access to it). `--group`
+  is required; `--db` defaults to `results/<group>.sqlite`, and a database that holds another
+  group is refused. Runs created in the last 30 minutes are left for a later ingest
+  (`--settle-minutes`), because the server fails on very new runs; a rerun lists the group again but downloads only the
+  run histories it does not yet have. A failed page of the listing is retried where it failed.
+- **State files.** Without the sweep's own state files, run and arm statuses are inferred from
+  W&B and every table says so. `ingest` and `analyse` use `results/state/` (or `--state-dir`) only
+  when its `sweep_id.txt` names the same sweep. The state files of `sweep-20261130-130800` are
+  not in this checkout, so its statuses are inferred.
+- **`analyse`** rebuilds every result table, including the time-to-trained tables the dashboard
+  leads with, and exits 1 if the sweep's own `report.json` disagrees with them.
+- **`site`** writes the dashboard as a static folder. Open it through a web server
+  (`python3 -m http.server` inside it), not as a file. `dashboard` writes the same data for the
+  claude.ai version of the page.
+- **`publish_pages.sh`** builds the site in a fresh folder and pushes it as one new commit on the
+  `gh-pages` branch, which GitHub Pages serves. It refuses to run while
+  `src/resetsweep/results` has uncommitted changes, so every published version names its source
+  commit. `--dry-run` builds the commit without pushing.
+- **Checked text.** The dashboard's findings are written in
+  `src/resetsweep/results/dashboard/verdicts.toml`. Most numbers come in through placeholders,
+  and the main claims have checks against the data; a failed check stops the build
+  (`VerdictStale`). A few figures, such as the timing-noise percentages, are written in by hand
+  and are not checked, and neither is the explanatory text in the page itself.
+- **`report-tables`** fills `<!-- table:NAME -->` ... `<!-- /table -->` markers in a markdown
+  report with result tables (optional; no report uses it yet).
+
+Every read command (`analyse`, `dashboard`, `site`, `report-tables`) requires `--db`, and exits
+1 if that file does not exist. `ingest` also keeps every run's full W&B history in the table
+`run_history`. Each dashboard dataset's "Columns the export adds" entry defines the columns it
+derives.
+
+## Running a sweep
+
+This costs money: about $0.89 per hour for the default GPU as of 2026-11-25. The project's
+paid runs (a smoke run, pilots, an invalid first sweep and the valid sweep) recorded $101.68 of
+spend in the local ledger as of 2026-12-03. The first sweep, `sweep-20261126-044842`, is invalid
+and must never be mixed into results.
+
+`sweep-launch` creates a RunPod network volume and pod. The pod checks out this repo at one
+pinned commit, runs `scripts/pod_bootstrap.sh`, and that runs `sweep-run`. The commit must be
+on the remote: `--ref` (branch, tag or SHA) is resolved with `git ls-remote`; without it the
+launcher uses `HEAD`, or with `--volume-id` the SHA recorded for that volume. If the remote does
+not serve it, the launcher exits 2 with "push your branch first".
+
+In the code, rounds are called rungs: rung 0 is Round 1, rung 1 is Round 2, rung 2 is the final
+round.
+
+1. **Dry run.** Reads from RunPod only, prints the request bodies with secrets as `***`, creates
+   nothing.
 
    ```bash
    uv run sweep-launch --dry-run
    ```
 
-   Output shape (run 2026-11-25; the dry run made no POST):
+   Abridged output (2026-11-25):
 
    ```text
+   repo <url> at commit <sha>
    ledger: 0.00 USD spent by 0 earlier launch(es); cap 100.00
    data center EU-RO-1; GPUs to try: NVIDIA GeForce RTX 4090
    remaining=100.00 USD pod_cap=100.00 USD balance=<your balance> USD
    NVIDIA GeForce RTX 4090: 0.892 USD/h (gpu 0.89 + 20 GB volume 0.0019)
    max_hours=106.51 on NVIDIA GeForce RTX 4090
-   dry run: POST /v2/network-volumes        { name, size: 20, dataCenter, type: STANDARD }
-   dry run: POST /v2/pods (first GPU)       { name, image, gpu, disk, mounts, env: {...}, cmd }
+   dry run: POST /v2/network-volumes   (request body as JSON)
+   dry run: POST /v2/pods (first GPU)  (request body as JSON)
    dry run: nothing created
    ```
 
-   In the pod body, `SWEEP_RUNPOD_API_KEY` and `WANDB_API_KEY` appear as `"***"`; the other `env`
-   entries are `REPO_URL`, `REPO_REF`, `SWEEP_CAP_USD`, `SWEEP_PROJECT_CAP_USD` (always
-   100, the default account cap), `SWEEP_GPU_USD_PER_H`, `SWEEP_MAX_HOURS`, `SWEEP_STATE_DIR` and `WANDB_PROJECT`.
+   The pod body's `env` holds `SWEEP_RUNPOD_API_KEY` and `WANDB_API_KEY` (shown as `"***"`),
+   `REPO_URL`, `REPO_REF`, `SWEEP_CAP_USD`, `SWEEP_PROJECT_CAP_USD` (always 100),
+   `SWEEP_GPU_USD_PER_H`, `SWEEP_MAX_HOURS`, `SWEEP_STATE_DIR` and `WANDB_PROJECT`.
 
-2. **Smoke run (costs money, not run for this README).** One short GPU run: calibrate the pendulum
-   family and run the arm-family probes (`visited` and `buffer_scored` on `arm_sparse`), then
-   run `uniform` and `visited` on `pendulum_sparse` and `uniform` on `maze_trap` for one rung.
-   That rung is sized to cost half of what calibration left, counting every job without its
-   own calibration probe (here `visited`, and `maze_trap`, whose family smoke does not
-   calibrate) at 3x uniform's time, with r0 clamped to [100,000, 1,000,000] env steps
-   (`SWEEP_SMOKE_MIN_R0_STEPS`, `SWEEP_SMOKE_R0_MAX_STEPS`). Smoke never exits 5.
-   After calibration the smoke prints a `full-ladder projection` line (also in report.md,
-   report.json and the W&B summary as `full_projection_*`): the full sweep's expected arms
-   and USD per rung, r0, and whether a full run would exit 5, at `SWEEP_PROJECT_CAP_USD`
-   (the launcher always sends 100, so a $5 smoke still answers the $100 question) less the $5 margin and the $10 calibration cap. It uses the
-   throughput smoke measured (pendulum) and a fallback for every other family, so treat it
-   as a rough check.
+2. **Smoke run.** One short GPU run to check the pipeline: it calibrates the pendulum tasks, probes
+   the arm tasks (`visited` and `buffer_scored` on `arm_sparse`), then runs `uniform` and
+   `visited` on `pendulum_sparse` and `uniform` on `maze_trap` for one round. That round is sized
+   to cost half of what calibration left, with Round 1 clamped to [100,000, 1,000,000] steps
+   (`SWEEP_SMOKE_MIN_R0_STEPS`, `SWEEP_SMOKE_R0_MAX_STEPS`). It also prints a rough
+   `full-ladder projection` of what a full $100 sweep would run.
 
    ```bash
    uv run sweep-launch --cap 5 --smoke
    ```
 
-3. **Learnability pilot (costs money, not run for this README).** A full sweep does not start
-   without a current gate file (spec 9.2; `sweep-run` exits 8). The pilot writes it to
-   `/workspace/pilot-learnability/learnability.json` on its network volume:
+3. **Learnability pilot.** A full sweep refuses to start (`sweep-run` exits 8) without a current
+   gate file, which this pilot writes to `/workspace/pilot-learnability/learnability.json` on its
+   volume. A sparse task passes the gate when some pilot run's success rises by at least 0.02
+   above its start; the gate also records the environment count and learning rate each kind of
+   task runs at.
 
    ```bash
    uv run sweep-launch --pilot pilots/learnability.toml --dry-run
    uv run sweep-launch --pilot pilots/learnability.toml --cap <USD>
    ```
 
-   The other specs in `pilots/` are the investigations of the spec's section 10; each runs
-   the same way.
+   The other specs in `pilots/` are the investigations in section 10 of
+   `docs/superpowers/specs/2026-11-28-sweep-audit-fixes-design.md`; each runs the same way.
 
-4. **Full sweep (costs money, not run for this README),** on the pilot's volume, so that
-   `sweep-run` finds the gate file at its default `SWEEP_LEARNABILITY_FILE`. It checks the
-   gate before calibrating and refuses one that is stale (another `pilots/learnability.toml`,
-   or settings this sweep cannot run), refuses a gate measured at another commit than the
-   one this sweep runs (`REPO_REF`; launched with `--volume-id`, the pod checks out the commit
-   recorded for that volume, the pilot's), runs each family at the gate's env count and
-   learning rate, refuses a gate whose budget exceeds the rung-1 budget (set `--r0-steps` so
-   that 3 x r0 reaches it), and leaves out each task that failed.
+4. **Full sweep,** on the pilot's volume, so `sweep-run` finds the gate file:
 
    ```bash
    uv run sweep-launch --volume-id <the pilot's volume id> --r0-steps 8071729
    ```
+
+   `--r0-steps` fixes Round 1's steps per run. 8,071,729 is the size the first sweep computed,
+   reused so that Round 2 (3 × that) covers the gate's `budget_steps`, which the sweep requires.
 
 The launcher prints the pod id, the hourly cost, `max_hours`, the W&B project, the resume command
 and the volume delete command.
 
 ### Pilots and the learnability gate
 
-A pilot is a fixed list of jobs with no selection: groups x arms x variants x seeds, all at the
+A pilot is a fixed list of jobs with no selection: tasks × arms × variants × seeds, all at the
 spec's `budget_steps`. `sweep-launch --pilot PATH` sets `SWEEP_PILOT=PATH` on the pod, and
-`sweep-run` runs the pilot through the same calibration, worker pool, budget guard and ledger
-as a sweep. Run it with `--dry-run` first. Pilot seeds must lie in [10000, 11000), apart from
-every sweep seed. The pilot writes `pilot_report.json` to its state dir and, for a spec with
-`gate = true` whose every job finished, `learnability.json`: the gate file. An unfinished gate
-pilot writes no gate file; launch it again on the same volume to resume it.
+`sweep-run` runs it through the same calibration, worker pool, budget guard and ledger as a sweep.
+Pilot seeds must lie in [10000, 11000), apart from every sweep seed. A pilot writes
+`pilot_report.json` to its state dir and, for a spec with `gate = true` whose every job finished,
+`learnability.json`, the gate file. An unfinished gate pilot writes no gate file; launch it again
+on the same volume to resume it.
 
-A full sweep (not smoke, not a pilot) checks the gate file before it calibrates, and exits 8
-when the file is missing or unreadable, when its spec name, `spec_sha256` or `budget_steps`
-differ from the spec at `SWEEP_LEARNABILITY_SPEC` as it is now, when its settings cannot run on
-this sweep, when no sparse task passed or one has no verdict, or when its `budget_steps` is
-above the sweep's rung-1 budget. The sweep runs each admitted family at the gate's `num_envs`
-and learning rate, leaves out each task that failed (with a log line), and expands a task
-variant only if its group passed. On resume, a gate other than the one the sweep started with
-also exits 8.
+A full sweep (not smoke, not a pilot) checks the gate file before it calibrates, and exits 8 when:
 
-Settings `sweep-run` reads for this:
+- the file is missing or unreadable;
+- its spec name, `spec_sha256` or `budget_steps` differ from the spec at
+  `SWEEP_LEARNABILITY_SPEC` as it is now;
+- its settings cannot run on this sweep, or it was measured at another commit;
+- no sparse task passed, or one has no verdict;
+- its `budget_steps` is above the sweep's Round 2 budget;
+- on resume, it is not the gate the sweep started with.
+
+The sweep then runs each admitted kind of task at the gate's `num_envs` and learning rate, leaves
+out each task that failed (with a log line), and adds a task's variants only if it passed.
 
 | Variable | Meaning |
 |---|---|
 | `SWEEP_PILOT` | Pilot spec to run instead of a sweep (set by `--pilot`). Not with `SWEEP_SMOKE=1`. |
-| `SWEEP_LEARNABILITY_FILE` | Gate file of a full sweep. Default `/workspace/pilot-learnability/learnability.json`, where `--pilot pilots/learnability.toml` writes it. |
+| `SWEEP_LEARNABILITY_FILE` | Gate file of a full sweep. Default `/workspace/pilot-learnability/learnability.json`. |
 | `SWEEP_LEARNABILITY_SPEC` | Spec the gate file must come from. Default `pilots/learnability.toml`, relative to the checkout. |
-| `SWEEP_GATE_ANY_COMMIT` | `1` accepts a gate file whose commit, or this sweep's, is unknown: a pilot or sweep run off the pod, without `REPO_REF` (possibly on a dirty tree). Default `0`: such a gate exits 8. A gate measured at another known commit always exits 8. |
-| `SWEEP_TIE_SEED` | Seed of the scheduler's random tie draws, an integer in [0, 2**64). Unset: drawn at first start. Saved in `scheduler.json` and `sweep_meta.json`; on resume a different value exits 2. The launcher does not pass it. |
+| `SWEEP_GATE_ANY_COMMIT` | `1` accepts a gate whose commit, or this sweep's, is unknown (a run off the pod, without `REPO_REF`). Default `0`. A gate measured at another known commit always exits 8. |
+| `SWEEP_TIE_SEED` | Seed of the scheduler's random tie draws, an integer in [0, 2**64). Unset: drawn at first start and saved; on resume a different value exits 2. The launcher does not pass it. |
 
 ### Flags
 
 | Flag | Meaning |
 |---|---|
-| `--gpu ID` | RunPod GPU type id. Default `NVIDIA GeForce RTX 4090`. Tried first; if it has no stock the launcher tries fallbacks (`NVIDIA RTX A5000`, `NVIDIA A40`, `NVIDIA L4`, `NVIDIA RTX A6000`, `NVIDIA L40S`, `NVIDIA RTX 6000 Ada Generation`, `NVIDIA A100-SXM4-80GB`) by ascending live price. A GPU named with `--gpu` ignores `--max-usd-per-h`. |
-| `--max-usd-per-h X` | Price ceiling for automatic picks (the default GPU and the fallbacks). Default 1.20. If nothing at or under it has stock, the launcher exits 2 and lists the in-stock GPUs above it with the command that picks each. |
-| `--cap X` | Account-wide cap in USD, at most 200 (default 100). Exit 3 if the pod's own cap (`SWEEP_CAP_USD`, see Cost model) would pass 100. |
-| `--volume-id ID` | Reuse this network volume (and its data center) to resume a sweep. |
-| `--ref REF` | Branch, tag or SHA the pod checks out, resolved to a commit the remote serves. Default: the SHA recorded for `--volume-id`, else `git rev-parse HEAD`. A resume with a different SHA prints a warning: `sweep-run` records the commit (`REPO_REF`) in `sweep_meta.json` on first start and refuses to resume that state dir on another commit (exit 4). |
-| `--repo-url URL` | Repo the pod clones. Default: `git remote get-url origin`. |
+| `--gpu ID` | RunPod GPU type id. Default `NVIDIA GeForce RTX 4090`. If it has no stock, the launcher tries `NVIDIA RTX A5000`, `NVIDIA A40`, `NVIDIA L4`, `NVIDIA RTX A6000`, `NVIDIA L40S`, `NVIDIA RTX 6000 Ada Generation` and `NVIDIA A100-SXM4-80GB`, cheapest live price first. A GPU named with `--gpu` ignores `--max-usd-per-h`. |
+| `--max-usd-per-h X` | Price ceiling for automatic picks. Default 1.20. If nothing at or under it has stock, the launcher exits 2 and lists the in-stock GPUs above it. |
+| `--cap X` | Account-wide cap in USD, at most 200 (default 100); above 100 it tops up an account that already spent most of $100. Exit 3 if the pod's own cap (`SWEEP_CAP_USD`) would pass 100. |
+| `--volume-id ID` | Reuse this network volume (and its data center), to resume or to run on a pilot's volume. |
+| `--ref REF` | Branch, tag or SHA the pod checks out. Default: the SHA recorded for `--volume-id`, else `HEAD`. `sweep-run` refuses to resume a state dir on another commit (exit 4). |
+| `--repo-url URL` | Repo the pod clones (https only). Default: `git remote get-url origin`. |
 | `--dry-run` | Print the request bodies, create nothing. |
-| `--smoke` | Short GPU smoke run (`SWEEP_SMOKE=1`). Uses state dir `/workspace/sweep-smoke`. |
-| `--pilot PATH` | Run the pilot spec at `PATH` (repo-relative, e.g. `pilots/learnability.toml`, committed in the commit the pod checks out, byte for byte the same on disk) instead of the sweep: `SWEEP_PILOT=PATH`, state dir `/workspace/pilot-<spec name>`. Checked before any RunPod request (exit 2 if bad). Not with `--smoke`. |
-| `--r0-steps N` | Rung-0 env steps per run (`SWEEP_R0_STEPS`, a positive integer), in place of the in-pod sizing; rung 1 runs 3 N. |
+| `--smoke` | Short GPU smoke run (`SWEEP_SMOKE=1`), state dir `/workspace/sweep-smoke`. |
+| `--pilot PATH` | Run the pilot spec at `PATH` (repo-relative, committed, and unchanged on disk) instead of the sweep; state dir `/workspace/pilot-<spec name>`. Not with `--smoke`. |
+| `--r0-steps N` | Round 1's environment steps per run (`SWEEP_R0_STEPS`), in place of the in-pod sizing. |
 
-## Where results land
+### How a sweep is sized and stopped
 
-- **Weights & Biases.** Project `reset-curriculum-sweep` (your entity), group = sweep id. Per-run
-  metrics, plus a sweep-level run with live metrics (spend, projected spend, jobs running and
-  done, arms by status, current rung per group) and, at the end, the arm table and ranking.
-- **Network volume**, mounted at `/workspace`:
-  - `/workspace/sweep/` for a full sweep, `/workspace/sweep-smoke/` for a smoke run
-  - `report.md` and `report.json`: each group with its state (`complete`, `partial` or
-    `halted`) and a table of every arm on its highest rung (status, stop reason, IQM and CI
-    on all its ok seeds, ok seeds of planned), its duplicate classes, the stops per group,
-    method and reason, the arms stopped earlier, and the arm table. Only complete groups are
-    ranked, on their final round, and only they count in the overall score; until every group
-    is complete the report says "provisional: n of m groups complete". A complete group
-    whose `uniform` lacks a final seed is listed, not ranked. A smoke run's groups are listed,
-    not ranked. If the saved state contradicts its decision log, the report is still written
-    with an `error` at the top, and `sweep-run` / `sweep-report` exit 7. `sweep-results
-    analyse` cross-checks this report (format 2) against its own leaderboards and exits 1
-    when they disagree, cannot be compared or share no arm.
-    To rebuild both from the saved state (no W&B, while no `sweep-run` uses the dir):
-    `uv run sweep-report --state-dir /workspace/sweep`
-  - `sweep_metrics.jsonl`: a local copy of every live sweep metric (also holds `sink_errors`
-    if W&B logging failed)
-  - `bootstrap.log`, scheduler state, calibration record, and the pod's spend ledger
-- **Local ledger** on the machine running `sweep-launch`: `~/.resetsweep/ledger.json`.
+- **Sizing.** Round sizes come from calibration measurements on the pod and the remaining
+  budget: the whole expected plan (Round 1, the promoted arms and their variants, on 2, 3 and 5
+  seeds) is sized to cost 90% of what calibration leaves. If Round 1 would fall below
+  `SWEEP_MIN_R0_STEPS` (default 2,000,000 steps), the sweep refuses to start (exit 5).
+- **Dropping and halting.** From Round 2, an arm clearly behind the leader on AUC on at least 2
+  shared seeds is dropped. A task halts when too many of its arms fail on the same seed, or when
+  every plain PPO run of a round fails (crashes or produces non-finite values).
+- **Report.** `sweep-run` writes `report.md` and `report.json`: each task with its state
+  (`complete`, `partial` or `halted`), every arm on its last round with its AUC, and a ranking of
+  complete tasks by IQM AUC (the mean of the middle half of runs) with bootstrap intervals. This
+  ranking counts steps, not seconds; the time question is answered by `sweep-results`.
+  `uv run sweep-report --state-dir /workspace/sweep` rebuilds it from the saved state.
 
-## Cost model and safety bounds
+### Where a sweep's data lands
 
-Cost is pod time x the pod's hourly price, plus storage for a 20 GB STANDARD network volume at
-$0.07 per GB-month (from docs.runpod.io/storage/network-volumes, read 2026-11-24), about
-$0.0019/h or $1.40/month. The 2026-11-25 dry run quoted the default RTX 4090 at $0.89/h.
+- **Weights & Biases.** Project `reset-curriculum-sweep`, group = sweep id: per-run metrics, plus a
+  sweep-level run with live spend, progress and, at the end, the arm table and ranking.
+- **The network volume**, mounted at `/workspace`: `/workspace/sweep/` (or `sweep-smoke/`, or
+  `pilot-<name>/`) holds the report, `sweep_metrics.jsonl` (a local copy of every live metric),
+  `bootstrap.log`, the scheduler state, the calibration record and the pod's spend ledger.
+- **The local ledger** on the machine running `sweep-launch`: `~/.resetsweep/ledger.json`.
 
-Each of these limits is enforced in code:
+### Cost model and safety bounds
+
+Cost is pod time × the pod's hourly price, plus a 20 GB STANDARD network volume at $0.07 per
+GB-month (docs.runpod.io/storage/network-volumes, read 2026-11-24): about $0.0019 per hour, or
+$1.40 per month. Each limit below is enforced in code:
 
 - **Launcher budget check.** Before creating anything, the launcher settles its ledger from the
-  RunPod billing API (every earlier launch's pod and volume spend), never below a floor of
-  price x min(hours since the launch, its `max_hours`) plus volume storage while billing lags or
-  reads 0 for a deleted pod. It exits 3 unless
-  `cap - spent` is more than the margin ($5, or $0.50 with `--smoke`) and the account balance is at least `cap - spent`.
-- **One pod at a time.** It exits 2 (dry run included) while any pod in its ledger still exists
-  (any state except 404 or TERMINATED, so a stopped pod counts: it still bills its disk), and
-  refuses while an earlier pod create is unresolved.
-- **Price ceiling.** Automatic GPU picks cost at most `--max-usd-per-h` (default 1.20).
-- **`SWEEP_MAX_HOURS` wall clock.** `max_hours = (remaining - margin) / (gpu USD/h + volume USD/h)`.
-  The bootstrap counts it from the pod's first start (kept on the volume, so a restart does not
-  reset it) and runs `uv sync`, the GPU tests and `sweep-run` under one deadline of
-  `SWEEP_MAX_HOURS` minus a 10-minute reserve. Not covered by this bound: time before the
-  bootstrap starts (image pull, clone) and volume storage while no pod runs.
-- **In-pod ledger.** `sweep-run` tracks spend as wall clock x price in a ledger that survives pod
-  restarts. It stops starting jobs that would pass `cap - margin`, and at `cap - margin` it kills
-  running jobs and writes the report. Killed jobs are kept as in flight, so a resumed sweep reruns
-  them. Calibration has its own $10 cap. It also stops 300 s before the bootstrap's deadline
-  (`SWEEP_DEADLINE_EPOCH`), killing running jobs and writing the report.
-- **Hang guard.** Each worker touches a heartbeat file on every metrics log. A job is killed
-  only if that file has not moved for `SWEEP_HANG_S` (default 900 s) or it runs past 4x its
-  estimate (a calibration probe's measured slowdown, or 3x uniform's time for an unprobed
-  method), so slow arms are not dropped for being slow.
-- **Self-delete trap.** The pod's command installs an EXIT trap that deletes the pod before it
-  clones the repo, and the bootstrap installs its own. On any exit (success, failure, SIGTERM) the
-  pod deletes itself through the RunPod API with retries, using `SWEEP_RUNPOD_API_KEY`, then
-  RunPod's injected key, then `runpodctl`. A `DONE-<pod id>` marker on the volume stops a
-  restarted container from redoing paid work.
-- **Resume allowance.** When resuming on a volume, the pod cap is reduced by $2 per earlier launch
-  on that volume (`SETUP_ALLOWANCE_USD`), an estimate for setup time that has not been measured
-  on a GPU yet.
+  RunPod billing API, never below price × hours run while billing lags. It exits 3 unless
+  `cap − spent` is more than the margin ($5, or $0.50 with `--smoke`) and the account balance is
+  at least `cap − spent`.
+- **One pod at a time.** It exits 2 while any pod in its ledger still exists (a stopped pod still
+  bills its disk), and while an earlier pod create is unresolved.
+- **Wall clock.** `max_hours = (remaining − margin) / (GPU $/h + volume $/h)`. The bootstrap
+  counts it from the pod's first start (kept on the volume) and runs `uv sync`, the GPU tests and
+  `sweep-run` under one deadline, 10 minutes short of it. Not covered: time before the bootstrap
+  starts, and volume storage while no pod runs.
+- **In-pod ledger.** `sweep-run` tracks spend as wall clock × price. It stops starting jobs that
+  would pass `cap − margin`, and at `cap − margin` it kills running jobs and writes the report;
+  killed jobs rerun on resume. Calibration has its own $10 cap. It also stops 300 s before the
+  bootstrap's deadline.
+- **Hang guard.** A job is killed only if its heartbeat file has not moved for `SWEEP_HANG_S`
+  (default 900 s) or it runs past the larger of 900 s and 4× its estimated time, so slow arms are not dropped for being
+  slow.
+- **Self-delete.** On any exit (success, failure, SIGTERM) the pod deletes itself through the
+  RunPod API, with retries. A `DONE-<pod id>` marker on the volume stops a restarted container
+  from redoing paid work.
+- **Resume allowance.** On a reused volume, the pod cap is cut by $2 per earlier launch on it
+  (`SETUP_ALLOWANCE_USD`), an estimate of setup time, not a measurement.
 
-## Resume
+### Resume
 
-The pod deletes itself when it exits, so a stopped sweep is resumed on a new pod that mounts the
-same volume. The volume id is printed at launch.
+The pod deletes itself when it exits, so a stopped sweep resumes on a new pod that mounts the same
+volume. Use the resume command the launcher printed, which repeats the first launch's mode
+(`--smoke` or `--pilot PATH`):
 
 ```bash
-uv run sweep-launch --volume-id <volume id>             # add --smoke if the first launch had it
+uv run sweep-launch --volume-id <volume id>
 ```
 
 `sweep-run` finds the saved scheduler state and continues; calibration is not repeated and the
 arm plan does not change.
 
-## Delete the network volume
+### Delete the network volume
 
-The volume is kept after the pod ends and bills about $1.40/month until deleted. The launcher
-prints the exact command at launch. With `RUNPOD_API_KEY` set in your shell:
+The volume outlives the pod and bills about $1.40 per month until deleted. The launcher prints the
+exact command. With `RUNPOD_API_KEY` set in your shell:
 
 ```bash
 curl -fsS -X DELETE -H "Authorization: Bearer $RUNPOD_API_KEY" \
   https://api.runpod.io/v2/network-volumes/<volume id>
 ```
 
-RunPod refuses (409) a delete within five minutes of the volume's creation. A volume left behind by a failed launch is reported by the
-launcher as orphaned, with the same command.
+RunPod refuses (409) a delete within five minutes of the volume's creation. The launcher reports a
+volume left behind by a failed launch as orphaned, with the same command.
 
-## Exit codes
+### Exit codes
 
 `sweep-launch`:
 
 | Code | Meaning |
 |---|---|
 | 0 | Launched, or dry run done |
-| 1 | Bad config (missing `.env` or key, corrupt ledger, git default unreadable), volume problem, or RunPod API error |
-| 2 | No pod could be created, no data center fits, an earlier pod still exists, a usage error, a non-https repo URL, or a commit the remote does not serve ("push your branch first") |
-| 3 | Refused by the budget check |
+| 1 | Bad config (missing `.env` or key, corrupt ledger, unreadable git default), a volume problem, a RunPod API error, or the ledger could not be saved after a pod create failed |
+| 2 | Usage error, bad `--pilot`, `--gpu` not in RunPod's catalog, nothing in stock under the price ceiling, no data center fits, an earlier pod still exists, a non-https repo URL, or a commit the remote does not serve |
+| 3 | Refused by the budget check, or the pod could not be repriced (it is then deleted) |
 
-`sweep-run` (on the pod): 0 finished (also when it stopped at the budget or 300 s before the
-bootstrap's deadline, `SWEEP_DEADLINE_EPOCH`, having written the report); 128 + signal number
-after SIGTERM/SIGINT (workers killed, state saved, report written); 2 bad settings (a bad
-`SWEEP_PILOT` spec, or a `SWEEP_TIE_SEED` other than the saved one, included); 3 budget already spent, or calibration
-produced no usable measurement; 4 state dir made by another mode or arm set or on another commit
-(`REPO_REF`, recorded in `sweep_meta.json`; skipped when unset, as in local runs), scheduler state
-without its calibration, or a resume whose settings (such as `SWEEP_EVAL_N` or `SWEEP_ROLLOUT_LEN`)
-change the saved arm ids; 5 the rung-0 budget would be below `SWEEP_MIN_R0_STEPS` (the log names
-the numbers and the knobs: fewer tasks, fewer arms, fewer seeds); 6 the device is the CPU on a
-RunPod pod (`RUNPOD_POD_ID` set); 7 the report was written with an `error` (the saved state
-contradicts its decision log); 8 the learnability gate refused the sweep (see "Pilots and the
-learnability gate"). Before the GPU tests, `scripts/pod_bootstrap.sh` runs a CUDA
-gate (`torch.cuda.is_available()` and `warp.is_cuda_available()` must both be true); if it
-fails, the bootstrap exits and the pod deletes itself. `scripts/pod_bootstrap.sh` exits 1 if it refuses
-to start, 124 if a step hit the deadline, 137 if a step ignored TERM and was killed, otherwise
-the failing step's exit code.
+`sweep-run` (on the pod):
 
-## Results
+| Code | Meaning |
+|---|---|
+| 0 | Finished, also when it stopped at the budget or before the deadline after writing the report |
+| 2 | Bad settings, including a bad `SWEEP_PILOT` spec or a changed `SWEEP_TIE_SEED` |
+| 3 | Budget already spent, or calibration produced no usable measurement |
+| 4 | State dir made by another mode, arm set or commit, or a resume whose settings change the arm ids |
+| 5 | Round 1 would be below `SWEEP_MIN_R0_STEPS` |
+| 6 | Running on the CPU on a RunPod pod |
+| 7 | The report was written with an `error` (saved state contradicts its decision log) |
+| 8 | The learnability gate refused the sweep |
+| 128 + signal | Stopped by SIGTERM or SIGINT, state saved, report written |
 
-`sweep-results` (`resetsweep.results.cli:main`) turns the sweep's W&B runs and state files into
-result tables, dashboard datasets and report tables. It keeps everything in one SQLite file,
-`results/sweep-20261126-044842.sqlite` by default (`--db`). `results/` is gitignored.
-
-```bash
-uv run sweep-results ingest --group sweep-20261126-044842   # W&B runs, then results/state/ if it exists (or --state-dir DIR)
-uv run sweep-results analyse        # result tables; exits 1 if the sweep's report.json disagrees
-uv run sweep-results dashboard      # dataset files and store_batch.json in results/datasets/ (--out)
-uv run sweep-results report-tables --report docs/results/<file>.md   # fill the table markers
-```
-
-`ingest` reads `WANDB_API_KEY` from `.env` (`--env-file`); the value is never printed or logged.
-It reads the project `objones25/reset-curriculum-sweep` at `https://api.forge.coreweave.com`
-(`--project`, `--base-url`) and the group named by `--group`, which has no default. A database
-holds one group: `ingest` refuses a `--db` that already holds another group (give a new sweep
-its own file, `--db results/<group>.sqlite`). It leaves out runs created in the last 30 minutes
-(`--settle-minutes N`, 0 for none): the W&B server answers HTTP 500 for runs that new, and a
-rerun picks them up, fetching history only for runs it does not yet hold as finished. A page of the run listing
-that fails with a transient error is retried where it failed, after a backoff, not from the
-first page. Without state files the
-arm and run statuses are inferred from W&B and every table says so; copy the sweep's
-`results.jsonl`, `scheduler.json`, `sweep_meta.json` and `report.json` to `results/state/` and
-rerun `ingest` and `analyse` to make them authoritative. `dashboard` leaves the upload addresses
-in `store_batch.json` as `/_blob/<upload:ID>` placeholders to be replaced when the files are
-uploaded. A report marks each table with `<!-- table:NAME -->` ... `<!-- /table -->`; NAME is one
-of `headline`, `overall`, `controls`, `p_task`, `dense`, `pruning`, `cost`, `funnel`.
-A verdict in a table is a finding only where its Claim column says yes, which needs the final
-round, authoritative statuses and a finished sweep (no sweep-level W&B run still running and at
-least one finished). `report-tables` exits 1 when the report has no markers or a malformed one,
-and the read commands exit 1 when the database does not exist yet.
-
-`analyse` rewrites every `res_*` table in one transaction and records the snapshot it used in
-`res_analysis_meta`. `dashboard` reads both summary schemas: a run's `reached` and `steps_to_first` come from its own summary (`reached_success` / `steps_to_first_success` for current runs, the stored first-sweep columns otherwise). `dashboard` and `report-tables` exit 1 when that table is missing, when it
-does not match the current snapshot (rerun `analyse` after every `ingest`), or when the analysis
-disagrees with the sweep's `report.json`. `analyse` exits 1 when state files are present but the
-last `ingest` did not apply them. `ingest` exits 1 with one line when W&B stays unreachable.
-A database written before schema version 3 is refused: delete it and ingest again.
-
-`ingest` keeps every run's whole W&B history, every key of every row as received (`_runtime` and
-`_timestamp` too), in the table `run_history`, one zlib-compressed row per run;
-`store.read_history`, `read_history_rows` and `iter_histories` read it back. The `dashboard`
-series datasets are built from it on a 25-point grid of the step budget: `train_curves_ic`,
-`_method`, `_ppo` and `_budget` (per arm and round, the IQM over the ok seeds) and
-`run_curves_eval`, `_ic`, `_method`, `_ppo`, `_budget`, `_cost` and `_other` (per final-round
-run). A key's file is decided by its name, so the set of files is fixed and no key is left out
-for size; a file over the 15 MB a dataset may hold is an export error. Their rows carry only the
-join keys (`arm` and `round` into `arm_rounds`, `wandb_id` into `runs`), where the step budget
-of the grid is.
-
-The export also derives, without changing any analysis table: on `runs` and `arm_rounds` the
-first reward with the step-0 evaluation set apart (`first_reward_after_start`,
-`reward_at_start`; the first sweep's `steps_to_first_reward` counts that evaluation, while
-`train.py` now reports `steps_to_first_success`, which does not), whole-run
-throughput, effective pool share, turnover, fallback share, update completion, transfer gap,
-inert and KL-stopped shares, the side-model premium, wall time against `uniform` of the same
-task group and round, and `auc_equal_wall`, an approximate AUC over equal wall-clock time
-(constant cost per step; `results/wallclock.py` also has the exact variant, which reads
-`_runtime` from the stored histories and is not exported yet). `pruning_audit` gains `r0_*`
-columns saying whether Round 1's tie-breakers could tell tied arms apart. Each dataset's meta
-entry "Columns the export adds" defines them.
+`scripts/pod_bootstrap.sh` first checks that CUDA works for both PyTorch and Warp; if not, it
+exits and the pod deletes itself. It exits 1 if it refuses to start, 124 if a step hit the
+deadline, 137 if a step ignored TERM and was killed, otherwise the failing step's exit code.
 
 ## Known limits
 
-- With 3 seeds, the IQM (25% trimmed mean) drops no runs, so it equals the mean. At 5 seeds it
-  keeps 3 (`src/resetsweep/sweep/stats.py`).
-- The calibration measurements (steps/s per task family, the `num_envs` and worker grid, the
-  per-launch setup allowance, pre-bootstrap pod time) have not been taken on a GPU yet. Rung
-  sizes are therefore unknown until a GPU run reports them.
-- GPU-only checks still open: the CUDA one-substep graph with per-substep callback, torch/warp
-  stream ordering, CUDA generators, CPU contact checks inside arm `visited` methods, and
-  host syncs in `buffer_scored`. They are covered only by `pytest -m gpu` (tests/test_gpu.py:
-  G2 a GPU smoke of every method x score pair on pendulum and arm and every method on the two
-  maze tasks, G3 CPU vs CUDA dynamics, G4 the worker pool on CUDA; plus G1 CUDA start states
-  and G5 the CUDA gate) and the smoke run. None has run on a GPU yet.
-- GPU batched MuJoCo is not reproducible run to run, so conclusions come from seeds, not single
+- **At most five runs per arm** in the final round, and no formal statistical tests. With 3 runs, the IQM
+  keeps all 3, so it equals the mean; with 5 it keeps the middle 3 (`src/resetsweep/sweep/stats.py`).
+- **GPU simulation is not reproducible run to run**, so conclusions come from seeds, not single
   runs.
-- The paid launches (`--smoke` and the full sweep) were not run while writing this README.
+- **Timing noise.** Runs shared one GPU, four at a time; see "What we found".
+- **Statuses are inferred** for the valid sweep, because its state files are not in this
+  checkout (see "State files").
+- **PPO's settings were tuned for plain PPO** and used unchanged by every curriculum; claw ran
+  on fallback settings.
