@@ -5,7 +5,12 @@ from pathlib import Path
 import pytest
 from runpod_fakes import FAKE_RUNPOD_KEY, FAKE_WANDB_KEY, env_line
 
-from resetsweep.launch.env_file import MissingSecret, Secrets, load_secrets
+from resetsweep.launch.env_file import (
+    MissingSecret,
+    Secrets,
+    load_secret,
+    load_secrets,
+)
 
 
 def test_load_secrets_reads_both_keys(env_file: Path) -> None:
@@ -71,3 +76,11 @@ def test_secrets_repr_hides_values() -> None:
     assert repr(secrets) == "Secrets(***)"
     assert str(secrets) == "Secrets(***)"
     assert FAKE_RUNPOD_KEY not in f"{[secrets]}"
+
+
+def test_load_secret_reads_one_key_without_needing_the_other(tmp_path: Path) -> None:
+    path = tmp_path / ".env"
+    path.write_text("WANDB_API_KEY=wb-only\n", encoding="utf-8")
+    assert load_secret(path, "WANDB_API_KEY") == "wb-only"
+    with pytest.raises(MissingSecret, match="RUNPOD_API_KEY"):
+        load_secret(path, "RUNPOD_API_KEY")

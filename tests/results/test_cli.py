@@ -18,7 +18,7 @@ from fixtures.payloads import (
     tuning_payload,
 )
 
-from resetsweep.launch.env_file import Secrets
+from resetsweep.launch import env_file
 from resetsweep.results import cli
 from resetsweep.results.dashboard.datasets import DATASET_IDS
 from resetsweep.results.report_tables import REPORT_TABLES
@@ -76,7 +76,11 @@ def fakes(
         clients.append(client)
         return client
 
-    monkeypatch.setattr(cli, "load_secrets", lambda path: Secrets("r", SENTINEL))
+    def wandb_key_only(path: Path, name: str) -> str:
+        assert name == "WANDB_API_KEY"  # ingest asks for no other secret
+        return SENTINEL
+
+    monkeypatch.setattr(cli, "load_secret", wandb_key_only)
     monkeypatch.setattr(cli, "_make_client", make_client)
     monkeypatch.chdir(tmp_path)  # no results/state here
     return made
@@ -165,10 +169,10 @@ def test_cli_missing_env_file_exits_1_naming_the_file(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def boom(path: Path) -> Secrets:
+    def boom(path: Path, name: str) -> str:
         raise FileNotFoundError(f"no .env file at {path}")
 
-    monkeypatch.setattr(cli, "load_secrets", boom)
+    monkeypatch.setattr(cli, "load_secret", boom)
     assert (
         cli.main(["ingest", "--group", GROUP, "--db", str(tmp_path / "s.sqlite")]) == 1
     )
@@ -683,3 +687,33 @@ def test_requests_is_a_declared_pinned_dependency() -> None:
         d for d in project["project"]["dependencies"] if d.startswith("requests")
     ]
     assert declared == [f"requests=={version('requests')}"]
+
+
+def test_ingest_needs_only_the_wandb_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fakes: list[tuple[str, str]]
+) -> None:
+    # Reading results needs no RunPod key; only the launcher does.
+    monkeypatch.setattr(cli, "load_secret", env_file.load_secret)  # the real reader
+    env = tmp_path / ".env"
+    env.write_text(f"WANDB_API_KEY={SENTINEL}\n", encoding="utf-8")
+    argv = ["ingest", "--group", GROUP, "--db", str(tmp_path / "s.sqlite")]
+    assert cli.main([*argv, "--env-file", str(env)]) == 0
+    assert fakes == [(SENTINEL, "https://api.forge.coreweave.com")]
+
+
+def test_ingest_writes_to_the_groups_own_database_by_default(tmp_path: Path) -> None:
+    # One database per sweep: results/<group>.sqlite (the fixture runs in tmp_path).
+    assert cli.main(["ingest", "--group", GROUP]) == 0
+    assert (tmp_path / "results" / f"{GROUP}.sqlite").is_file()
+
+
+@pytest.mark.parametrize("command", ["analyse", "dashboard", "site", "report-tables"])
+def test_read_commands_require_the_database_to_be_named(
+    command: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A default database once pointed at the invalid first sweep and was read without a word.
+    argv = [command, *(["--report", "r.md"] if command == "report-tables" else [])]
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 2
+    assert "--db" in capsys.readouterr().err

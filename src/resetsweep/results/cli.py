@@ -1,10 +1,11 @@
 """`sweep-results`: W&B sweep -> SQLite -> analysis -> dashboard datasets -> report tables.
 
 Subcommands: `ingest` (W&B runs, then the sweep's state files when there are any), `analyse`,
-`dashboard` (dataset files and the store batch) and `report-tables`. The diagnostics go to the
+`dashboard` (dataset files and the store batch), `site` (the static website) and
+`report-tables`. Every command names its database; `ingest` defaults to `results/<group>.sqlite`. The diagnostics go to the
 log; what a command was asked to show (a dataset listing, a mismatch, the duplicate-training
 count) goes to stdout. The W&B
-key is read by `load_secrets` and handed only to the client.
+key, the only secret read, is read by `load_secret` and handed only to the client.
 """
 
 import argparse
@@ -17,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
-from resetsweep.launch.env_file import MissingSecret, load_secrets
+from resetsweep.launch.env_file import MissingSecret, load_secret
 from resetsweep.results.analysis import DUPLICATE, FINGERPRINT_UNKNOWN
 from resetsweep.results.dashboard.datasets import export_datasets, store_batch
 from resetsweep.results.dashboard.site import write_site
@@ -48,7 +49,6 @@ _log = logging.getLogger(__name__)
 
 # The first sweep's database. `ingest` takes no default group: one would re-read the first
 # sweep without a word when a new one was meant (final review).
-DB_DEFAULT: Final = Path("results") / "sweep-20261126-044842.sqlite"
 STATE_DIR_DEFAULT: Final = Path("results/state")
 DATASETS_DIR_DEFAULT: Final = Path("results/datasets")
 PROJECT_DEFAULT: Final = "objones25/reset-curriculum-sweep"
@@ -96,11 +96,12 @@ def _parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     def add_db(s: argparse.ArgumentParser) -> None:
+        # Required: a default database once pointed at the invalid first sweep.
         s.add_argument(
             "--db",
             type=Path,
-            default=DB_DEFAULT,
-            help=f"SQLite file (default {DB_DEFAULT})",
+            required=True,
+            help="the sweep's SQLite file, results/<group>.sqlite",
         )
 
     def add_state_dir(s: argparse.ArgumentParser) -> None:
@@ -113,7 +114,12 @@ def _parser() -> argparse.ArgumentParser:
         )
 
     ing = sub.add_parser("ingest", help="read the W&B runs, then apply the state files")
-    add_db(ing)
+    ing.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="SQLite file (default results/<group>.sqlite: one database per sweep)",
+    )
     add_state_dir(ing)
     ing.add_argument(
         "--group",
@@ -216,10 +222,12 @@ def _refuse_other_group(db: Path, group: str) -> None:
 
 
 def _ingest(args: argparse.Namespace) -> int:
+    if args.db is None:
+        args.db = Path("results") / f"{args.group}.sqlite"
     _refuse_other_group(args.db, args.group)  # before W&B is asked anything
     state_dir = _state_dir(args.state_dir, args.group)  # likewise
-    secrets = load_secrets(args.env_file)
-    client = _make_client(secrets.wandb_api_key, args.base_url)
+    wandb_api_key = load_secret(args.env_file, "WANDB_API_KEY")
+    client = _make_client(wandb_api_key, args.base_url)
     args.db.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(args.db)) as conn:
         try:
@@ -234,7 +242,7 @@ def _ingest(args: argparse.Namespace) -> int:
         except TRANSIENT_ERRORS as e:
             # After the retries. One line, and the key scrubbed here too: the client scrubs
             # what it raises, but this is the last place the key is known.
-            text = " ".join(str(e).replace(secrets.wandb_api_key, "***").split())
+            text = " ".join(str(e).replace(wandb_api_key, "***").split())
             raise WandbUnreachable(
                 f"W&B could not be reached ({type(e).__name__}: {text}); "
                 "nothing after the failed request was read, run the ingest again"
