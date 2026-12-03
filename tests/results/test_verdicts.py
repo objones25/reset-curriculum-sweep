@@ -253,3 +253,40 @@ def test_list_items_may_wrap_onto_continuation_lines(tmp_path) -> None:
         "<p>Intro line.</p>"
         "<ul><li>first item that wraps onto a second line</li><li>second item</li></ul>"
     )
+
+
+SHARE_TOML = """
+[summary.m]
+text = "genetic: {{methodshare:genetic:contenders}} of {{methodshare:genetic:finalists}}"
+"""
+
+
+def test_methodshare_counts_a_methods_final_arms_and_its_contenders(tmp_path) -> None:
+    path = tmp_path / "v.toml"
+    path.write_text(SHARE_TOML, encoding="utf-8")
+    arms = [*ARMS, _arm("maze", "genetic[p_task=0.2]/rnd", contender=False, rank=None)]
+    (row,) = render_verdicts(load_verdicts(path), arms, PAIRS, group=GROUP)
+    assert _html(row["blocks"]) == "<p>genetic: 1 of 2</p>"
+
+
+BRACE_TOML = """
+[summary.b]
+text = "x {{arm:maze/walk[p_task=0.5]/inverted[inner=rnd,inner_kw={}]:n_trained}}"
+checks = ['{{arm:maze/walk[p_task=0.5]/inverted[inner=rnd,inner_kw={}]:confidence}} == "medium"']
+"""
+
+
+def test_labels_with_braces_resolve_in_text_and_checks(tmp_path) -> None:
+    path = tmp_path / "v.toml"
+    path.write_text(BRACE_TOML, encoding="utf-8")
+    arms = [
+        *ARMS,
+        _arm(
+            "maze",
+            "walk[p_task=0.5]/inverted[inner=rnd,inner_kw={}]",
+            confidence="medium",
+            n_trained=4,
+        ),
+    ]
+    (row,) = render_verdicts(load_verdicts(path), arms, PAIRS, group=GROUP)
+    assert _html(row["blocks"]) == "<p>x 4</p>"

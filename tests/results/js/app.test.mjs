@@ -498,7 +498,7 @@ test('task_times gives each final task plain PPO, its fastest contender and the 
   assert.equal(maze.ppo_trained, '0 of 5');
   assert.equal(maze.ppo_time, 'never (whole run 200 s)');
   assert.equal(maze.top_config, 'genetic[p_task=0.5]/rnd');
-  assert.equal(maze.saved, '150 s');
+  assert.equal(maze.saved, 'at least 150 s'); // plain PPO never trained: a lower bound
   assert.equal(maze.confidence, 'high');
   assert.equal(maze.contenders, '2 (1 high, 1 medium, 0 low)');
   assert.equal(claw.ppo_time, '47 s');
@@ -521,7 +521,8 @@ test('task_contenders lists plain PPO, then contenders by rank', () => {
     ['1', 'genetic[p_task=0.5]/rnd'],
     ['2', 'walk[p_task=0.5]/rnd'],
   ]);
-  assert.equal(rows[2].wins, '3–2');
+  assert.equal(rows[2].wins, '3 won, 2 lost');
+  assert.equal(rows[1].stability, '1.00');
   assert.equal(rows[1].steps, '7.3M');
   assert.equal(rows[0].time, 'never');
 });
@@ -585,6 +586,14 @@ test('dense_cost sorts the dense task arms against plain PPO', () => {
     [claw.group, claw.arms, claw.faster, claw.as_often_slower, claw.fewer, claw.never, claw.ppo_time],
     ['claw', 3, 0, 1, 2, 1, '47 s'],
   );
+});
+
+test('dense_cost puts each arm in exactly one column', () => {
+  const faster = timeArm('claw', 'ball[p_task=0.8]/rnd', { median_trained_s: 30, ppo_n_trained: 5, ppo_bar_median_s: 47 });
+  const rows = [...TIME_ARMS, faster];
+  const [claw] = calcs.dense_cost.fn(rows);
+  assert.equal(claw.faster, 1);
+  assert.equal(claw.faster + claw.as_often_slower + claw.fewer, claw.arms);
 });
 
 test('below_floor counts arms trained in all, some and none of their runs', () => {

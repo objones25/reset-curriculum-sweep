@@ -1151,27 +1151,40 @@ def test_the_leaders_table_defines_success():
 
 
 def test_the_summary_defines_an_arm_success_and_trained_before_the_table():
+    # One list of terms ahead of the results (owner, 2026-12-03: every term clearly defined).
     # glossary.toml concept.arm: task, method with its settings, and a score.
     summary = _section("summary")
-    note = re.search(
-        r'<p class="rs-note" id="arm-defined">(.*?)</p>', summary, re.DOTALL
-    )
+    note = re.search(r'<dt id="arm-defined">Arm</dt><dd>(.*?)</dd>', summary, re.DOTALL)
     assert note, "no arm definition"
     text = _text(note.group(1))
-    for words in ("one combination", "method", "score", "p_task", "seed"):
+    for words in (
+        "One combination",
+        "method",
+        "score",
+        "p_task",
+        "Plain PPO is an arm",
+    ):
         assert words in text, words
     table = summary.index('id="task-times-table"')
     for defined in ('id="arm-defined"', 'id="success-defined"', 'id="trained-defined"'):
         assert summary.index(defined) < table, defined
-    trained = _text(summary.split('id="trained-defined">', 1)[1].split("</p>", 1)[0])
+    terms = _text(summary.split('id="terms"', 1)[1].split("</details>", 1)[0])
     for words in (
+        "Plain PPO",
+        "μ",
+        "Run",
+        "Rounds",
+        "Top-ranked",
+        "Confidence",
+        "Stability",
+        "AUC",
         "0.95",
         "until the run ends",
         "whole run",
         "lower bound",
-        "same 5 seeds",
+        "seeds both ran",
     ):
-        assert words in trained, words
+        assert words in terms, words
 
 
 def test_the_round_tiles_state_this_sweeps_rules_and_how_the_cuts_went():
@@ -1217,7 +1230,7 @@ def test_the_tested_tab_says_where_tasks_methods_and_scores_come_from():
     for words in (
         "MuJoCo",
         "built for this project",
-        "Made up for this sweep",
+        "This project's own",
         "genetic",
         "Prioritized Level Replay",
         "Reverse Curriculum Generation",

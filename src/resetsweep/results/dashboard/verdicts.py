@@ -14,6 +14,8 @@ Placeholders (final round only):
 - ``{{arm:<group>/<config>:<field>}}``: any arm by its label.
 - ``{{count:<group>:contenders|high|medium|low}}``, ``{{count:<group>:by:<method>}}``.
 - ``{{arms:most}}``: the method with the most final-round arms.
+- ``{{methodshare:<method>:finalists|contenders}}``: a method's final-round arms, and how many
+  of them were contenders (over all tasks).
 - ``{{tasks:final|ppo_never|with_contender|with_high}}``: counts over the final round's tasks.
 - ``{{topmethod:<method>}}``: tasks whose rank-1 contender uses that method.
 - ``{{pairs:<method>:<inverted|random>:<score|control|equal>}}``: `score_pairs` outcomes.
@@ -40,7 +42,9 @@ from typing import Any, Final
 
 VERDICT_GROUP: Final = "sweep-20261130-130800"
 FINAL_ROUND: Final = 2
-_PLACEHOLDER: Final = re.compile(r"\{\{([^{}]+)\}\}")
+# A placeholder may hold one level of braces: arm labels carry `inner_kw={...}`.
+_REF: Final = r"(?:[^{}]|\{[^{}]*\})+"
+_PLACEHOLDER: Final = re.compile(r"\{\{(" + _REF + r")\}\}")
 _OPS: Final[Mapping[str, Callable[[Any, Any], bool]]] = {
     "==": operator.eq,
     "!=": operator.ne,
@@ -49,7 +53,9 @@ _OPS: Final[Mapping[str, Callable[[Any, Any], bool]]] = {
     ">": operator.gt,
     "<": operator.lt,
 }
-_CHECK: Final = re.compile(r"^\s*(\{\{[^{}]+\}\})\s*(==|!=|>=|<=|>|<)\s*(.+?)\s*$")
+_CHECK: Final = re.compile(
+    r"^\s*(\{\{" + _REF + r"\}\})\s*(==|!=|>=|<=|>|<)\s*(.+?)\s*$"
+)
 _QUOTED: Final = re.compile(r'^"(.*)"$')
 
 
@@ -123,6 +129,13 @@ class _Data:
                     return sum(a["confidence"] == what for a in mine)
                 if what == "by":
                     return sum(a["method"] == parts[3] for a in mine)
+            if kind == "methodshare":
+                method, what = parts[1], parts[2]
+                mine = [a for a in self.by_label.values() if a["method"] == method]
+                if what == "finalists":
+                    return len(mine)
+                if what == "contenders":
+                    return sum(bool(a.get("contender")) for a in mine)
             if kind == "arms" and parts[1] == "most":
                 counts: dict[str, int] = {}
                 for a in self.by_label.values():

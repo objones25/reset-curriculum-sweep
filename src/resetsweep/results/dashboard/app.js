@@ -1675,7 +1675,8 @@ function timeRow(a, extra) {
     steps: fmtMsteps(a.median_trained_steps),
     first_reach: fmtTime(a.median_first_reach_s),
     dipped: a.n_reached ? `${fmtInt(a.n_dipped)} of ${fmtInt(a.n_reached)}` : DASH,
-    wins: isNum(a.wins) ? `${a.wins}–${a.losses}` : DASH,
+    wins: isNum(a.wins) ? `${a.wins} won, ${a.losses} lost` : DASH,
+    stability: isNum(a.median_stability) ? fixed(a.median_stability, 2) : DASH,
     confidence: a.confidence ?? null,
     ...extra,
   };
@@ -1712,7 +1713,8 @@ dash.calc('task_times', {
         score: top?.score ?? null,
         top_trained: top ? `${fmtInt(top.n_trained)} of ${fmtInt(top.n_runs)}` : DASH,
         top_time: top ? fmtTime(top.median_trained_s) : DASH,
-        saved: top ? fmtTime(top.time_saved_s) : DASH,
+        // Against a plain PPO whose median run never trained, the saving is a lower bound.
+        saved: top ? `${isNum(ppo.median_trained_s) ? '' : 'at least '}${fmtTime(top.time_saved_s)}` : DASH,
         confidence: top?.confidence ?? null,
         contenders: cont.length ? `${cont.length} (${n('high')} high, ${n('medium')} medium, ${n('low')} low)` : 'none',
       });
@@ -1833,7 +1835,7 @@ dash.calc('dense_cost', {
       group,
       arms: others.length,
       faster: others.filter((a) => isYes(a.contender)).length,
-      as_often_slower: others.filter((a) => a.contender !== true && a.n_trained >= ppoN && a.n_trained > 0).length,
+      as_often_slower: others.filter((a) => !isYes(a.contender) && a.n_trained >= ppoN && a.n_trained > 0).length,
       fewer: others.filter((a) => a.n_trained < ppoN).length,
       never: others.filter((a) => a.n_trained === 0).length,
       ppo_trained: ppo ? `${fmtInt(ppo.n_trained)} of ${fmtInt(ppo.n_runs)}` : DASH,
@@ -1925,7 +1927,7 @@ dash.draw('verdict', (el) => {
   if (el.dataset.key === 'task') {
     const head = document.createElement('h3');
     head.className = 'rs-h3';
-    head.textContent = row.tier === 'case' ? row.title : `What we conclude about ${row.title}`;
+    head.textContent = row.tier === 'case' ? row.title : `Takeaway for ${row.title}`;
     nodes.unshift(head);
     if (row.tier === 'case') {
       const more = document.createElement('button');
