@@ -29,6 +29,7 @@ Before any number, chart or table goes on a results page:
 
 ## Data handling
 
-- One database per sweep: `results/<group>.sqlite`. `sweep-results` refuses a state dir whose
-  `sweep_id.txt` names another sweep; `results/state` holds the first (invalid) sweep.
+- One database per sweep: `results/<group>.sqlite`. `sweep-results` refuses a `--state-dir`
+  whose `sweep_id.txt` names another sweep, and skips the default `results/state` with a
+  warning when it does; `results/state` holds the first (invalid) sweep.
 - The first sweep (`sweep-20261126-044842`) is invalid; never mix it into results.
