@@ -281,15 +281,15 @@
 </details>
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="task-times-table" data-source="task_times" data-row-key="row_id"><thead><tr>
 <th data-field="group" data-fmt="group">Task</th>
-<th data-field="ppo_trained" data-fmt="text" class="rs-num">Plain PPO: runs trained</th>
-<th data-field="ppo_time" data-fmt="text">Plain PPO: median time</th>
+<th data-field="ppo_trained" data-fmt="text" class="rs-num">Plain PPO: runs that reached a trained policy</th>
+<th data-field="ppo_time" data-fmt="text">Plain PPO: median time to a trained policy</th>
 <th data-field="top_config" data-fmt="config">Top-ranked arm faster than plain PPO</th>
-<th data-field="top_trained" data-fmt="text" class="rs-num">Top arm: runs trained</th>
-<th data-field="top_time" data-fmt="text" class="rs-num">Top arm: median time</th>
-<th data-field="saved" data-fmt="text" class="rs-num">Time saved</th>
-<th data-field="confidence" data-fmt="confidence">Confidence</th>
-<th data-field="contenders" data-fmt="text" class="rs-wide">Arms faster than plain PPO</th>
-<th data-field="tier" data-fmt="tierlink">Read more</th>
+<th data-field="top_trained" data-fmt="text" class="rs-num">Top arm: runs that reached a trained policy</th>
+<th data-field="top_time" data-fmt="text" class="rs-num">Top arm: median time to a trained policy</th>
+<th data-field="saved" data-fmt="text" class="rs-num">Median time saved against plain PPO</th>
+<th data-field="confidence" data-fmt="confidence">Confidence the top arm is faster</th>
+<th data-field="contenders" data-fmt="text" class="rs-wide">Number of arms faster than plain PPO, by confidence</th>
+<th data-field="tier" data-fmt="tierlink">Details</th>
 </tr></thead><tbody data-draw="tbl-task-times"></tbody></table></div>
 <p class="rs-note">Final round. "At least" marks a saving measured against plain PPO's whole run, because its median run never trained.</p>
 
@@ -311,16 +311,16 @@
 <h3 class="rs-h3" id="contenders-title">Arms faster than plain PPO, final round</h3>
 <p class="rs-sub">Plain PPO first, then every arm faster than plain PPO, top-ranked first. When no arm was faster, the three that came closest, marked "closest".</p>
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="contenders-table" data-source="task_contenders" data-row-key="row_id"><thead><tr>
-<th data-field="place" data-fmt="text">Place</th>
+<th data-field="place" data-fmt="text">Rank</th>
 <th data-field="config" data-fmt="config">Arm</th>
-<th data-field="trained" data-fmt="text" class="rs-num">Runs trained</th>
-<th data-field="time" data-fmt="text" class="rs-num">Median time to trained</th>
-<th data-field="steps" data-fmt="text" class="rs-num">Median steps to trained</th>
-<th data-field="first_reach" data-fmt="text" class="rs-num">First reached 0.95</th>
-<th data-field="stability" data-fmt="text" class="rs-num">Stability (median)</th>
-<th data-field="dipped" data-fmt="text" class="rs-num">Fell below 0.95 again</th>
-<th data-field="wins" data-fmt="text" class="rs-num">Seeds against plain PPO</th>
-<th data-field="confidence" data-fmt="confidence">Confidence</th>
+<th data-field="trained" data-fmt="text" class="rs-num">Runs that reached a trained policy</th>
+<th data-field="time" data-fmt="text" class="rs-num">Median time to a trained policy</th>
+<th data-field="steps" data-fmt="text" class="rs-num">Median environment steps to a trained policy</th>
+<th data-field="first_reach" data-fmt="text" class="rs-num">Median time to first reach 0.95 success</th>
+<th data-field="stability" data-fmt="text" class="rs-num">Stability: share of later evaluations still at 0.95 or more (median)</th>
+<th data-field="dipped" data-fmt="text" class="rs-num">Runs that fell below 0.95 after first reaching it</th>
+<th data-field="wins" data-fmt="text" class="rs-num">Seeds where it trained before plain PPO</th>
+<th data-field="confidence" data-fmt="confidence">Confidence it is faster</th>
 </tr></thead><tbody data-draw="tbl-task-contenders"></tbody></table></div>
 <p class="rs-note">"First reached 0.95" is the median over the runs that ever reached it, whether or not they stayed there. A run that fell below 0.95 again counts as trained only if it got back above and stayed. In a median, a run that never trained counts as slower than any run that did, so an arm trained in fewer than 3 of its 5 runs has a median of "never".</p>
 
@@ -341,9 +341,9 @@
 <th data-field="rank" data-fmt="int" class="rs-num">Rank</th>
 <th data-field="config" data-fmt="config">Arm</th>
 <th data-field="iqm_k" data-fmt="auc" class="rs-num">AUC</th>
-<th data-field="raw_diff_vs_uniform" data-fmt="signed" class="rs-num">Lead over plain PPO, same seeds</th>
-<th data-field="n_iqm" data-fmt="int" class="rs-num">Runs</th>
-<th data-field="iqm_final_success" data-fmt="auc" class="rs-num">Success rate at the end</th>
+<th data-field="raw_diff_vs_uniform" data-fmt="signed" class="rs-num">AUC minus plain PPO's AUC, on the seeds both ran</th>
+<th data-field="n_iqm" data-fmt="int" class="rs-num">Runs used</th>
+<th data-field="iqm_final_success" data-fmt="auc" class="rs-num">Success at the end of training</th>
 </tr></thead><tbody data-draw="tbl-board"></tbody></table></div>
 <h3 class="rs-h3" id="curves-title">Learning curves: the top three arms by AUC and the controls</h3>
 <p class="rs-sub">Success rate on the test starts during training, against environment steps (not seconds): the interquartile mean of an arm's runs at each point. For arms with 5 runs a shaded band shows a 95% bootstrap interval around it. Curves use every finished run of an arm.</p>
@@ -360,10 +360,10 @@
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="combos-table" data-source="combo_counts" data-row-key="row_id"><thead><tr>
 <th data-field="method" data-fmt="method">Method</th>
 <th data-field="score" data-fmt="score">Score</th>
-<th data-field="tasks_final" data-fmt="int" class="rs-num">Tasks it reached the final round on</th>
-<th data-field="tasks_won" data-fmt="int" class="rs-num">Tasks it beat plain PPO on</th>
-<th data-field="tasks_high" data-fmt="int" class="rs-num">…with high confidence</th>
-<th data-field="where" data-fmt="text" class="rs-wide">Where</th>
+<th data-field="tasks_final" data-fmt="int" class="rs-num">Tasks where it reached the final round</th>
+<th data-field="tasks_won" data-fmt="int" class="rs-num">Tasks where one of its arms was faster than plain PPO</th>
+<th data-field="tasks_high" data-fmt="int" class="rs-num">Of those, tasks with high confidence</th>
+<th data-field="where" data-fmt="text" class="rs-wide">Tasks where one of its arms was faster</th>
 </tr></thead><tbody data-draw="tbl-combos"></tbody></table></div>
 </article>
 
@@ -372,11 +372,11 @@
 <p class="rs-q-detail">Training seconds per environment step against plain PPO's on the same task, final round. A method that costs 1.3 times as much per step saves time only if it trains in under 1/1.3 = 77% of plain PPO's steps: that share is the break-even. Steps a method spends on its own (walk's random walks) count against its budget.</p>
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="price-table" data-source="price_summary" data-row-key="row_id"><thead><tr>
 <th data-field="method" data-fmt="method">Method</th>
-<th data-field="tasks" data-fmt="int" class="rs-num">Tasks</th>
-<th data-field="price" data-fmt="times" class="rs-num">Cost per step vs plain PPO (median)</th>
+<th data-field="tasks" data-fmt="int" class="rs-num">Tasks measured</th>
+<th data-field="price" data-fmt="times" class="rs-num">Training seconds per step, relative to plain PPO (median over tasks)</th>
 <th data-field="price_low" data-fmt="times" class="rs-num">Lowest task</th>
 <th data-field="price_high" data-fmt="times" class="rs-num">Highest task</th>
-<th data-field="break_even" data-fmt="pct" class="rs-num">Break-even: share of plain PPO's steps</th>
+<th data-field="break_even" data-fmt="pct" class="rs-num">To save time, it must train within this share of plain PPO's steps</th>
 </tr></thead><tbody data-draw="tbl-price"></tbody></table></div>
 <p class="rs-q-evidence">genetic's cost per step was close to plain PPO's in Rounds 1 and 2 and higher in the final round; we did not measure why. Every task and round is in the cost table on Data and health.</p>
 </article>
@@ -385,12 +385,12 @@
 <h3 class="rs-q-title">Does the score matter?</h3>
 <p class="rs-q-answer">Unclear. Each arm with a real score is set against the same arm with its score inverted (its ranking reversed) and against the same arm with a random score.</p>
 <div class="rs-tablewrap rs-tablewrap-small dash-skeleton"><table class="rs-table" id="pairs-table" data-source="pair_summary" data-row-key="row_id"><thead><tr>
-<th data-field="control" data-fmt="text">Compared with</th>
+<th data-field="control" data-fmt="text">Real score compared with</th>
 <th data-field="method" data-fmt="method">Method</th>
-<th data-field="pairs" data-fmt="int" class="rs-num">Pairs</th>
-<th data-field="score_better" data-fmt="int" class="rs-num">Real score better</th>
-<th data-field="control_better" data-fmt="int" class="rs-num">Inverted or random better</th>
-<th data-field="equal" data-fmt="int" class="rs-num">Same</th>
+<th data-field="pairs" data-fmt="int" class="rs-num">Pairs of arms compared</th>
+<th data-field="score_better" data-fmt="int" class="rs-num">Real score trained in more runs, or sooner</th>
+<th data-field="control_better" data-fmt="int" class="rs-num">Inverted or random score did</th>
+<th data-field="equal" data-fmt="int" class="rs-num">No difference</th>
 </tr></thead><tbody data-draw="tbl-pairs"></tbody></table></div>
 <p class="rs-q-detail">"Better" means trained in more runs, or as many and sooner by median. Against inverted copies the real score more often wins for genetic. Against random it does not: counted once per random arm (one per task, method and settings), the random score beat most real scores of its group in <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="random_groups" data-field="above" data-row="0" data-fmt="int">—</b> of <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="random_groups" data-field="groups" data-row="0" data-fmt="int">—</b> groups and lost to most in <b class="rs-v dash-skeleton" data-draw="calc-value" data-source="random_groups" data-field="below" data-row="0" data-fmt="int">—</b>.</p>
 <p class="rs-q-evidence">The inverted comparison is the fairer one: inverted copies were added to the final round without being selected, while random arms had to win their way there like the real scores. Scores that use success do nothing until the first success, so on tasks where an arm never succeeds its score cannot matter.</p>
@@ -401,13 +401,13 @@
 <p class="rs-q-detail">The three dense tasks reward progress at every step. Final round. Every arm here except point is a copy of a sparse-task finalist; point (one fixed start) is counted with them.</p>
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="dense-table" data-source="dense_cost" data-row-key="row_id"><thead><tr>
 <th data-field="group" data-fmt="group">Task</th>
-<th data-field="ppo_trained" data-fmt="text" class="rs-num">Plain PPO: runs trained</th>
-<th data-field="ppo_time" data-fmt="text" class="rs-num">Plain PPO: median time</th>
-<th data-field="arms" data-fmt="int" class="rs-num">Curriculum arms</th>
+<th data-field="ppo_trained" data-fmt="text" class="rs-num">Plain PPO: runs that reached a trained policy</th>
+<th data-field="ppo_time" data-fmt="text" class="rs-num">Plain PPO: median time to a trained policy</th>
+<th data-field="arms" data-fmt="int" class="rs-num">Arms other than plain PPO</th>
 <th data-field="faster" data-fmt="int" class="rs-num">Faster than plain PPO</th>
-<th data-field="as_often_slower" data-fmt="int" class="rs-num">As many runs trained, not faster</th>
-<th data-field="fewer" data-fmt="int" class="rs-num">Fewer runs trained</th>
-<th data-field="never" data-fmt="int" class="rs-num">Never trained</th>
+<th data-field="as_often_slower" data-fmt="int" class="rs-num">Trained in as many runs as plain PPO, but not faster</th>
+<th data-field="fewer" data-fmt="int" class="rs-num">Trained in fewer runs than plain PPO</th>
+<th data-field="never" data-fmt="int" class="rs-num">Trained in no run</th>
 </tr></thead><tbody data-draw="tbl-dense-cost"></tbody></table></div>
 <p class="rs-q-evidence">On claw and pendulum_dense, where plain PPO trained in every run, most curriculum arms were no faster, and on pendulum_dense the top-ranked arm is the point control (see Case studies). On arm_dense plain PPO never trained; an arm saves time there only if it trained in less than plain PPO's whole run.</p>
 </article>
@@ -601,14 +601,14 @@
 <div class="rs-stat" id="tile-tuning"><p class="rs-stat-label">Spent on tuning before the sweep</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="tuning_usd" data-row="0" data-fmt="usd">—</span></p><p class="rs-stat-sub"><span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_tuning" data-row="0" data-fmt="int">—</span> tuning runs. They are in no result here.</p></div>
 </div>
 
-<h2 class="rs-h2" id="below-floor-title">Arms that did not train in every run</h2>
-<p class="rs-note">Final round. For arms that never trained, "how far they got" is the best final success (interquartile mean over runs) among them: some get well above zero without ever holding 0.95.</p>
+<h2 class="rs-h2" id="below-floor-title">How many arms reached a trained policy, task by task</h2>
+<p class="rs-note">Final round, arms other than plain PPO. An arm reached a trained policy in a run when that run's success on the test starts stayed at 0.95 or more until the run ended. The last column takes the arms that never got there and shows the highest success any of them had at the end of training (averaging the middle of its runs): it shows whether they came close.</p>
 <div class="rs-tablewrap rs-tablewrap-small dash-skeleton"><table class="rs-table" id="below-floor-table" data-source="below_floor" data-row-key="row_id"><thead><tr>
 <th data-field="group" data-fmt="group">Task</th>
-<th data-field="all" data-fmt="int" class="rs-num">Trained in every run</th>
-<th data-field="some" data-fmt="int" class="rs-num">In some runs</th>
-<th data-field="none" data-fmt="int" class="rs-num">In none</th>
-<th data-field="none_best_final" data-fmt="auc" class="rs-num">How far the never-trained got</th>
+<th data-field="all" data-fmt="int" class="rs-num">Arms that reached a trained policy in every one of their runs</th>
+<th data-field="some" data-fmt="int" class="rs-num">Arms that reached it in some runs</th>
+<th data-field="none" data-fmt="int" class="rs-num">Arms that reached it in no run</th>
+<th data-field="none_best_final" data-fmt="auc" class="rs-num">Best success at the end of training among arms that never reached it</th>
 </tr></thead><tbody data-draw="tbl-below-floor"></tbody></table></div>
 
 <h2 class="rs-h2" id="price-title">Cost per step, task by task</h2>
@@ -618,9 +618,9 @@
 <th data-field="group" data-fmt="group">Task</th>
 <th data-field="round_name" data-fmt="text">Round</th>
 <th data-field="method" data-fmt="method">Method</th>
-<th data-field="n_runs" data-fmt="int" class="rs-num">Runs</th>
-<th data-field="price_vs_ppo" data-fmt="times" class="rs-num">Cost per step vs plain PPO</th>
-<th data-field="break_even_steps_share" data-fmt="pct" class="rs-num">Break-even share of plain PPO's steps</th>
+<th data-field="n_runs" data-fmt="int" class="rs-num">Runs measured</th>
+<th data-field="price_vs_ppo" data-fmt="times" class="rs-num">Training seconds per step, relative to plain PPO</th>
+<th data-field="break_even_steps_share" data-fmt="pct" class="rs-num">To save time, it must train within this share of plain PPO's steps</th>
 </tr></thead><tbody data-draw="tbl-method-price"></tbody></table></div>
 
 <h2 class="rs-h2" id="auc-leaders-title">Supporting view: who leads each task by AUC</h2>
@@ -630,11 +630,11 @@
 <th data-field="config" data-fmt="leadername">Leading arm by AUC</th>
 <th data-field="auc" data-fmt="auc" class="rs-num">AUC</th>
 <th data-field="ppo_auc" data-fmt="auc" class="rs-num">Plain PPO's AUC</th>
-<th data-field="gap_vs_ppo" data-fmt="signed" class="rs-num">Lead over plain PPO</th>
-<th data-field="time_vs_ppo" data-fmt="times" class="rs-num">Time per run vs plain PPO</th>
+<th data-field="gap_vs_ppo" data-fmt="signed" class="rs-num">AUC minus plain PPO's AUC</th>
+<th data-field="time_vs_ppo" data-fmt="times" class="rs-num">Run time relative to plain PPO</th>
 <th data-field="auc_equal_time" data-fmt="auc" class="rs-num">AUC in plain PPO's run time</th>
-<th data-field="seeds" data-fmt="int" class="rs-num">Leader's runs</th>
-<th data-field="ppo_seeds" data-fmt="int" class="rs-num">Plain PPO runs</th>
+<th data-field="seeds" data-fmt="int" class="rs-num">Leading arm's runs</th>
+<th data-field="ppo_seeds" data-fmt="int" class="rs-num">Plain PPO's runs</th>
 </tr></thead><tbody data-draw="tbl-leaders"></tbody></table></div>
 <h3 class="rs-h3" id="field-title">Every arm's AUC, task by task</h3>
 <p class="rs-sub">Each dot is one arm's AUC in the final round. Filled dots have 3 or more runs; hollow dots have fewer. The boxes on the right show the most runs any arm of that task has, out of 5 planned. Select a row to open that task.</p>
@@ -674,12 +674,12 @@
 <p class="rs-note" id="explorer-pick-note">Selected group: <b data-draw="explorer-pick">—</b>. Select an arm to list its runs.</p>
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="explorer-arms-table" data-source="arm_rounds" data-row-key="row_id"><thead><tr>
 <th data-field="arm" data-fmt="pickarm">Arm (select to list its runs)</th>
-<th data-field="seeds_ok" data-fmt="int" class="rs-num">Runs that finished</th>
+<th data-field="seeds_ok" data-fmt="int" class="rs-num">Runs that finished without error</th>
 <th data-field="seeds_total" data-fmt="int" class="rs-num">Runs started</th>
 <th data-field="iqm_auc" data-fmt="auc" class="rs-num">AUC</th>
 <th data-field="aucs_ok" data-fmt="list">AUC of each run</th>
-<th data-field="iqm_final_success" data-fmt="auc" class="rs-num">Success rate at the end</th>
-<th data-field="wall_vs_uniform" data-fmt="times" class="rs-num">Time per run vs plain PPO</th>
+<th data-field="iqm_final_success" data-fmt="auc" class="rs-num">Success at the end of training</th>
+<th data-field="wall_vs_uniform" data-fmt="times" class="rs-num">Run time relative to plain PPO</th>
 </tr></thead><tbody data-draw="tbl-explorer-arms"></tbody></table></div>
 <h3 class="rs-h3" id="explorer-runs-title">Runs of the selected arm in this round</h3>
 <p class="rs-note" id="explorer-arm-note">Selected arm: <b data-draw="explorer-arm">—</b>. A seed of 1000 or more is a rerun of a seed that failed once.</p>
@@ -687,8 +687,8 @@
 <th data-field="seed" data-fmt="int" class="rs-num">Seed</th>
 <th data-field="status" data-fmt="text">Status</th>
 <th data-field="auc" data-fmt="auc" class="rs-num">AUC</th>
-<th data-field="final_success" data-fmt="auc" class="rs-num">Success rate at the end</th>
-<th data-field="env_steps_total" data-fmt="compact" class="rs-num">Env steps</th>
+<th data-field="final_success" data-fmt="auc" class="rs-num">Success at the end of training</th>
+<th data-field="env_steps_total" data-fmt="compact" class="rs-num">Environment steps used</th>
 <th data-field="wall_s" data-fmt="seconds" class="rs-num">Run time</th>
 </tr></thead><tbody data-draw="tbl-explorer-runs"></tbody></table></div>
 
@@ -702,13 +702,13 @@
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="method-effect-table" data-source="method_effect" data-row-key="row_id"><thead><tr>
 <th data-field="group" data-fmt="group">Task</th>
 <th data-field="method" data-fmt="method">Method</th>
-<th data-field="n_configs" data-fmt="int" class="rs-num">Arms run</th>
-<th data-field="furthest_round_0" data-fmt="int" class="rs-num">Stopped after Round 1</th>
-<th data-field="furthest_round_1" data-fmt="int" class="rs-num">Stopped after Round 2</th>
-<th data-field="n_final" data-fmt="int" class="rs-num">In the final round</th>
+<th data-field="n_configs" data-fmt="int" class="rs-num">Arms tried</th>
+<th data-field="furthest_round_0" data-fmt="int" class="rs-num">Arms cut after Round 1</th>
+<th data-field="furthest_round_1" data-fmt="int" class="rs-num">Arms cut after Round 2</th>
+<th data-field="n_final" data-fmt="int" class="rs-num">Arms in the final round</th>
 <th data-field="best_arm" data-fmt="bestarm">Leading arm</th>
-<th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Best AUC</th>
-<th data-field="median_iqm_auc" data-fmt="auc" class="rs-num">Median AUC</th>
+<th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Highest final-round AUC among its arms</th>
+<th data-field="median_iqm_auc" data-fmt="auc" class="rs-num">Median final-round AUC of its arms</th>
 </tr></thead><tbody data-draw="tbl-method-effect"></tbody></table></div>
 
 <h3 class="rs-h3" id="q3-score-title">Each score, inside each method</h3>
@@ -717,12 +717,12 @@
 <th data-field="group" data-fmt="group">Task</th>
 <th data-field="method" data-fmt="method">Method</th>
 <th data-field="score_label" data-fmt="score">Score</th>
-<th data-field="n_arms" data-fmt="int" class="rs-num">Arms</th>
+<th data-field="n_arms" data-fmt="int" class="rs-num">Arms tried</th>
 <th data-field="furthest_round_name" data-fmt="text">Furthest round</th>
 <th data-field="n_final" data-fmt="int" class="rs-num">Arms in the final round</th>
 <th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Best AUC</th>
 <th data-field="best_n_iqm" data-fmt="int" class="rs-num">Leading arm's runs</th>
-<th data-field="best_raw_diff_vs_uniform" data-fmt="signed" class="rs-num">Lead over plain PPO, same seeds</th>
+<th data-field="best_raw_diff_vs_uniform" data-fmt="signed" class="rs-num">Leading arm's AUC minus plain PPO's, on the seeds both ran</th>
 </tr></thead><tbody data-draw="tbl-score-effect"></tbody></table></div>
 
 <h3 class="rs-h3" id="q4-title">Pairs of arms that differ in one thing</h3>
@@ -740,13 +740,13 @@
 <th data-field="k" data-fmt="int" class="rs-num">Seeds both ran</th>
 <th data-field="a_iqm" data-fmt="auc" class="rs-num">A: AUC</th>
 <th data-field="b_iqm" data-fmt="auc" class="rs-num">B: AUC</th>
-<th data-field="mean_diff" data-fmt="signed" class="rs-num">A minus B</th>
+<th data-field="mean_diff" data-fmt="signed" class="rs-num">A's AUC minus B's</th>
 </tr></thead><tbody data-draw="tbl-contrasts"></tbody></table></div>
 
 <h2 class="rs-h2" id="notok-title">Runs that failed</h2>
 <p class="rs-note">Every run that did not finish, by status. The downloaded records do not say why a run stopped.</p>
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="notok-table" data-source="cost" data-row-key="row_id"><thead><tr>
-<th data-field="status" data-fmt="text">Status</th>
+<th data-field="status" data-fmt="text">Run status</th>
 <th data-field="n_runs" data-fmt="int" class="rs-num">Runs</th>
 </tr></thead><tbody data-draw="tbl-notok"></tbody></table></div>
 </section>

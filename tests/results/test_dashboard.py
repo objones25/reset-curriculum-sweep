@@ -1271,7 +1271,7 @@ def test_no_column_header_says_its():
     # "Its runs" left the reader to guess whose (owner, 2026-12-02): name the subject.
     headers = [_text(h) for h in re.findall(r"<th\b[^>]*>(.*?)</th>", INDEX)]
     assert not [h for h in headers if h.lower().startswith("its ")]
-    assert "Leader's runs" in headers
+    assert "Leading arm's runs" in headers
 
 
 def test_the_page_shows_no_untested_verdicts():
