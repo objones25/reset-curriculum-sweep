@@ -25,6 +25,7 @@ STATE_FILE = "scheduler.json"
 RESULTS_FILE = "results.jsonl"
 META_FILE = "sweep_meta.json"
 REPORT_FILE = "report.json"
+SWEEP_ID_FILE = "sweep_id.txt"  # the sweep's id, which is also its W&B group
 _EXAMPLE_KEYS_MAX = 10
 
 RunKey = tuple[str, int]
@@ -117,6 +118,20 @@ def _read_results(path: Path) -> tuple[dict[RunKey, tuple[str, str | None]], int
         duplicates += key in out
         out[key] = value
     return out, duplicates
+
+
+def state_sweep_id(dir: Path) -> str:
+    """The id of the sweep whose state `dir` holds, from its `sweep_id.txt`. Raises ValueError
+    when the file is missing or empty: without it nothing says which sweep the state is."""
+    path = dir / SWEEP_ID_FILE
+    if not path.is_file():
+        raise ValueError(
+            f"{path} is missing: cannot tell which sweep the state in {dir} belongs to"
+        )
+    sweep_id = path.read_text(encoding="utf-8").strip()
+    if not sweep_id:
+        raise ValueError(f"{path} is empty: cannot tell which sweep {dir} belongs to")
+    return sweep_id
 
 
 def load_state(dir: Path) -> SweepState:

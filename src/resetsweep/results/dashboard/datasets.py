@@ -48,6 +48,7 @@ from resetsweep.results import (
     cost,
     derived,
     questions,
+    training_time,
     wallclock,
 )
 from resetsweep.results.analysis import FINAL_ROUND
@@ -66,8 +67,14 @@ from resetsweep.results.dashboard.history_curves import (
     run_series,
     with_shares,
 )
+from resetsweep.results.dashboard.verdicts import load_verdicts, render_verdicts
 from resetsweep.results.glossary import Glossary, load_glossary
-from resetsweep.results.records import RunRecord, summary_values
+from resetsweep.results.records import (
+    RunRecord,
+    reached_of,
+    steps_to_first_of,
+    summary_values,
+)
 from resetsweep.results.store import (
     iter_histories,
     read_curve_points,
@@ -97,6 +104,11 @@ DATASET_IDS: Final = (
     "funnel",
     "metric_agreement",
     "cost",
+    "time_arms",
+    "time_curves",
+    "score_pairs",
+    "method_price",
+    "verdicts",
     "curves",
     "train_curves_ic",
     "train_curves_method",
@@ -151,10 +163,6 @@ _STATUSES_TEXT: Final[Mapping[bool, str]] = {
 }
 
 Row = dict[str, Any]
-
-
-class DashboardSchemaError(ValueError):
-    """The database holds runs the dashboard cannot label correctly."""
 
 
 @dataclass(frozen=True)
@@ -317,8 +325,9 @@ def _snapshot_rows(inputs: _Inputs) -> list[Row]:
     `sweep_run_states` (the W&B states of the sweep-level runs behind `sweep_finished`),
     `matches_report` (whether the analysis was checked against the sweep's own report:
     "yes" or "not checked"; a mismatch is never exported), and
-    counts over the sweep runs: per round (`runs_<round>`, and `arms_<round>`: distinct arms
-    with any run there), by status, the task groups, the tuning runs, and
+    counts over the sweep runs: per round (`runs_<round>`, `arms_<round>`: distinct arms
+    with any run there, `groups_<round>`: task groups with any run there, and
+    `budget_<round>`: the round's step budget per run; several budgets in one round raise), by status, the task groups, the tuning runs, and
     `duplicate_runs`: runs of a seed that was run again, set aside by `arm_rounds` and in
     no statistic (the run counts here include them). Money is the last
     `spent_usd` the sweep logged, the part of it spent on tuning (`calibration_usd`), and
@@ -334,6 +343,7 @@ def _snapshot_rows(inputs: _Inputs) -> list[Row]:
         "group": snapshot["group"],
         "taken_at": snapshot["taken_at"],
         "code_commit": snapshot["code_commit"],
+        "code_commit_short": str(snapshot["code_commit"])[:7],
         "sweep_finished": finished,
         "statuses_authoritative": authoritative,
         "provisional": not (finished and authoritative),
@@ -351,6 +361,13 @@ def _snapshot_rows(inputs: _Inputs) -> list[Row]:
         at_round = [r for r in sweep if r.round == round]
         row[f"runs_{_slug(round)}"] = len(at_round)
         row[f"arms_{_slug(round)}"] = len({r.arm_label for r in at_round})
+        row[f"groups_{_slug(round)}"] = len({r.group_label for r in at_round})
+        budgets = {r.step_budget for r in at_round}
+        if len(budgets) > 1:
+            raise ValueError(
+                f"{ROUND_NAMES[round]} has several step budgets: {budgets}"
+            )
+        row[f"budget_{_slug(round)}"] = next(iter(budgets), None)
     row["spent_usd"] = spent
     row["tuning_usd"] = tuning
     row["sweep_spend_usd"] = None if spent is None or tuning is None else spent - tuning
@@ -399,9 +416,8 @@ def _run_rows(inputs: _Inputs) -> list[Row]:
                 "error": r.error,
                 "auc": r.auc,
                 "final_success": r.final_success,
-                "reached_reward": r.reached_reward,
-                "steps_to_first_reward": r.steps_to_first_reward,
-                "ever_succeeded_share": r.ever_succeeded_share,
+                "reached": reached_of(r, summary_values(r)),
+                "steps_to_first": steps_to_first_of(r, summary_values(r)),
                 "env_steps_total": r.env_steps_total,
                 "env_steps_train": r.env_steps_train,
                 "env_steps_walk": r.env_steps_walk,
@@ -720,8 +736,9 @@ def _run_curve_rows(inputs: _Inputs, *, family: str) -> _Built:
 
 
 def _glossary_rows(inputs: _Inputs) -> list[Row]:
-    """One row per glossary entry, in file order: `key` is ``<kind>:<name>``; the text is
-    the entry's own (`glossary.toml`), the same words the report uses.
+    """One row per glossary entry the page shows (`on_page`), in file order: `key` is
+    ``<kind>:<name>``; the text is the entry's own (`glossary.toml`), the same words the
+    report uses.
 
     `family` and `points` are what the "What was tested" tables show for a method, score or
     task, and None for every other kind. `family` is the group the row is listed under.
@@ -741,6 +758,7 @@ def _glossary_rows(inputs: _Inputs) -> list[Row]:
             "points": None if entry.points is None else json.dumps(list(entry.points)),
         }
         for entry in inputs.glossary.entries.values()
+        if entry.on_page
     ]
 
 
@@ -796,11 +814,12 @@ _END_SUMMARY: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 # Median columns read from the stored run record: column -> `RunRecord` field.
-_END_RECORD: Final = ("steps_to_first_reward", "wall_s", "steps_per_s")
+_END_RECORD: Final = ("wall_s", "steps_per_s")
 # Median columns computed per run by `results.derived`: column -> function of the run.
 _DERIVED_MEDIANS: Final[Mapping[str, Callable[[RunRecord], float | None]]] = (
     MappingProxyType(
         {
+            "steps_to_first": lambda r: steps_to_first_of(r, summary_values(r)),
             "env_steps_per_s": derived.env_steps_per_s,
             "effective_pool_share": derived.effective_pool_share,
             "turnover": derived.turnover,
@@ -844,10 +863,11 @@ _ARM_ROUND_COLUMNS_TEXT: Final = (
     "a training (curriculum) episode first got a reward. A seed whose training never got "
     "a reward logs NaN and is left out of the median, so `first_reward_step_seeds` is "
     "the number of seeds that did get one.\n"
-    "`steps_to_first_reward`: env steps charged when an evaluation first reached the "
-    "reward, as `train.py` stored it: the evaluation at step 0 counts, so it is 0 "
-    "wherever an untrained policy is paid. A seed that never reached it is left out "
-    "(see `reached_share`). Prefer `first_reward_after_start`.\n"
+    "`steps_to_first`: env steps charged when an evaluation first succeeded, in the "
+    "run's own summary: `steps_to_first_success` for current runs (the evaluation at step 0 "
+    "does not count), `steps_to_first_reward` for the first sweep's (it counts, so it is 0 "
+    "wherever an untrained policy is paid). A seed that never got there is left out "
+    "(see `reached_share`).\n"
     "`first_reward_applicable`: false on a dense-reward task group "
     "(`sweep.arms.DENSE_TASKS`), where every policy is paid at once; the two columns "
     "below are then null. Null when the arm-round has no ok run, or none whose eval "
@@ -925,8 +945,8 @@ _RUN_COLUMNS_TEXT: Final = (
     "the reward; null when the eval curve does not say.\n"
     "`first_reward_after_start`: env steps charged at the first evaluation after step 0 "
     "in which any eval episode reached the reward; null when none did. "
-    "`steps_to_first_reward` and `reached_reward` are what `train.py` stored, which "
-    "counts the evaluation at step 0.\n"
+    "`reached` and `steps_to_first` are what the run's summary stored: for the first "
+    "sweep's runs they count the evaluation at step 0, for current runs they do not.\n"
     "`env_steps_per_s`: total env steps charged / `wall_s`.\n"
     "`side_model`: rnd, success_classifier or step_distance when the run trains one, "
     "else null.\n"
@@ -1286,6 +1306,18 @@ def _diagnostic_rows(inputs: _Inputs) -> list[Row]:
     return rows
 
 
+def _verdict_rows(inputs: _Inputs) -> list[Row]:
+    """The hand-written summary, task entries and case studies (`verdicts.toml`), every number
+    filled from `time_arms` / `score_pairs` and every check verified (`VerdictStale` stops the
+    export); no rows for a sweep the text was not written for."""
+    return render_verdicts(
+        load_verdicts(),
+        inputs.tables["time_arms"],
+        inputs.tables["score_pairs"],
+        group=str(inputs.snapshot["group"]),
+    )
+
+
 def _cost_rows(inputs: _Inputs) -> list[Row]:
     """The three cost tables in one, told apart by `kind`; `row_key` names a row (kind and
     key, or for a not-ok row its status, source and error)."""
@@ -1451,6 +1483,57 @@ _SPECS: Final[tuple[_Spec, ...]] = (
         cost.cost,
         _cost_rows,
         _cost_rows,
+    ),
+    _Spec(
+        "time_arms",
+        "Time to a trained policy, per arm",
+        "Per arm and round: runs trained (success held >= 0.95 to the end) and the median "
+        "training time to get there; in the final round, contender, confidence and rank "
+        "against plain PPO on the seeds both ran.",
+        "analyse",
+        training_time.time_arms,
+        partial(_table_rows, name="time_arms"),
+        _table_rows,
+    ),
+    _Spec(
+        "time_curves",
+        "Success against training time",
+        "Every evaluation of the final round's plain PPO runs and of each task's 3 leading "
+        "arms: env steps, training seconds and success.",
+        "analyse",
+        training_time.time_curves,
+        partial(_table_rows, name="time_curves"),
+        _table_rows,
+    ),
+    _Spec(
+        "score_pairs",
+        "Does the score matter?",
+        "Final round: each arm with a real score against the same arm with its score "
+        "inverted or replaced by random, by runs trained and median time to trained.",
+        "analyse",
+        training_time.score_pairs,
+        partial(_table_rows, name="score_pairs"),
+        _table_rows,
+    ),
+    _Spec(
+        "method_price",
+        "Price per step against plain PPO",
+        "Per task, round and method: median training seconds per env step over plain PPO's, "
+        "and the share of plain PPO's steps the method must train within to save time.",
+        "analyse",
+        training_time.method_price,
+        partial(_table_rows, name="method_price"),
+        _table_rows,
+    ),
+    _Spec(
+        "verdicts",
+        "What we conclude, task by task",
+        "Hand-written conclusions per task and case studies, with every number filled from "
+        "the time tables and every claim checked against them at export.",
+        "dashboard",
+        render_verdicts,
+        _verdict_rows,
+        _verdict_rows,
     ),
     _Spec(
         "curves",
@@ -1621,13 +1704,6 @@ def _load(conn: sqlite3.Connection, wandb_project: str | None) -> _Inputs:
             "(`questions.analyse`) before the export"
         )
     runs = [*read_runs(conn, kind="sweep"), *read_runs(conn, kind="tuning")]
-    n_v2 = sum(summary_values(r).schema == "v2" for r in runs)
-    if n_v2:
-        raise DashboardSchemaError(
-            f"{n_v2} runs have schema v2 summaries: the dashboard reads the first sweep's "
-            "summary keys and would mislabel runs from this code; it is disabled for this "
-            "data until the dashboard rebuild (D3)"
-        )
     derived_values = _derive(tables, runs, read_curve_points(conn))
     return _Inputs(
         tables=tables,
@@ -1656,8 +1732,7 @@ def export_datasets(
     to its W&B page, ``https://forge.coreweave.com/wandb/<entity>/<project>/runs/<id>``
     (the id percent-encoded).
 
-    Raises DashboardSchemaError (a ValueError) when any run's summary is schema v2, and
-    ValueError when `wandb_project` is not two plain parts joined by one slash
+    Raises ValueError when `wandb_project` is not two plain parts joined by one slash
     (letters, digits, ``_``, ``.`` and ``-``; never ``.`` or ``..``), when the database has
     no snapshot row or no analysis tables (run the ingest and `questions.analyse` first),
     when the tables were computed from another snapshot or disagree with the sweep's own

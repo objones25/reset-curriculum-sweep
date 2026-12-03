@@ -577,3 +577,15 @@ def test_parse_accepts_a_point_of_exactly_25_words() -> None:
     points = parse_glossary(text).entries["method:walk"].points
     assert points is not None
     assert len(points[1].removeprefix("Needs a score: ").split()) == 25
+
+
+def test_parse_reads_on_page_and_defaults_it_to_true() -> None:
+    assert parse_glossary(_GOOD).entries["method:walk"].on_page is True
+    hidden = _GOOD.replace('title = "walk"', 'title = "walk"\non_page = false', 1)
+    assert parse_glossary(hidden).entries["method:walk"].on_page is False
+
+
+def test_parse_rejects_an_on_page_that_is_not_a_boolean() -> None:
+    bad = _GOOD.replace('title = "walk"', 'title = "walk"\non_page = "no"', 1)
+    with pytest.raises(GlossaryError, match="on_page"):
+        parse_glossary(bad)

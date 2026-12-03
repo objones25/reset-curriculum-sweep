@@ -33,17 +33,18 @@ class Secrets:
     __str__ = __repr__
 
 
-def load_secrets(path: Path) -> Secrets:
-    """The secrets in `path`. Raises FileNotFoundError or MissingSecret; never echoes a value."""
+def load_secret(path: Path, name: str) -> str:
+    """The one secret `name` in `path`, for a tool that needs no other. Raises
+    FileNotFoundError or MissingSecret; never echoes a value."""
     if not path.is_file():
         raise FileNotFoundError(f"no .env file at {path}")
-    values = dotenv_values(path, interpolate=False)
-    found: dict[str, str] = {}
-    for name in SECRET_NAMES:
-        value = values.get(name)
-        if value is None or not value.strip():
-            raise MissingSecret(name)
-        found[name] = value.strip()
-    return Secrets(
-        runpod_api_key=found["RUNPOD_API_KEY"], wandb_api_key=found["WANDB_API_KEY"]
-    )
+    value = dotenv_values(path, interpolate=False).get(name)
+    if value is None or not value.strip():
+        raise MissingSecret(name)
+    return value.strip()
+
+
+def load_secrets(path: Path) -> Secrets:
+    """The secrets in `path`. Raises FileNotFoundError or MissingSecret; never echoes a value."""
+    runpod_api_key, wandb_api_key = (load_secret(path, name) for name in SECRET_NAMES)
+    return Secrets(runpod_api_key=runpod_api_key, wandb_api_key=wandb_api_key)

@@ -45,6 +45,8 @@ from resetsweep.results.records import (
     SummarySchema,
     SummarySchemaError,
     SummaryValues,
+    reached_of,
+    steps_to_first_of,
     summary_values,
 )
 from resetsweep.sweep.arms import group_label
@@ -160,7 +162,7 @@ def _reached(r: RunRecord, v: SummaryValues) -> float:
     """The run's reached flag in its own schema: `reached_success` (v2, the step-0 eval does
     not count) or the stored `reached_reward` column (v1, it does)."""
     name = "reached_success" if v.schema == "v2" else "reached_reward"
-    value = v.reached_success if v.schema == "v2" else r.reached_reward
+    value = reached_of(r, v)
     if value is None:
         raise ValueError(f"run {r.wandb_id} is ok but has no {name}")
     return value
@@ -168,7 +170,7 @@ def _reached(r: RunRecord, v: SummaryValues) -> float:
 
 def _steps_to_first(r: RunRecord, v: SummaryValues) -> float | None:
     """`steps_to_first_success` (v2) or the stored `steps_to_first_reward` column (v1)."""
-    return v.steps_to_first_success if v.schema == "v2" else r.steps_to_first_reward
+    return steps_to_first_of(r, v)
 
 
 def _one_run_per_seed(

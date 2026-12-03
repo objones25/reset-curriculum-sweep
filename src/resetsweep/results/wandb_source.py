@@ -52,8 +52,6 @@ _log = logging.getLogger(__name__)
 
 W_AND_B_RUNNING = "running"
 W_AND_B_FINISHED = "finished"
-# The sweep's code at launch; `sweep_meta.json` may say otherwise (a later task reads it).
-CODE_COMMIT = "827bf3e79a45faae0716135d93482f817b963e83"
 # Runs are listed one page at a time with their full config and summary (lazy=False). Against
 # the CoreWeave forge backend a 500-wide eager page can take ~90s and intermittently exceeds the
 # service-process deadline, raising WandbApiFailedError part-way through a large group; 100-wide
@@ -70,11 +68,27 @@ TRANSIENT_ERRORS = (
 )
 
 
+def group_commit(payloads: Iterable[Mapping[str, Any]], group: str) -> str:
+    """The one git commit W&B recorded for the group's runs. Raises ValueError when the runs
+    recorded none, or more than one: a sweep resumes only on its own commit (`sweep_meta.json`),
+    so two commits in one group mean runs of different code were mixed."""
+    commits = sorted({str(p["commit"]) for p in payloads if p.get("commit")})
+    if not commits:
+        raise ValueError(f"W&B recorded no git commit for any run in group {group}")
+    if len(commits) > 1:
+        raise ValueError(
+            f"the runs in group {group} ran on {len(commits)} commits "
+            f"({', '.join(commits)}): one group must be one sweep's code"
+        )
+    return commits[0]
+
+
 class RunsClient(Protocol):
     def list_runs(
         self, project: str, group: str, *, created_before: str | None = None
     ) -> Iterable[Mapping[str, Any]]:
-        """Payload dicts (id, name, state, job_type, created_at, config, summary), no history.
+        """Payload dicts (id, name, state, job_type, created_at, commit, config, summary), no
+        history. `commit` is the git commit W&B recorded for the run (None when it has none).
         With `created_before` (UTC, `YYYY-MM-DDTHH:MM:SS`), only runs created before it."""
         ...
 
@@ -214,6 +228,7 @@ class WandbClient:
                     "state": run.state,
                     "job_type": run.job_type,
                     "created_at": run.created_at,
+                    "commit": run.commit,
                     "config": dict(run.config),
                     "summary": dict(run.summary._json_dict),  # as the export did
                 }
@@ -289,7 +304,8 @@ def ingest(
 
     `sweep_finished` follows `sweep_is_finished` over every sweep-level run (a relaunch
     leaves more than one; that is logged as a warning), whose states the snapshot keeps.
-    Spend and progress come from the sweep-level run created last."""
+    Spend and progress come from the sweep-level run created last. The snapshot's
+    `code_commit` is the one commit W&B recorded for the runs (`group_commit`)."""
     if workers < 1 or retries < 0:
         raise ValueError(
             f"need workers >= 1 and retries >= 0, got {workers}, {retries}"
@@ -314,6 +330,7 @@ def ingest(
     payloads = [
         dict(p) for p in client.list_runs(project, group, created_before=created_before)
     ]
+    code_commit = group_commit(payloads, group)  # before any write
     kinds: dict[str, RunKind] = {
         p["id"]: run_kind(p.get("config") or {}, p.get("job_type")) for p in payloads
     }
@@ -329,7 +346,7 @@ def ingest(
     )
     if len(sweep_runs) > 1:
         _log.warning(
-            "%d sweep-level runs in group %s (a relaunch?): %s; progress and spend are "
+            "%d sweep-level runs in group %s (the sweep was relaunched and resumed): %s; progress and spend are "
             "read from the latest, %s",
             len(sweep_runs),
             group,
@@ -392,7 +409,7 @@ def ingest(
         taken_at=now(),
         sweep_finished=sweep_is_finished(sweep_run_states),
         statuses_authoritative=False,
-        code_commit=CODE_COMMIT,
+        code_commit=code_commit,
         counts=by_kind,
         sweep_run_states=sweep_run_states,
     )

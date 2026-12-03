@@ -19,7 +19,7 @@ const DECIDED = ['better', 'worse', "doesn't hurt", 'hurts'];
 const MIN_SEEDS_VERDICT = 3; // analysis.MIN_SEEDS_VERDICT
 const LIVE_STATUSES = ['active', 'promoted', 'final'];
 const FLAG_WORDS = {
-  unscaled: 'no arm beats uniform',
+  unscaled: 'no arm with as many runs as plain PPO beats it',
   anchorless: 'no uniform at this round',
   insufficient_seeds: 'fewer than 2 common seeds',
 };
@@ -72,6 +72,11 @@ function fixed(x, digits) {
 const fmtAuc = (x) => fixed(x, 3);
 
 /** A difference with its sign and 3 decimals: "+0.123", "−0.123", "0.000"; "—" for none. */
+/** A ratio such as a run time against plain PPO's: "1.24×". */
+function fmtTimes(x) {
+  return isNum(x) ? `${fixed(x, 2)}×` : DASH;
+}
+
 function fmtSigned(x) {
   const text = fixed(x, 3);
   return isNum(x) && x > 0 && Number(text) !== 0 ? `+${text}` : text;
@@ -150,8 +155,14 @@ function flagsText(value) {
   return flags.map((f) => FLAG_WORDS[f]).join('; ') || DASH;
 }
 
-/** False for a group where no arm can be called best: no arm beats uniform (every arm may be
- *  tied with it, often at zero), or the group has no uniform to compare with. */
+/** False for a group the analysis did not scale: no arm with as many runs as uniform beats it
+ *  (an arm with fewer runs may still lead), or the group has no uniform to compare with. */
+/** Whether a verdict says something worth showing: never "not tested" or a no-verdict label,
+ *  which is every verdict while no arm has the seeds a test needs. */
+function shownVerdict(verdict) {
+  return typeof verdict === 'string' && verdict !== 'not tested' && !NO_VERDICT.includes(verdict);
+}
+
 function hasBestArm(row) {
   const flags = jsonList(row.group_flags);
   return !flags.includes('unscaled') && !flags.includes('anchorless');
@@ -229,6 +240,11 @@ function groupArms(rows, keys, round) {
           || (r.normalised === top.normalised && r.arm < top.arm) ? r : top),
         null,
       );
+      const topSuccess = members.filter((r) => isNum(r.iqm_auc)).reduce(
+        (top, r) => (top === null || r.iqm_auc > top.iqm_auc
+          || (r.iqm_auc === top.iqm_auc && r.arm < top.arm) ? r : top),
+        null,
+      );
       const known = (r) => r.verdict === null || r.verdict === undefined
         || VERDICTS.includes(r.verdict);
       const unknown = members.find((r) => !known(r));
@@ -250,6 +266,10 @@ function groupArms(rows, keys, round) {
         n_not_compared: count((r) => r.verdict === null || r.verdict === undefined
           || ['not tested', 'inconclusive', "doesn't hurt", 'hurts'].includes(r.verdict)),
         best_arm: best ? best.arm : null,
+        best_success: topSuccess ? topSuccess.iqm_auc : null,
+        best_success_arm: topSuccess ? topSuccess.arm : null,
+        best_success_runs: topSuccess ? topSuccess.seeds_ok ?? null : null,
+        median_success: median(members.map((r) => r.iqm_auc).filter(isNum)),
         best_normalised: best ? best.normalised : null,
       });
     });
@@ -291,6 +311,56 @@ function nameParts(row) {
 
 /** The rows a leaderboard plot shows: the `top` best by rank ("all" = every arm) and, always,
  *  the controls (uniform, point); in rank order. */
+/** A JSON settings object as text, or {} when it is missing or not an object. */
+function settingsOf(value) {
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Settings as plain words: {p_task: 0.8, order: 'uniform'} -> "order uniform, p_task 0.8". */
+const kwWords = (kw) => Object.keys(kw).sort().map((k) => `${k} ${kw[k]}`).join(', ');
+
+/** Two lines for an arm a reader can scan: the method with its settings, then the score. */
+function readableArm(row) {
+  if (row.method === 'uniform') return { title: 'plain PPO', detail: 'no curriculum' };
+  if (row.method === 'point') return { title: 'point', detail: 'one fixed start' };
+  const methodKw = kwWords(settingsOf(row.method_kw));
+  const title = methodKw ? `${row.method}, ${methodKw}` : String(row.method);
+  if (!row.score) return { title, detail: 'no score' };
+  const kw = settingsOf(row.score_kw);
+  const values = (o) => Object.keys(o).sort().map((k) => o[k]).join(', ');
+  if (row.score === 'inverted' && kw.inner) {
+    const inner = values(settingsOf(kw.inner_kw));
+    return { title, detail: `inverted ${kw.inner}${inner ? ` (${inner})` : ''}` };
+  }
+  const own = values(kw);
+  return { title, detail: `${row.score}${own ? ` (${own})` : ''}` };
+}
+
+/** Arms of one method and settings whose runs match to 3 decimals, joined into one group, in
+ *  the order given; plain PPO and point are never joined. Each group is {rows}. */
+function mergeSameRuns(rows) {
+  const groups = [];
+  const byKey = new Map();
+  for (const row of rows) {
+    const runs = jsonList(row.aucs_iqm).filter(isNum).map((v) => v.toFixed(3)).sort().join(',');
+    const key = CONTROL_METHODS.includes(row.method) || runs === ''
+      ? null : `${row.method}|${JSON.stringify(settingsOf(row.method_kw))}|${runs}`;
+    if (key !== null && byKey.has(key)) {
+      byKey.get(key).rows.push(row);
+      continue;
+    }
+    const group = { rows: [row] };
+    if (key !== null) byKey.set(key, group);
+    groups.push(group);
+  }
+  return groups;
+}
+
 function forestRows(rows, top) {
   const limit = top === 'all' ? Infinity : Number(top);
   return rows
@@ -314,41 +384,66 @@ const pick = (params, name) => {
 /** The explorer's group-by columns: a list, or "none" when every box is unticked. */
 const byKeys = (value) => (value === 'none' ? [] : Array.isArray(value) ? value : [value]);
 
+/** A score setting in words: `inverted[inner=slope,inner_kw={form=abs}]` reads
+ *  "slope (abs), inverted"; `slope[form=abs]` reads "slope (abs)"; anything else as it is. */
+function readableSetting(value) {
+  const text = String(value);
+  const inv = /^inverted\[inner=([^,\]]+),inner_kw=\{([^}]*)\}\]$/.exec(text);
+  const form = (kw) => (kw ? ` (${kw.split(',').map((p) => p.split('=')[1]).join(', ')})` : '');
+  if (inv) return `${inv[1]}${form(inv[2])}, inverted`;
+  const plain = /^([a-z_]+)\[([^\]]*)\]$/.exec(text);
+  if (plain) return `${plain[1]}${form(plain[2])}`;
+  return text;
+}
+
+/** A run status in words. */
+function statusText(status) {
+  return { ok: 'finished', not_ok: 'did not finish', running: 'still running' }[status] ?? String(status);
+}
+
 globalThis.ResetSweepHelpers = {
+  readableSetting, statusText,
   ROUND_NAMES, VERDICTS, iqm, median, fmtAuc, fmtSigned, fmtPct, fmtP, fmtCompact, jsonList,
   verdictText, liveArms, flagsText, hasBestArm, evidenceText, wandbRunUrl, nearestIndex,
-  cappedText, groupArms, nameParts, forestRows,
+  cappedText, groupArms, nameParts, forestRows, shownVerdict, fmtTimes, readableArm, mergeSameRuns,
 };
 
 // --- values worked out from the datasets (readers see each formula in Sources) -------------------
 
-dash.calc('headline', {
-  title: 'Task groups with a finding',
-  description: 'Of the task groups on the final-round leaderboard: how many have an arm that is better than uniform as a finding, how many more have one that looks better but is not a finding yet, how many have a front-runner (a rank-1 arm in a group where some arm beats uniform), and how many of those front-runners rest on a single seed.',
-  inputs: ['leaderboard_r2'],
-  fn: (leaderboard_r2) => {
-    const groups = new Map();
-    for (const row of leaderboard_r2) {
-      const seen = groups.get(row.group) ?? { finding: false, unconfirmed: false, leader: false, oneSeed: false };
-      if (row.verdict === 'better' && row.claim === true) seen.finding = true;
-      if (row.verdict === 'better' && row.claim !== true) seen.unconfirmed = true;
-      // A front-runner: the rank-1 arm of a group where some arm beats uniform and uniform ran.
-      const flags = JSON.parse(row.group_flags || '[]');
-      if (row.rank === 1 && !flags.includes('unscaled') && !flags.includes('anchorless')) {
-        seen.leader = true;
-        seen.oneSeed = (row.n_iqm ?? 0) < 2;
-      }
-      groups.set(row.group, seen);
+dash.calc('leaders', {
+  title: 'Who leads each task',
+  description: 'Per task group, the final-round arm ranked first by its own AUC, beside plain PPO (uniform). gap_vs_ppo: its AUC minus plain PPO\'s AUC over all of plain PPO\'s seeds. gap_same_seeds: the mean difference on the seeds both ran. starred: the leader ran fewer seeds than plain PPO, or there is no plain PPO to compare with. time_vs_ppo: its median run time divided by plain PPO\'s (arm_rounds.wall_vs_uniform). auc_equal_time and ppo_auc_equal_time: success when each gets only plain PPO\'s run time (arm_rounds.auc_equal_wall).',
+  inputs: ['leaderboard_r2', 'arm_rounds'],
+  fn: (leaderboard_r2, arm_rounds) => {
+    const cost = new Map(arm_rounds.filter((r) => r.round === FINAL_ROUND).map((r) => [r.arm, r]));
+    const num = (x) => (isNum(x) ? x : null);
+    const byGroup = new Map();
+    for (const row of leaderboard_r2) byGroup.set(row.group, [...(byGroup.get(row.group) ?? []), row]);
+    const out = [];
+    for (const [group, arms] of byGroup) {
+      const leader = arms.find((r) => r.rank === 1);
+      if (!leader) continue;
+      const ppo = arms.find((r) => r.method === 'uniform');
+      const ppoAuc = ppo && isNum(ppo.iqm_k) ? ppo.iqm_k : null;
+      out.push({
+        row_id: `lead-${group}`,
+        group,
+        config: leader.config,
+        method: leader.method,
+        score: leader.score,
+        auc: leader.iqm_k,
+        seeds: leader.n_iqm,
+        ppo_auc: ppoAuc,
+        ppo_seeds: ppo ? ppo.n_iqm : null,
+        gap_vs_ppo: ppoAuc === null || !isNum(leader.iqm_k) ? null : leader.iqm_k - ppoAuc,
+        gap_same_seeds: isNum(leader.raw_diff_vs_uniform) ? leader.raw_diff_vs_uniform : null,
+        starred: ppo === undefined || (leader.n_iqm ?? 0) < (ppo.n_iqm ?? 0),
+        time_vs_ppo: num(cost.get(leader.arm)?.wall_vs_uniform),
+        auc_equal_time: num(cost.get(leader.arm)?.auc_equal_wall),
+        ppo_auc_equal_time: ppo ? num(cost.get(ppo.arm)?.auc_equal_wall) : null,
+      });
     }
-    const all = [...groups.values()];
-    return [{
-      row_id: 'h0',
-      groups: all.length,
-      groups_with_finding: all.filter((g) => g.finding).length,
-      groups_with_unconfirmed: all.filter((g) => !g.finding && g.unconfirmed).length,
-      groups_with_leader: all.filter((g) => g.leader).length,
-      leaders_one_seed: all.filter((g) => g.leader && g.oneSeed).length,
-    }];
+    return out.sort((a, b) => (b.gap_vs_ppo ?? -Infinity) - (a.gap_vs_ppo ?? -Infinity));
   },
 });
 
@@ -364,119 +459,14 @@ dash.calc('counts', {
   }],
 });
 
-dash.calc('evidence_summary', {
-  title: 'How far the evidence has got',
-  description: 'Of the task groups on the final-round leaderboard, how many compare their arms on 3 or more common seeds (n_iqm), and the final round\'s runs per arm (runs_final_round / arms_final_round from the snapshot).',
-  inputs: ['leaderboard_r2', 'snapshot'],
-  fn: (leaderboard_r2, snapshot) => {
-    const seeds = new Map();
-    for (const row of leaderboard_r2) seeds.set(row.group, Math.max(seeds.get(row.group) ?? 0, row.n_iqm ?? 0));
-    const snap = snapshot[0] ?? {};
-    return [{
-      row_id: 'e0',
-      groups: seeds.size,
-      groups_ready: [...seeds.values()].filter((k) => k >= 3).length,
-      runs_per_arm: snap.arms_final_round ? snap.runs_final_round / snap.arms_final_round : null,
-    }];
-  },
-});
-
-dash.calc('help_summary', {
-  title: 'Where only a curriculum succeeded',
-  description: 'Final round, per task group: groups where uniform\'s AUC (iqm_k) is 0; of those, groups where some non-control arm has AUC above 0; and groups where no arm, controls included, has AUC above 0.',
-  inputs: ['leaderboard_r2'],
-  fn: (leaderboard_r2) => {
-    const groups = new Map();
-    for (const row of leaderboard_r2) {
-      const g = groups.get(row.group) ?? { uniform: null, curriculum: 0, any: 0 };
-      if (row.method === 'uniform') g.uniform = row.iqm_k;
-      else if (row.method !== 'point') g.curriculum = Math.max(g.curriculum, row.iqm_k ?? 0);
-      g.any = Math.max(g.any, row.iqm_k ?? 0);
-      groups.set(row.group, g);
-    }
-    const named = [...groups.entries()].filter(([, g]) => g.uniform !== null).sort(([a], [b]) => (a < b ? -1 : 1));
-    const zero = named.filter(([, g]) => g.uniform === 0);
-    const curriculumOnly = zero.filter(([, g]) => g.curriculum > 0).map(([name]) => name);
-    const none = named.filter(([, g]) => g.any === 0).map(([name]) => name);
-    return [{
-      row_id: 'h0',
-      groups: named.length,
-      uniform_zero: zero.length,
-      curriculum_only: curriculumOnly.length,
-      curriculum_only_groups: curriculumOnly.join(', ') || 'none',
-      none_learned: none.length,
-      none_learned_groups: none.join(', ') || 'none',
-    }];
-  },
-});
-
-dash.calc('score_summary', {
-  title: 'Score against the random score, by round',
-  description: 'Rows of the score_vs_random comparisons per round: how many pairs, how many were tested (verdict other than "not tested"), and the count of each verdict.',
-  inputs: ['contrasts'],
-  fn: (contrasts) => [0, 1, 2].map((round) => {
-    const rows = contrasts.filter((r) => r.family === 'score_vs_random' && r.round === round);
-    const count = (v) => rows.filter((r) => r.verdict === v).length;
-    return {
-      row_id: `s${round}`,
-      round,
-      round_name: ['Round 1', 'Round 2', 'Final round'][round],
-      pairs: rows.length,
-      tested: rows.filter((r) => r.verdict !== 'not tested').length,
-      better: count('better'),
-      worse: count('worse'),
-      no_clear_difference: count('no clear difference'),
-      no_signal: count('no signal'),
-    };
-  }),
-});
-
-dash.calc('trap_summary', {
-  title: 'Trap against its escapable twin',
-  description: 'Final round, configurations run on both maze_trap and maze_trap_twin: how many, and on how many each maze has an IQM AUC above 0.',
-  inputs: ['diagnostics'],
-  fn: (diagnostics) => {
-    const rows = diagnostics.filter((r) => r.kind === 'trap_vs_twin' && r.round === 2);
-    return [{
-      row_id: 't0',
-      configs: rows.length,
-      twin_learned: rows.filter((r) => r.twin_iqm_auc > 0).length,
-      trap_learned: rows.filter((r) => r.trap_iqm_auc > 0).length,
-    }];
-  },
-});
-
-dash.calc('dense_summary', {
-  title: 'Curricula on the dense-reward checks',
-  description: 'Final round: finalist arms on the dense tasks, how many had a verdict other than "not tested", the margin used, and uniform\'s own AUC on each dense task group.',
-  inputs: ['dense_check', 'leaderboard_r2'],
-  fn: (dense_check, leaderboard_r2) => {
-    const rows = dense_check.filter((r) => r.round === 2);
-    const groups = [...new Set(rows.map((r) => r.group))].sort();
-    const uniform = groups.map((g) => {
-      const u = leaderboard_r2.find((r) => r.group === g && r.method === 'uniform');
-      return `${g} ${u && typeof u.iqm_k === 'number' ? u.iqm_k.toFixed(2) : '—'}`;
-    });
-    return [{
-      row_id: 'd0',
-      arms: rows.length,
-      tested: rows.filter((r) => r.verdict !== 'not tested').length,
-      margin_abs: rows.length ? Math.abs(rows[0].margin) : null,
-      uniform_aucs: uniform.join(', ') || 'none',
-    }];
-  },
-});
-
-dash.calc('pruning_summary', {
-  title: 'Round 1 leader against the final front-runner',
-  description: 'Task groups where both the Round 1 leader and the final-round leader can be named (leader_same is true or false), and how many of those have the same arm.',
-  inputs: ['pruning_audit'],
-  fn: (pruning_audit) => [{
-    row_id: 'p0',
-    comparable: pruning_audit.filter((r) => r.leader_same === true || r.leader_same === false).length,
-    same: pruning_audit.filter((r) => r.leader_same === true).length,
-  }],
-});
+/** The task group the Task view opens on before a choice: groups that ran from Round 1 first,
+ *  then those whose final round has an arm above uniform, then the most final-round arms
+ *  (ties: by name). */
+function openingGroup(funnel, leaderboard_r2) {
+  const above = new Set(leaderboard_r2.filter((r) => r.raw_diff_vs_uniform > 0).map((r) => r.group));
+  return [...funnel].sort((a, b) => ((b.arms_r0 > 0) - (a.arms_r0 > 0)) || (above.has(b.group) - above.has(a.group))
+    || ((b.arms_r2 ?? 0) - (a.arms_r2 ?? 0)) || (a.group < b.group ? -1 : a.group > b.group ? 1 : 0))[0]?.group;
+}
 
 dash.calc('task_board', {
   title: 'Leaderboard of the chosen task group and round',
@@ -485,12 +475,7 @@ dash.calc('task_board', {
   fn: (leaderboard_r0, leaderboard_r1, leaderboard_r2, funnel) => {
     const params = dash.params();
     const round = Number(params.task_round ?? 2);
-    // No group chosen yet: prefer groups that ran from Round 1, then those whose final round
-    // has an arm above uniform, then the most final-round arms (ties: by name).
-    const above = new Set(leaderboard_r2.filter((r) => r.raw_diff_vs_uniform > 0).map((r) => r.group));
-    const opening = [...funnel].sort((a, b) => ((b.arms_r0 > 0) - (a.arms_r0 > 0)) || (above.has(b.group) - above.has(a.group))
-      || ((b.arms_r2 ?? 0) - (a.arms_r2 ?? 0)) || (a.group < b.group ? -1 : a.group > b.group ? 1 : 0))[0];
-    const group = params.task_group ?? opening?.group;
+    const group = params.task_group ?? openingGroup(funnel, leaderboard_r2);
     return [leaderboard_r0, leaderboard_r1, leaderboard_r2][round].filter((r) => r.group === group);
   },
 });
@@ -510,7 +495,7 @@ dash.calc('matrix_cells', {
       if (!cells.has(key)) {
         cells.set(key, {
           method: row.method, score, arms: new Set(), groups: new Set(), finalGroups: new Set(),
-          finalArms: 0, furthest: -1, furthestName: null, best: null, k: null,
+          finalArms: 0, furthest: -1, furthestName: null, best: null, k: null, bestAuc: null, bestRuns: null,
           evidence: null, statuses: null, evidenceVerdict: null, evidenceK: null, sweepFinished: null,
         });
       }
@@ -538,6 +523,10 @@ dash.calc('matrix_cells', {
       if (row.round === final) {
         cell.finalGroups.add(row.group);
         cell.finalArms += 1;
+        if (isNum(row.iqm_auc) && (cell.bestAuc === null || row.iqm_auc > cell.bestAuc)) {
+          cell.bestAuc = row.iqm_auc;
+          cell.bestRuns = row.seeds_ok ?? null;
+        }
         const value = row.normalised;
         if (group && typeof value === 'number' && (cell.best === null || value > cell.best)) {
           cell.best = value;
@@ -557,6 +546,8 @@ dash.calc('matrix_cells', {
       furthest_round: cell.furthest,
       furthest_round_name: cell.furthestName,
       best_normalised: cell.best,
+      best_success: cell.bestAuc,
+      best_success_runs: cell.bestRuns,
       k: cell.k,
       evidence: cell.evidence,
       statuses: cell.statuses,
@@ -579,55 +570,6 @@ dash.calc('explorer_groups', {
       && (!params.ex_method || r.method === params.ex_method)
       && (!params.ex_score || (r.score ?? '-') === params.ex_score));
     return groupArms(rows, byKeys(params.ex_by ?? ['method']), round);
-  },
-});
-
-dash.calc('cost_shares', {
-  title: 'Share of env steps not spent training',
-  description: 'Per method and per score: env steps charged for walks, screening and scouting, divided by all env steps charged to the runs.',
-  inputs: ['cost'],
-  fn: (cost) => cost
-    .filter((r) => r.kind === 'method' || r.kind === 'score')
-    .map((r) => ({
-      row_id: r.row_id,
-      kind: r.kind,
-      key: r.key,
-      extra_step_share: r.env_steps_total > 0
-        ? (r.env_steps_walk + r.env_steps_screen + r.env_steps_scout) / r.env_steps_total
-        : null,
-    })),
-});
-
-dash.calc('health_by_method', {
-  title: 'PPO health by method, one round',
-  description: 'Per method, over the ok sweep runs of the chosen round: the median of the last logged approximate KL, clip fraction and explained variance (over the runs that have them) and the median env steps per second.',
-  inputs: ['runs'],
-  fn: (runs) => {
-    const round = Number(dash.params().cost_round ?? 2);
-    const mid = (values) => {
-      const found = values.filter((v) => typeof v === 'number').sort((a, b) => a - b);
-      const n = found.length;
-      if (n === 0) return null;
-      return n % 2 ? found[(n - 1) / 2] : (found[n / 2 - 1] + found[n / 2]) / 2;
-    };
-    const methods = new Map();
-    for (const run of runs) {
-      if (run.kind !== 'sweep' || run.status !== 'ok' || run.round !== round) continue;
-      if (!methods.has(run.method)) methods.set(run.method, []);
-      methods.get(run.method).push(run);
-    }
-    return [...methods.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([method, rows], i) => ({
-      row_id: `p${i}`,
-      method,
-      round,
-      round_name: rows[0].round_name,
-      n_runs: rows.length,
-      n_with_health: rows.filter((r) => typeof r.ppo_approx_kl === 'number').length,
-      approx_kl_median: mid(rows.map((r) => r.ppo_approx_kl)),
-      clip_frac_median: mid(rows.map((r) => r.ppo_clip_frac)),
-      explained_var_median: mid(rows.map((r) => r.ppo_explained_var)),
-      steps_per_s_median: mid(rows.map((r) => r.steps_per_s)),
-    }));
   },
 });
 
@@ -692,10 +634,10 @@ const RESETS = {
 document.addEventListener('click', (event) => {
   const target = event.target.closest('[data-tab], [data-g], [data-gt], [data-set]');
   if (!target) return;
-  if (target.dataset.tab) {
-    showTab(target.dataset.tab, true);
-  } else if (target.dataset.set) {
-    dash.setParams(JSON.parse(target.dataset.set));
+  if (target.dataset.tab || target.dataset.set) {
+    // A link may do both: pick a task, then open the tab that shows it.
+    if (target.dataset.set) dash.setParams(JSON.parse(target.dataset.set));
+    if (target.dataset.tab) showTab(target.dataset.tab, true);
   } else {
     event.preventDefault();
     glossaryTarget = target.dataset.g ? { key: target.dataset.g } : { title: target.dataset.gt };
@@ -725,20 +667,6 @@ window.addEventListener('beforeprint', () => {
 window.addEventListener('afterprint', () => { showTab(currentTab, false); });
 
 dash.onData(() => {
-  // The provisional banner is stored visible and stays up unless the snapshot itself proves
-  // otherwise: hidden only when the sweep finished AND the statuses are authoritative, and
-  // each of its two reasons only when its own flag is true. Loading, a failed load, no row
-  // or a value that is not a boolean all leave it showing.
-  const snapshot = dash.data('snapshot');
-  const s = snapshot.status === 'ok' && snapshot.data.length ? snapshot.data[0] : {};
-  const [finished, authoritative] = [s.sweep_finished === true, s.statuses_authoritative === true];
-  setHidden('#provisional-banner', finished && authoritative);
-  const headline = dash.data('headline');
-  const findings = headline.status === 'ok' && headline.data.length ? headline.data[0].groups_with_finding : 0;
-  setHidden('#lede-findings', !(findings > 0));
-  setHidden('#lede-none', findings > 0);
-  setHidden('#banner-unfinished', finished);
-  setHidden('#banner-inferred', authoritative);
   document.querySelectorAll('select[data-param]:not([data-draw])').forEach((sel) => {
     if (document.activeElement !== sel) sel.value = String(param(sel.dataset.param) ?? '');
   });
@@ -803,7 +731,13 @@ function appendArm(el, parts) {
       const kind = part.key.slice(0, part.key.indexOf(':'));
       const chip = document.createElement('span');
       chip.className = kind === 'method' ? 'rs-chip rs-chip-m' : kind === 'score' ? 'rs-chip rs-chip-s' : 'rs-task';
-      chip.append(glossaryLink(part.text, { key: part.key }));
+      const link = glossaryLink(part.text, { key: part.key });
+      // A long task name may break after an underscore, never inside a word.
+      if (kind === 'task' && part.text.includes('_')) {
+        link.replaceChildren(...part.text.split('_').flatMap((w, i, all) => (
+          i < all.length - 1 ? [document.createTextNode(`${w}_`), document.createElement('wbr')] : [document.createTextNode(w)])));
+      }
+      chip.append(link);
       box.append(chip);
       last = kind;
     } else if (part.text.trim() !== '/') {
@@ -830,6 +764,7 @@ const TEXT_FORMATS = {
   int: fmtInt,
   auc: fmtAuc,
   signed: fmtSigned,
+  times: fmtTimes,
   pct: fmtPct,
   p: fmtP,
   num: (v) => fixed(v, 3),
@@ -881,11 +816,36 @@ function fillCell(td, fmt, field, row) {
     td.append(tag);
   } else if (fmt === 'interval') {
     td.textContent = isNum(row.ci_low) && isNum(row.ci_high) ? `${fmtAuc(row.ci_low)} to ${fmtAuc(row.ci_high)}` : DASH;
-  } else if (fmt === 'leader') {
-    if (hasBestArm(row)) appendArm(td, nameParts({ config: value, method: row.method, score: row.score }));
-    else td.textContent = jsonList(row.group_flags).includes('anchorless') ? 'none: no plain-PPO run to compare with' : 'none: no run beat plain PPO';
+  } else if (fmt === 'leadername') {
+    appendArm(td, nameParts({ config: value, method: row.method, score: row.score }));
+    if (row.starred === true) {
+      const star = document.createElement('span');
+      star.className = 'rs-star';
+      star.title = 'Fewer runs than plain PPO';
+      star.textContent = ' *';
+      td.append(star);
+    }
+  } else if (fmt === 'confidence') {
+    const tag = document.createElement('span');
+    tag.className = `rs-tag ${value === 'high' ? 'rs-tag-ok' : value === 'medium' ? 'rs-tag-warn' : ''}`;
+    tag.append(glossaryLink(`${value} confidence`, { key: 'concept:confidence' }));
+    td.append(tag);
+  } else if (fmt === 'tierlink') {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'rs-linkbtn';
+    button.dataset.tab = TIER_TAB[value] ?? 'task';
+    button.dataset.set = JSON.stringify({ task_group: row.group });
+    button.textContent = TIER_WORDS[value] ?? 'Results by task';
+    td.append(button);
+  } else if (fmt === 'setting') {
+    td.textContent = readableSetting(value);
+  } else if (fmt === 'status') {
+    td.textContent = statusText(value);
+  } else if (fmt === 'armlabel') {
+    td.textContent = configOf(value);
   } else if (fmt === 'bestarm') {
-    td.textContent = hasBestArm(row) ? String(value) : DASH;
+    td.textContent = value === null || value === undefined ? DASH : String(value);
   } else if (fmt === 'pick') {
     td.append(pickButton(String(value), { ex_pick: value, ex_arm: null }));
   } else if (fmt === 'pickarm') {
@@ -1069,8 +1029,6 @@ function drawValue(source) {
 }
 
 dash.draw('snap', drawValue('snapshot'));
-dash.draw('headline', drawValue('headline'));
-
 function drawSelect(source, options) {
   return (sel) => {
     const got = dash.data(source);
@@ -1102,13 +1060,6 @@ dash.draw('score-select', drawSelect('overall', (rows) => [
 dash.draw('explorer-pick', (el) => {
   el.textContent = param('ex_pick') ?? 'none yet: select a group above';
 });
-dash.draw('task-flags', (el) => {
-  const got = dash.data('task_board');
-  if (got.status === 'loading') return;
-  const row = got.status === 'ok' ? got.data[0] : null;
-  if (!row) el.textContent = DASH;
-  else el.textContent = jsonList(row.group_flags).length ? flagsText(row.group_flags) : 'none';
-});
 dash.draw('explorer-arm', (el) => {
   el.textContent = param('ex_arm') ?? 'none yet: select an arm above';
 });
@@ -1127,11 +1078,6 @@ dash.draw('tbl-board', (el) => drawTable(el, 'task_board', {
   sort: (a, b) => a.rank - b.rank,
   empty: 'No arm of this task group has an ok run in this round.',
 }));
-dash.draw('tbl-overall', (el) => drawTable(el, 'overall', {
-  filter: (r) => r.n_groups_final > 0,
-  sort: chain(desc('iqm_normalised'), byText('config')),
-  empty: 'No configuration has final-round results yet.',
-}));
 dash.draw('tbl-method-effect', (el) => drawTable(el, 'method_effect', {
   filter: inGroup('q_group'),
   sort: chain(byText('group'), desc('best_normalised'), byText('method')),
@@ -1141,34 +1087,12 @@ dash.draw('tbl-score-effect', (el) => drawTable(el, 'score_effect', {
   sort: chain(byText('group'), byText('method'), desc('best_normalised'), byText('score_label')),
 }));
 dash.draw('tbl-contrasts', (el) => drawTable(el, 'contrasts', {
-  filter: (r) => r.family === param('q_family') && inGroup('q_group')(r),
+  // Rows with no round compared nothing (the pair never shared a round): leave them out. The
+  // inverted view sets real scores against their inverted copy, so the random control is not one.
+  filter: (r) => r.family === param('q_family') && inGroup('q_group')(r) && r.round !== null
+    && !(r.family === 'score_vs_inverted' && r.a_value === 'random'),
   sort: chain(byText('group'), byText('method'), byText('contrast')),
   empty: 'No pair of this kind for this choice.',
-}));
-dash.draw('tbl-variants', (el) => drawTable(el, 'task_variants', {
-  filter: atRound('q_round'),
-  sort: chain(byText('task'), byText('config'), byText('group')),
-  empty: 'No configuration is on the leaderboard of two variants of one task in this round.',
-}));
-dash.draw('tbl-trap', (el) => drawTable(el, 'diagnostics', {
-  filter: (r) => r.kind === 'trap_vs_twin' && atRound('q_round')(r),
-  sort: desc('diff_trap_minus_twin'),
-  empty: 'No configuration ran on both mazes in this round.',
-}));
-dash.draw('tbl-ic', (el) => drawTable(el, 'diagnostics', {
-  filter: (r) => r.kind === 'ic' && atRound('q_round')(r) && inGroup('q_group')(r),
-  sort: chain(byText('group'), byText('config')),
-  empty: 'No ok run on a diagnostic maze for this choice.',
-}));
-dash.draw('tbl-dense', (el) => drawTable(el, 'dense_check', {
-  filter: inGroup('q_group'),
-  sort: chain(byText('group'), desc('mean_diff_vs_uniform')),
-  empty: 'No finalist on a dense task for this choice yet.',
-}));
-dash.draw('tbl-pruning', (el) => drawTable(el, 'pruning_audit', { sort: byText('group') }));
-dash.draw('tbl-agreement', (el) => drawTable(el, 'metric_agreement', {
-  sort: byText('group'),
-  empty: 'No task group has three finalists and a scale yet.',
 }));
 dash.draw('tbl-explorer-groups', (el) => drawTable(el, 'explorer_groups', {
   selected: (r) => r.group_key === param('ex_pick'),
@@ -1197,97 +1121,117 @@ dash.draw('tbl-explorer-runs', (el) => drawTable(el, 'runs', {
   sort: (a, b) => a.seed - b.seed,
   empty: 'Select an arm in the table above.',
 }));
-dash.draw('tbl-cost-method', (el) => drawTable(el, 'cost', {
-  filter: (r) => r.kind === 'method', sort: desc('worker_s'),
-}));
-dash.draw('tbl-cost-score', (el) => drawTable(el, 'cost', {
-  filter: (r) => r.kind === 'score', sort: desc('worker_s'),
-}));
-dash.draw('tbl-health', (el) => drawTable(el, 'health_by_method', {
-  empty: 'No ok run in this round yet.',
-}));
-dash.draw('tbl-notok', (el) => drawTable(el, 'cost', {
-  filter: (r) => r.kind === 'not_ok',
-  sort: desc('n_runs'),
-  empty: 'Every sweep run in this snapshot is ok.',
-}));
 
 // --- drawings: charts ------------------------------------------------------------------------------
 
+/** `text` cut with an ellipsis so it fits in `maxWidth` px as drawn in the svg. */
+function fitText(svg, text, maxWidth, cls) {
+  if (textWidth(svg, [text], cls) <= maxWidth) return text;
+  let cut = text.length;
+  while (cut > 1 && textWidth(svg, [`${text.slice(0, cut)}…`], cls) > maxWidth) cut -= 1;
+  return `${text.slice(0, cut)}…`;
+}
+
+const runsWord = (n) => `${fmtInt(n)} run${n === 1 ? '' : 's'}`;
+
 dash.draw('forest', (el) => {
   if (!ready(el, 'task_board')) return;
-  const rows = forestRows(dash.data('task_board').data, param('task_top'));
+  const board = dash.data('task_board').data;
+  const rows = forestRows(board, param('task_top'));
   if (rows.length === 0) {
-    message(el, 'No arm of this task group has an ok run in this round.');
+    message(el, 'No arm of this task has a finished run in this round.');
     return;
   }
   el.replaceChildren();
-  const control = (r) => CONTROL_METHODS.includes(r.method);
-  const names = rows.map((r) => `${r.rank}. ${configText(r)}${control(r) ? ' (control)' : ''}`);
-  // The verdict is printed only when there is one: "1 seed — no verdict" on every row says nothing.
-  const values = rows.map((r) => `${fmtAuc(r.iqm_k)} · ${seedsText(r.n_iqm)}${r.verdict && !NO_VERDICT.includes(r.verdict) ? ` · ${verdictText(r.verdict, r.claim, r.evidence, r.statuses, true, r.sweep_finished)}` : ''}`);
-  const top = rows[0];
+  const groups = mergeSameRuns(rows).map((g) => {
+    const rep = g.rows[0];
+    const name = readableArm(rep);
+    const ranks = g.rows.map((r) => r.rank);
+    const rankText = ranks.length > 1 ? `${Math.min(...ranks)}–${Math.max(...ranks)}.` : `${rep.rank}.`;
+    const control = CONTROL_METHODS.includes(rep.method);
+    const scores = g.rows.map((r) => readableArm(r).detail);
+    return {
+      rep,
+      control,
+      title: `${control ? '' : `${rankText} `}${name.title}`,
+      detail: g.rows.length > 1 ? `${g.rows.length} scores, same result (hover to list them)` : name.detail,
+      scores,
+      runs: jsonList(rep.aucs_iqm).filter(isNum),
+    };
+  });
+  const ppo = board.find((r) => r.method === 'uniform');
+  const ppoRuns = ppo ? jsonList(ppo.aucs_iqm).filter(isNum) : [];
   const { svg, width, tip, resize } = chartSvg(
     el, 100,
-    `Leaderboard of ${top.group} in the ${top.round_name}: IQM AUC, 95% interval and per-seed AUC of ${rows.length} arms. ${hasBestArm(top) ? `Leading: ${configText(top)} at ${fmtAuc(top.iqm_k)} over ${seedsText(top.n_iqm)}` : `No leading arm: ${flagsText(top.group_flags)}`}.`,
+    `AUC of each arm in the ${rows[0].round_name} of ${rows[0].group}, each run and the interquartile mean of its runs, on a 0 to 1 scale. ${groups.filter((g) => !g.control).slice(0, 3).map((g) => `${g.title}: ${fmtAuc(g.rep.iqm_k)} over ${runsWord(g.runs.length)}`).join('; ')}.${ppo ? ` Plain PPO: ${fmtAuc(ppo.iqm_k)} over ${runsWord(ppoRuns.length)}.` : ''}`,
   );
-  const oneLine = textWidth(svg, names) + textWidth(svg, values, 'rs-dim') + 16 <= width;
-  const [labelH, marksH, gap, topPad, axisH] = [oneLine ? 16 : 32, 18, 8, 20, 26];
-  const rowH = labelH + marksH + gap;
-  const height = topPad + rows.length * rowH + axisH;
-  resize(height);
-  const seeds = rows.map((r) => jsonList(r.aucs_iqm).filter(isNum));
-  const all = rows.flatMap((r, i) => [r.iqm_k, r.ci_low, r.ci_high, ...seeds[i]]).filter(isNum);
-  let [low, high] = d3.extent(all);
-  if (low === high) [low, high] = [Math.max(0, low - 0.05), Math.max(0, low - 0.05) + 0.1];
-  const edge = textWidth(svg, [d3.format('.3f')(high)], 'rs-dim') / 2 + 4;
-  const x = d3.scaleLinear().domain([low, high]).nice().range([edge, width - edge]);
-  const ticks = x.ticks(Math.max(2, Math.floor((width - 2 * edge) / 80)));
-  // As many decimals as the tick step needs, so no two ticks print the same number.
-  const tickFormat = d3.format(`.${Math.max(2, d3.precisionFixed(ticks.length > 1 ? ticks[1] - ticks[0] : 0.01))}f`);
-  const bottom = topPad + rows.length * rowH;
+  const wide = width >= 640;
+  const values = groups.map((g) => `${fmtAuc(g.rep.iqm_k)} · ${runsWord(g.runs.length)}`);
+  const valueW = textWidth(svg, values, 'rs-dim') + 12;
+  const labelW = wide
+    ? Math.min(width * 0.36, Math.max(...groups.map((g) => Math.max(textWidth(svg, [g.title]), textWidth(svg, [g.detail], 'rs-dim')))) + 16)
+    : 0;
+  const [left, right] = [labelW + 8, width - valueW - 8];
+  const rowH = wide ? 42 : 62;
+  const markY = wide ? 21 : 46;
+  const topPad = 46;
+  const bottom = topPad + groups.length * rowH;
+  resize(bottom + 34);
+  const x = d3.scaleLinear().domain([0, 1]).range([left, right]);
+  const ticks = [0, 0.25, 0.5, 0.75, 1];
+
   svg.append('g').selectAll('line').data(ticks).join('line').attr('class', 'rs-gridline')
     .attr('x1', x).attr('x2', x).attr('y1', topPad).attr('y2', bottom);
+  svg.append('g').attr('class', 'rs-axis').attr('transform', `translate(0,${topPad})`)
+    .call(d3.axisTop(x).tickValues(ticks).tickFormat(d3.format('.2f')).tickSizeOuter(0));
   svg.append('g').attr('class', 'rs-axis').attr('transform', `translate(0,${bottom})`)
-    .call(d3.axisBottom(x).tickValues(ticks).tickFormat(tickFormat).tickSizeOuter(0));
-  const uniform = rows.find((r) => r.method === 'uniform');
-  if (uniform && isNum(uniform.iqm_k)) {
-    const ux = x(uniform.iqm_k);
-    svg.append('line').attr('x1', ux).attr('x2', ux).attr('y1', topPad - 4).attr('y2', bottom)
-      .style('stroke', 'var(--cds-chart-reference)');
-    svg.append('text').attr('class', 'rs-dim').attr('y', topPad - 8)
-      .attr('x', Math.min(Math.max(ux, 30), width - 30)).attr('text-anchor', 'middle')
-      .text('uniform');
+    .call(d3.axisBottom(x).tickValues(ticks).tickFormat(d3.format('.2f')).tickSizeOuter(0));
+  svg.append('text').attr('class', 'rs-dim').attr('x', right).attr('y', bottom + 30)
+    .attr('text-anchor', 'end').text('AUC (0 = never succeeded, 1 = succeeded from the first step)');
+  if (ppo && isNum(ppo.iqm_k)) {
+    const px = x(ppo.iqm_k);
+    svg.append('line').attr('x1', px).attr('x2', px).attr('y1', topPad - 6).attr('y2', bottom)
+      .style('stroke', 'var(--cds-chart-reference)').attr('stroke-width', 1.5);
+    svg.append('text').attr('class', 'rs-dim').attr('y', 12)
+      .attr('x', Math.min(Math.max(px, left + 60), right - 60)).attr('text-anchor', 'middle')
+      .text(`plain PPO ${fmtAuc(ppo.iqm_k)}`);
   }
-  const row = svg.append('g').selectAll('g').data(rows).join('g')
-    .attr('transform', (r, i) => `translate(0,${topPad + i * rowH})`);
-  row.append('text').attr('class', 'rs-halo').attr('x', 0).attr('y', 12).text((r, i) => names[i]);
-  row.append('text').attr('class', 'rs-dim rs-halo').text((r, i) => values[i])
-    .attr('x', oneLine ? width : 0).attr('y', oneLine ? 12 : 28)
-    .attr('text-anchor', oneLine ? 'end' : 'start');
-  const mid = labelH + marksH / 2;
-  const colour = (r) => (control(r) ? dash.colors[1] : dash.colors[0]);
-  row.filter((r) => isNum(r.ci_low) && isNum(r.ci_high)).append('line')
-    .attr('x1', (r) => x(r.ci_low)).attr('x2', (r) => x(r.ci_high)).attr('y1', mid).attr('y2', mid)
-    .attr('stroke-width', 2).attr('stroke-linecap', 'round').style('stroke', colour);
-  row.each(function drawSeeds(r, i) {
-    d3.select(this).selectAll('circle.rs-seed').data(seeds[i]).join('circle')
-      .attr('class', 'rs-seed').attr('cx', x).attr('cy', mid).attr('r', 3)
-      .style('fill', 'var(--cds-chart-muted)').style('stroke', 'var(--color-bg)');
+
+  const row = svg.append('g').selectAll('g').data(groups).join('g')
+    .attr('transform', (g, i) => `translate(0,${topPad + i * rowH})`);
+  row.filter((g, i) => i % 2 === 1).append('rect').attr('x', 0).attr('width', width).attr('height', rowH)
+    .style('fill', 'var(--rs-tint)').style('opacity', 0.5);
+  const textX = wide ? 0 : left;
+  const textMax = wide ? labelW - 8 : right - left;
+  row.append('text').attr('class', 'rs-halo').attr('x', textX).attr('y', wide ? 17 : 16)
+    .text((g) => fitText(svg, g.title, textMax));
+  row.append('text').attr('class', 'rs-dim').attr('x', textX).attr('y', wide ? 33 : 31)
+    .text((g) => fitText(svg, g.detail, textMax, 'rs-dim'));
+  row.append('text').attr('class', 'rs-dim').attr('x', width).attr('y', markY + 4)
+    .attr('text-anchor', 'end').text((g, i) => values[i]);
+  const colour = (g) => (g.control ? 'var(--cds-chart-muted)' : dash.colors[0]);
+  row.filter((g) => g.runs.length > 1).append('line')
+    .attr('x1', (g) => x(d3.min(g.runs))).attr('x2', (g) => x(d3.max(g.runs)))
+    .attr('y1', markY).attr('y2', markY).attr('stroke-width', 2).attr('stroke-linecap', 'round')
+    .style('stroke', colour).style('opacity', 0.45);
+  row.each(function drawRuns(g) {
+    d3.select(this).selectAll('circle.rs-seed').data(g.runs).join('circle')
+      .attr('class', 'rs-seed').attr('cx', x).attr('cy', markY).attr('r', 3.5)
+      .style('fill', 'var(--color-bg)').style('stroke', colour(g)).attr('stroke-width', 1.5);
   });
-  row.append('circle').attr('cx', (r) => x(r.iqm_k)).attr('cy', mid).attr('r', 5)
+  row.filter((g) => isNum(g.rep.iqm_k)).append('circle')
+    .attr('cx', (g) => x(g.rep.iqm_k)).attr('cy', markY).attr('r', 6)
     .style('fill', colour).style('stroke', 'var(--color-bg)').attr('stroke-width', 2);
   hover(
-    row.append('rect').attr('class', 'rs-hit rs-focus').attr('width', width).attr('height', rowH - 2),
+    row.append('rect').attr('class', 'rs-hit rs-focus').attr('width', width).attr('height', rowH),
     tip,
-    (r) => [
-      armText(r),
-      `IQM AUC ${fmtAuc(r.iqm_k)} over ${seedsText(r.n_iqm)}`,
-      isNum(r.ci_low) ? `95% interval ${fmtAuc(r.ci_low)} to ${fmtAuc(r.ci_high)}` : 'no interval: one seed',
-      `each seed: ${TEXT_FORMATS.list(r.aucs_iqm)}`,
-      r.verdict
-        ? `vs uniform: ${verdictText(r.verdict, r.claim, r.evidence, r.statuses, true, r.sweep_finished)} (${seedsText(r.k)} compared${isNum(r.p_bh) ? `, adjusted p ${fmtP(r.p_bh)}` : ''})`
-        : control(r) ? 'a control' : 'not compared with uniform',
+    (g) => [
+      g.title,
+      ...(g.scores.length > 1 ? [`scores with the same result: ${g.scores.join(', ')}`] : [g.detail]),
+      `AUC ${fmtAuc(g.rep.iqm_k)} (interquartile mean) over ${runsWord(g.runs.length)}; each run: ${g.runs.map(fmtAuc).join(', ') || DASH}`,
+      g.control ? 'a control'
+        : isNum(g.rep.raw_diff_vs_uniform) ? `lead over plain PPO on the same seeds: ${fmtSigned(g.rep.raw_diff_vs_uniform)}`
+          : 'no seed in common with plain PPO',
     ],
   );
 });
@@ -1307,7 +1251,7 @@ dash.draw('curves', (el) => {
       const y = jsonList(curve.iqm_success);
       const [lo, hi] = [jsonList(curve.ci_low), jsonList(curve.ci_high)];
       return {
-        name: `${configText(r)}${control(r) ? ' (control)' : ''}, ${seedsText(curve.n_seeds)}`,
+        name: (() => { const n = readableArm(r); return `${n.title}${control(r) ? '' : `, ${n.detail}`}, ${runsWord(curve.n_seeds)}`; })(),
         colour: control(r) ? 'var(--cds-chart-muted)' : dash.colors[nextColour++],
         dashed: r.method === 'point',
         points: steps.map((s, i) => ({ step: s, y: y[i], lo: lo[i], hi: hi[i] })),
@@ -1329,7 +1273,7 @@ dash.draw('curves', (el) => {
   const height = 280;
   const { svg, width, tip } = chartSvg(
     el, height,
-    `Learning curves, eval success against env steps charged: ${series.map((s) => `${s.name}, ends at ${fmtAuc(s.points[s.points.length - 1].y)}`).join('; ')}.`,
+    `Learning curves, success rate against environment steps: ${series.map((s) => `${s.name}, ends at ${fmtAuc(s.points[s.points.length - 1].y)}`).join('; ')}.`,
   );
   const yTicks = [0, 0.25, 0.5, 0.75, 1];
   const yFormat = d3.format('.2f');
@@ -1343,12 +1287,12 @@ dash.draw('curves', (el) => {
   svg.append('g').attr('class', 'rs-axis').selectAll('text').data(yTicks).join('text')
     .attr('x', left - 6).attr('y', y).attr('dy', '0.32em').attr('text-anchor', 'end').text(yFormat);
   svg.append('text').attr('class', 'rs-dim').attr('x', 0).attr('y', 12)
-    .text('eval success, IQM over seeds');
+    .text('success rate');
   const xTicks = x.ticks(Math.max(2, Math.floor((width - left - rightPad) / 90)));
   svg.append('g').attr('class', 'rs-axis').attr('transform', `translate(0,${height - bottomPad})`)
     .call(d3.axisBottom(x).tickValues(xTicks).tickFormat(d3.format('~s')).tickSizeOuter(0));
   svg.append('text').attr('class', 'rs-dim').attr('x', width - rightPad).attr('y', height - 4)
-    .attr('text-anchor', 'end').text('env steps charged');
+    .attr('text-anchor', 'end').text('environment steps');
   const area = d3.area().defined((p) => isNum(p.lo) && isNum(p.hi))
     .x((p) => x(p.step)).y0((p) => y(p.lo)).y1((p) => y(p.hi));
   const line = d3.line().defined((p) => isNum(p.y)).x((p) => x(p.step)).y((p) => y(p.y));
@@ -1366,7 +1310,7 @@ dash.draw('curves', (el) => {
     const at = Math.max(0, Math.min(maxStep, x.invert(px)));
     rule.attr('x1', x(at)).attr('x2', x(at)).attr('visibility', 'visible');
     tip.show(event, [
-      `nearest checkpoint to ${stepText(at)} env steps charged`,
+      `nearest checkpoint to ${stepText(at)} environment steps`,
       // Arms are charged different steps for the same checkpoint: each line names its own.
       ...series.map((s) => {
         const p = s.points[nearestIndex(s.points.map((q) => q.step), at)];
@@ -1379,28 +1323,6 @@ dash.draw('curves', (el) => {
     .attr('height', height - topPad - bottomPad)
     .on('pointerenter pointermove focus', show)
     .on('pointerleave blur', () => { rule.attr('visibility', 'hidden'); tip.hide(); });
-});
-
-dash.draw('cost-bars', (el) => {
-  if (!ready(el, 'cost')) return;
-  const kind = el.dataset.kind;
-  const rows = dash.data('cost').data.filter((r) => r.kind === kind)
-    .sort((a, b) => b.worker_s - a.worker_s);
-  if (rows.length === 0) {
-    message(el, 'No run with a wall time yet.');
-    return;
-  }
-  el.replaceChildren();
-  const bars = rows.map((r) => {
-    const text = `${fmtHours(r.worker_s)}${isNum(r.attributed_usd) ? `, about ${fmtUsd(r.attributed_usd)}` : ''}`;
-    return {
-      name: String(r.key),
-      value: r.worker_s,
-      text,
-      tip: [`${r.key}: ${text}`, `${fmtPct(r.worker_share)} of the timed worker time`, `${fmtInt(r.n_runs_timed)} of ${fmtInt(r.n_runs)} runs have a wall time`],
-    };
-  });
-  horizontalBars(el, bars, `Worker time by ${kind}, largest first: ${bars.slice(0, 5).map((b) => `${b.name} ${b.text}`).join('; ')}.`);
 });
 
 dash.draw('heatmap', (el) => {
@@ -1416,8 +1338,8 @@ dash.draw('heatmap', (el) => {
   const scores = [...new Set(cells.map((c) => c.score))].sort();
   const byKey = new Map(cells.map((c) => [`${c.method} | ${c.score}`, c]));
   const second = (c) => (oneGroup
-    ? (isNum(c.best_normalised) ? fixed(c.best_normalised, 2) : DASH)
-    : `${fmtInt(c.n_groups_final)} of ${fmtInt(c.n_groups)}`);
+    ? (isNum(c.best_success) ? `best AUC ${fmtAuc(c.best_success)}, ${fmtInt(c.best_success_runs)} run${c.best_success_runs === 1 ? '' : 's'}` : 'not in final')
+    : `${fmtInt(c.n_groups_final)} of ${fmtInt(c.n_groups)} tasks`);
   const { svg, width, tip, resize } = chartSvg(
     el, 100,
     `Furthest round reached by each of ${cells.length} method and score pairs, for ${cells[0].scope}: ${ROUND_NAMES.map((name, r) => `${cells.filter((c) => c.furthest_round === r).length} stopped at ${name}`).join(', ')}.`,
@@ -1459,8 +1381,7 @@ dash.draw('heatmap', (el) => {
       `furthest round: ${d.cell.furthest_round_name}`,
       `${fmtInt(d.cell.n_arms)} arms in ${fmtInt(d.cell.n_groups)} task groups`,
       `in the final round in ${fmtInt(d.cell.n_groups_final)} task groups (${fmtInt(d.cell.n_final_arms)} arms)`,
-      `evidence at that round: ${evidenceText(d.cell.evidence, d.cell.statuses, d.cell.sweep_finished, d.cell.evidence_verdict, d.cell.evidence_k) || DASH}`,
-      ...(oneGroup ? [`best final-round normalised score: ${fixed(d.cell.best_normalised, 3)}${isNum(d.cell.k) ? `, compared with uniform on ${seedsText(d.cell.k)}` : ''}`] : []),
+      ...(oneGroup && isNum(d.cell.best_success) ? [`best final-round AUC: ${fmtAuc(d.cell.best_success)} over ${runsWord(d.cell.best_success_runs)}`] : []),
     ]);
     hit.on('click', (event, d) => choose(d))
       .on('keydown', (event, d) => {
@@ -1484,7 +1405,6 @@ function drawValueAt(el) {
   el.textContent = row ? TEXT_FORMATS[el.dataset.fmt ?? 'text'](row[el.dataset.field]) : DASH;
 }
 dash.draw('calc-value', drawValueAt);
-dash.draw('calc-list', drawValueAt);
 dash.draw('counts', drawValueAt);
 
 /** Glossary rows by key, and each task's family and place in the glossary's order. */
@@ -1613,13 +1533,8 @@ dash.draw('task-card', (el) => {
   el.replaceChildren(...parts);
 });
 
-dash.draw('tbl-leaders', (el) => drawTable(el, 'leaderboard_r2', {
-  filter: (r) => r.rank === 1,
-  sort: (a, b) => (hasBestArm(b) - hasBestArm(a)) || ((b.raw_diff_vs_uniform ?? -Infinity) - (a.raw_diff_vs_uniform ?? -Infinity)),
+dash.draw('tbl-leaders', (el) => drawTable(el, 'leaders', {
   empty: 'No task group has final-round results yet.',
-}));
-dash.draw('tbl-score-summary', (el) => drawTable(el, 'score_summary', {
-  sort: (a, b) => b.round - a.round,
 }));
 
 dash.draw('field-strip', (el) => {
@@ -1710,41 +1625,7 @@ dash.draw('field-strip', (el) => {
     .attr('x', (d) => width - right + 8 + d.i * slotW).attr('y', rowH / 2 - 4).attr('width', slotW - 3).attr('height', 8).attr('rx', 1.5)
     .style('fill', (d) => (d.filled ? 'var(--color-fg-muted)' : 'none'))
     .style('stroke', 'var(--color-fg-muted)').attr('stroke-width', 0.8);
-  slot.append('title').text('seeds per arm, of 5 planned');
-});
-
-/** How close to the front-runner counts as "close" in the seen-once list, in AUC. */
-const CLOSE_AUC = 0.05;
-
-dash.draw('seen-once', (el) => {
-  const got = dash.data('leaderboard_r2');
-  if (got.status === 'loading') return;
-  if (got.status !== 'ok') {
-    message(el, 'This part did not load.');
-    return;
-  }
-  const items = [];
-  for (const [group, arms] of d3.group(got.data, (r) => r.group)) {
-    const leader = arms.find((r) => r.rank === 1);
-    if (!leader || !hasBestArm(leader) || (leader.n_iqm ?? 0) >= 3) continue;
-    const point = arms.find((r) => r.method === 'point');
-    const uniform = arms.find((r) => r.method === 'uniform');
-    if (leader.score === 'random' || leader.score === 'inverted') {
-      const what = leader.score === 'random' ? 'which ranks starts at random' : "which reverses another score's ranking";
-      items.push(`${group}: the front-runner, ${configText(leader)}, uses the ${leader.score} control score, ${what}.`);
-    }
-    if (point && leader.method !== 'point' && isNum(point.iqm_k) && point.iqm_k > 0 && point.iqm_k >= leader.iqm_k - CLOSE_AUC) {
-      items.push(`${group}: point, one fixed start that never changes, scored ${fmtAuc(point.iqm_k)} against the front-runner's ${fmtAuc(leader.iqm_k)}.`);
-    }
-    if (uniform && isNum(uniform.iqm_k) && uniform.iqm_k > 0 && isNum(leader.raw_diff_vs_uniform) && leader.raw_diff_vs_uniform < CLOSE_AUC) {
-      items.push(`${group}: plain PPO scored ${fmtAuc(uniform.iqm_k)}, within ${fixed(CLOSE_AUC, 2)} of the front-runner.`);
-    }
-  }
-  if (items.length === 0) {
-    el.replaceChildren(Object.assign(document.createElement('li'), { textContent: 'Nothing stands out in this snapshot.' }));
-    return;
-  }
-  el.replaceChildren(...items.sort().map((text) => Object.assign(document.createElement('li'), { textContent: text })));
+  slot.append('title').text('most runs any arm of this task has, of 5 planned');
 });
 
 // --- drawing: glossary -----------------------------------------------------------------------------
@@ -1770,3 +1651,412 @@ dash.draw('glossary', (el) => {
   }));
   focusGlossary();
 });
+
+// --- time to a trained policy (the sweep's question) ---------------------------------------------
+// "Trained": eval success held >= 0.95 through the end of a run (results/training_time.py).
+// Times are training seconds; plain PPO's bar on a seed is its time to trained, else its whole
+// run, a lower bound. Every number below is read from time_arms, time_curves, score_pairs and
+// method_price; nothing is recomputed from the AUC tables.
+
+const TRAINED_FLOOR = 0.95; // training_time.TRAINED_FLOOR
+const DENSE_TASKS = ['pendulum_dense', 'arm_dense', 'claw']; // sweep.arms.DENSE_TASKS
+const TIER_ORDER = { short: 0, reasoned: 1, case: 2 };
+const TIER_TAB = { short: 'task', reasoned: 'task', case: 'cases' };
+const TIER_WORDS = { short: 'Results by task', reasoned: 'Results by task', case: 'Case studies' };
+const fmtTime = (s) => (isNum(s) ? `${fmtInt(Math.round(s))} s` : 'never');
+const fmtMsteps = (x) => (isNum(x) ? `${(x / 1e6).toFixed(1)}M` : 'never');
+const configOf = (arm) => String(arm).split('/').slice(1).join('/');
+// Result tables come back from SQLite with booleans as 1 / 0.
+const isYes = (v) => v === true || v === 1;
+const finalOf = (rows) => rows.filter((r) => r.round === FINAL_ROUND);
+const byGroupOf = (rows) => {
+  const out = new Map();
+  for (const r of rows) out.set(r.group, [...(out.get(r.group) ?? []), r]);
+  return out;
+};
+
+/** The task the Task view shows: the chosen one, else the one it opens on. */
+function shownGroup(funnel, leaderboard_r2) {
+  return dash.params().task_group ?? openingGroup(funnel, leaderboard_r2);
+}
+
+/** Contenders of one task in rank order; with none, the 3 arms that came closest (most runs
+ *  trained, then median time), flagged `closest`. */
+function contendersOf(arms) {
+  const others = arms.filter((a) => a.method !== 'uniform');
+  const ranked = others.filter((a) => isYes(a.contender)).sort((a, b) => a.rank - b.rank);
+  if (ranked.length) return ranked;
+  return others.sort((a, b) => (b.n_trained - a.n_trained)
+    || ((isNum(a.median_trained_s) ? a.median_trained_s : Infinity) - (isNum(b.median_trained_s) ? b.median_trained_s : Infinity)))
+    .slice(0, 3).map((a) => ({ ...a, closest: true }));
+}
+
+function timeRow(a, extra) {
+  return {
+    row_id: `t-${a.arm}`,
+    arm: a.arm,
+    config: configOf(a.arm),
+    method: a.method,
+    score: a.score,
+    trained: `${fmtInt(a.n_trained)} of ${fmtInt(a.n_runs)}`,
+    time: fmtTime(a.median_trained_s),
+    steps: fmtMsteps(a.median_trained_steps),
+    first_reach: fmtTime(a.median_first_reach_s),
+    dipped: a.n_reached ? `${fmtInt(a.n_dipped)} of ${fmtInt(a.n_reached)}` : DASH,
+    wins: isNum(a.wins) ? `${a.wins} won, ${a.losses} lost` : DASH,
+    stability: isNum(a.median_stability) ? fixed(a.median_stability, 2) : DASH,
+    confidence: a.confidence ?? null,
+    ...extra,
+  };
+}
+
+/** Median time an arm saves against plain PPO. Against a plain PPO that never trained the
+ *  saving is a lower bound ("at least"); against one that trained in some runs but whose
+ *  median run never did, a median saving hides seeds where the arm was slower: say so. */
+function savedText(ppo, top) {
+  if (isNum(ppo.median_trained_s)) return fmtTime(top.time_saved_s);
+  if (ppo.n_trained > 0) return 'mixed: see Details';
+  return `at least ${fmtTime(top.time_saved_s)}`;
+}
+
+/** Plain PPO's median time to trained, and when that is never, why. */
+function ppoTimeText(ppo) {
+  if (ppo.n_trained === 0) return `never (whole run ${fmtTime(ppo.ppo_bar_median_s)})`;
+  if (!isNum(ppo.median_trained_s)) return `never (median: ${fmtInt(ppo.n_runs - ppo.n_trained)} of ${fmtInt(ppo.n_runs)} runs never trained)`;
+  return fmtTime(ppo.median_trained_s);
+}
+
+dash.calc('task_times', {
+  title: 'Time to a trained policy, task by task',
+  description: 'Per final-round task: plain PPO\'s runs trained (eval success held >= 0.95 to the end) and median time to trained, its bar (median of: time to trained, or the whole run when never trained), the rank-1 contender (an arm trained on at least as many runs as plain PPO whose median time is below that bar), the time it saves, its confidence, the number of contenders by confidence, and where the page discusses the task (the hand-written tier).',
+  inputs: ['time_arms', 'verdicts'],
+  fn: (time_arms, verdicts) => {
+    const tier = new Map(verdicts.filter((v) => v.section === 'task').map((v) => [v.name, v.tier]));
+    const out = [];
+    for (const [group, arms] of byGroupOf(finalOf(time_arms))) {
+      const ppo = arms.find((a) => a.method === 'uniform');
+      if (!ppo) continue;
+      const cont = arms.filter((a) => isYes(a.contender));
+      const top = cont.find((a) => a.rank === 1);
+      const n = (c) => cont.filter((a) => a.confidence === c).length;
+      out.push({
+        row_id: `tt-${group}`,
+        group,
+        tier: tier.get(group) ?? null,
+        ppo_trained: `${fmtInt(ppo.n_trained)} of ${fmtInt(ppo.n_runs)}`,
+        ppo_time: ppoTimeText(ppo),
+        top_config: top ? configOf(top.arm) : null,
+        method: top?.method ?? null,
+        score: top?.score ?? null,
+        top_trained: top ? `${fmtInt(top.n_trained)} of ${fmtInt(top.n_runs)}` : DASH,
+        top_time: top ? fmtTime(top.median_trained_s) : DASH,
+        saved: top ? savedText(ppo, top) : DASH,
+        confidence: top?.confidence ?? null,
+        contenders: cont.length ? `${cont.length} (${n('high')} high, ${n('medium')} medium, ${n('low')} low)` : 'none',
+      });
+    }
+    return out.sort((a, b) => ((TIER_ORDER[a.tier] ?? 9) - (TIER_ORDER[b.tier] ?? 9)) || byText('group')(a, b));
+  },
+});
+
+dash.calc('task_contenders', {
+  title: 'Arms faster than plain PPO on the chosen task',
+  description: 'Final round of the task chosen in the Task view: plain PPO, then its contenders in rank order (runs trained, then median time to trained); with no contender, the 3 arms that came closest, marked as such. Times are training seconds; "dipped" counts runs that fell below 0.95 after first reaching it.',
+  inputs: ['time_arms', 'funnel', 'leaderboard_r2'],
+  fn: (time_arms, funnel, leaderboard_r2) => {
+    const group = shownGroup(funnel, leaderboard_r2);
+    const arms = finalOf(time_arms).filter((a) => a.group === group);
+    const ppo = arms.find((a) => a.method === 'uniform');
+    return [
+      ...(ppo ? [timeRow(ppo, { place: 'plain PPO' })] : []),
+      ...contendersOf(arms).map((a) => timeRow(a, { place: a.closest ? 'closest (slower)' : String(a.rank) })),
+    ];
+  },
+});
+
+dash.calc('combo_counts', {
+  title: 'Which method and score beat plain PPO on the most tasks',
+  description: 'Per method and score (any settings), over the final round: the tasks where any of its arms ran, where one was a contender (faster to trained than plain PPO), and where one was a high-confidence contender. A pair can only win where it reached the final round.',
+  inputs: ['time_arms'],
+  fn: (time_arms) => {
+    const pairs = new Map();
+    for (const a of finalOf(time_arms)) {
+      if (a.method === 'uniform') continue;
+      const key = `${a.method} | ${a.score ?? '-'}`;
+      const p = pairs.get(key) ?? { method: a.method, score: a.score ?? '-', ran: new Set(), won: new Set(), high: new Set() };
+      p.ran.add(a.group);
+      if (isYes(a.contender)) p.won.add(a.group);
+      if (a.confidence === 'high') p.high.add(a.group);
+      pairs.set(key, p);
+    }
+    return [...pairs.values()].map((p) => ({
+      row_id: `cc-${p.method}-${p.score}`,
+      method: p.method,
+      score: p.score,
+      tasks_final: p.ran.size,
+      tasks_won: p.won.size,
+      tasks_high: p.high.size,
+      where: [...p.won].sort().join(', ') || DASH,
+    })).sort((a, b) => (b.tasks_won - a.tasks_won) || (b.tasks_high - a.tasks_high) || byText('method')(a, b));
+  },
+});
+
+dash.calc('price_summary', {
+  title: 'What a step costs, by method',
+  description: 'Final round, per method: the median over tasks of its median training seconds per env step divided by plain PPO\'s on the same task (method_price.price_vs_ppo), the lowest and highest task, and the break-even: the share of plain PPO\'s steps the method must reach trained within to save time (1 / price).',
+  inputs: ['method_price'],
+  fn: (method_price) => {
+    const byMethod = new Map();
+    for (const r of finalOf(method_price)) byMethod.set(r.method, [...(byMethod.get(r.method) ?? []), r.price_vs_ppo]);
+    return [...byMethod].filter(([m]) => m !== 'uniform').map(([method, prices]) => {
+      const mid = median(prices);
+      return {
+        row_id: `ps-${method}`,
+        method,
+        tasks: prices.length,
+        price: mid,
+        price_low: Math.min(...prices),
+        price_high: Math.max(...prices),
+        break_even: 1 / mid,
+      };
+    }).sort(desc('price'));
+  },
+});
+
+dash.calc('pair_summary', {
+  title: 'Does the score matter?',
+  description: 'score_pairs counted per method and control: arms whose real score did better than the same arm with the score inverted or replaced by random (more runs trained, or as many and sooner), worse, or the same. Random-score pairs share one random arm per task, method and settings, so they are not independent; random_groups counts those random arms once each.',
+  inputs: ['score_pairs'],
+  fn: (score_pairs) => {
+    const out = [];
+    for (const control of ['inverted', 'random']) {
+      const mine = score_pairs.filter((p) => p.control === control);
+      for (const method of [...new Set(mine.map((p) => p.method))].sort()) {
+        const m = mine.filter((p) => p.method === method);
+        const n = (o) => m.filter((p) => p.outcome === o).length;
+        out.push({ row_id: `sp-${control}-${method}`, control, method, pairs: m.length, score_better: n('score'), control_better: n('control'), equal: n('equal') });
+      }
+    }
+    return out;
+  },
+});
+
+dash.calc('random_groups', {
+  title: 'Random score against the real scores, once per group',
+  description: 'Each random-score arm of the final round (one per task, method and settings) against the real-score arms of its group: above when it did better than most of them, below when worse than most, else tied.',
+  inputs: ['score_pairs'],
+  fn: (score_pairs) => {
+    const by = new Map();
+    for (const p of score_pairs.filter((q) => q.control === 'random')) by.set(p.control_arm, [...(by.get(p.control_arm) ?? []), p.outcome]);
+    let above = 0; let below = 0; let tie = 0;
+    for (const outs of by.values()) {
+      const up = outs.filter((o) => o === 'control').length;
+      const down = outs.filter((o) => o === 'score').length;
+      if (up > down) above += 1; else if (down > up) below += 1; else tie += 1;
+    }
+    return [{ row_id: 'rg', groups: by.size, above, below, tie }];
+  },
+});
+
+dash.calc('dense_cost', {
+  title: 'Does a curriculum cost time on the dense tasks?',
+  description: 'Final round, per dense task: its curriculum arms (not plain PPO), those faster to trained than plain PPO (contenders), those trained on as many runs but not sooner, those trained on fewer runs than plain PPO, and those never trained.',
+  inputs: ['time_arms'],
+  fn: (time_arms) => [...byGroupOf(finalOf(time_arms).filter((a) => DENSE_TASKS.includes(a.group)))].map(([group, arms]) => {
+    const others = arms.filter((a) => a.method !== 'uniform');
+    const ppo = arms.find((a) => a.method === 'uniform');
+    const ppoN = ppo ? ppo.n_trained : 0;
+    return {
+      row_id: `dc-${group}`,
+      group,
+      arms: others.length,
+      faster: others.filter((a) => isYes(a.contender)).length,
+      as_often_slower: others.filter((a) => !isYes(a.contender) && a.n_trained >= ppoN && a.n_trained > 0).length,
+      fewer: others.filter((a) => a.n_trained < ppoN).length,
+      never: others.filter((a) => a.n_trained === 0).length,
+      ppo_trained: ppo ? `${fmtInt(ppo.n_trained)} of ${fmtInt(ppo.n_runs)}` : DASH,
+      ppo_time: ppo ? ppoTimeText(ppo) : DASH,
+    };
+  }).sort(byText('group')),
+});
+
+dash.calc('below_floor', {
+  title: 'Arms that did not train in every run',
+  description: 'Final round, per task: arms (not plain PPO) trained in every run, in some, and in none, and for the arms trained in none the best IQM of their final evaluation success (arm_rounds.iqm_final_success): how far they got by the end of the budget.',
+  inputs: ['time_arms', 'arm_rounds'],
+  fn: (time_arms, arm_rounds) => {
+    const finalSuccess = new Map(finalOf(arm_rounds).map((r) => [r.arm, r.iqm_final_success]));
+    return [...byGroupOf(finalOf(time_arms))].map(([group, arms]) => {
+      const others = arms.filter((a) => a.method !== 'uniform');
+      const none = others.filter((a) => a.n_trained === 0);
+      const best = none.map((a) => finalSuccess.get(a.arm)).filter(isNum);
+      return {
+        row_id: `bf-${group}`,
+        group,
+        all: others.filter((a) => a.n_trained === a.n_runs && a.n_runs > 0).length,
+        some: others.filter((a) => a.n_trained > 0 && a.n_trained < a.n_runs).length,
+        none: none.length,
+        none_best_final: best.length ? Math.max(...best) : null,
+      };
+    }).sort(byText('group'));
+  },
+});
+
+const PLANNED_RUNS = [2, 3, 5]; // sweep.scheduler SEEDS_PER_RUNG
+dash.calc('round_runs', {
+  title: 'Runs per arm in each round',
+  description: 'Per round: arms, arms with every planned run finished ok, arms stopped before all planned runs started (dropped early as clearly behind the task leader, or their task halted), and arms whose runs all started but some failed. Seeds are matched by seed % 1000, so a retry counts as its seed.',
+  inputs: ['arm_rounds'],
+  fn: (arm_rounds) => [0, 1, 2].map((round) => {
+    const rows = arm_rounds.filter((r) => r.round === round);
+    const planned = PLANNED_RUNS[round];
+    const started = (r) => new Set(jsonList(r.seeds).map((s) => s % 1000)).size;
+    return {
+      row_id: `rr-${round}`,
+      round,
+      planned,
+      arms: rows.length,
+      full: rows.filter((r) => r.seeds_ok >= planned).length,
+      stopped: rows.filter((r) => r.seeds_ok < planned && started(r) < planned).length,
+      failed: rows.filter((r) => r.seeds_ok < planned && started(r) >= planned).length,
+    };
+  }),
+});
+
+// --- drawing: hand-written text, case studies ----------------------------------------------------------
+
+/** Paragraphs and lists from a verdict's blocks, built with textContent only. */
+function verdictNodes(row) {
+  const spans = (list) => list.map((s) => {
+    const node = document.createElement(s.style === 'b' ? 'b' : s.style === 'code' ? 'code' : 'span');
+    if (s.style === 'code') node.className = 'rs-code';
+    node.textContent = s.text;
+    return node;
+  });
+  return jsonList(row.blocks).map((b) => {
+    if (b.kind === 'ul') {
+      const ul = document.createElement('ul');
+      ul.className = 'rs-limits';
+      ul.append(...b.items.map((item) => { const li = document.createElement('li'); li.append(...spans(item)); return li; }));
+      return ul;
+    }
+    const p = document.createElement('p');
+    p.className = 'rs-p';
+    p.append(...spans(b.spans));
+    return p;
+  });
+}
+
+dash.draw('verdict', (el) => {
+  if (!ready(el, 'verdicts', 'funnel', 'leaderboard_r2')) return;
+  const key = el.dataset.key === 'task'
+    ? `task.${shownGroup(dash.data('funnel').data, dash.data('leaderboard_r2').data)}`
+    : el.dataset.key;
+  const row = dash.data('verdicts').data.find((v) => v.key === key);
+  if (!row) {
+    el.replaceChildren();
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  const nodes = verdictNodes(row);
+  if (el.dataset.key === 'task') {
+    const head = document.createElement('h3');
+    head.className = 'rs-h3';
+    head.textContent = row.tier === 'case' ? row.title : `Takeaway for ${row.title}`;
+    nodes.unshift(head);
+    if (row.tier === 'case') {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'rs-linkbtn';
+      more.dataset.tab = 'cases';
+      more.textContent = 'Read the case study, with its graph';
+      nodes.push(more);
+    }
+  }
+  el.replaceChildren(...nodes);
+});
+
+dash.draw('case-studies', (el) => {
+  if (!ready(el, 'verdicts', 'time_curves')) return;
+  const cases = dash.data('verdicts').data.filter((v) => v.tier === 'case');
+  if (!cases.length) {
+    message(el, 'No case studies were written for this sweep.');
+    return;
+  }
+  el.replaceChildren();
+  for (const row of cases) {
+    const article = document.createElement('article');
+    article.className = 'rs-q';
+    article.id = `case-${row.name}`;
+    const head = document.createElement('h3');
+    head.className = 'rs-q-title';
+    head.textContent = row.title;
+    const chart = document.createElement('div');
+    chart.className = 'rs-chart';
+    article.append(head, ...verdictNodes(row), chart);
+    el.append(article);
+    timeChart(chart, dash.data('time_curves').data.filter((p) => p.group === row.name));
+  }
+});
+
+/** Success against training seconds: one small panel per arm (plain PPO first, in grey), one
+ *  line per run, all panels on the same time axis, a dashed line at the 0.95 floor. */
+function timeChart(el, points) {
+  const runs = new Map();
+  for (const p of points) runs.set(p.wandb_id, [...(runs.get(p.wandb_id) ?? []), p]);
+  if (!runs.size) {
+    message(el, 'No evaluations are stored for this task.');
+    return;
+  }
+  const arms = new Map();
+  for (const ps of runs.values()) {
+    const first = ps[0];
+    const a = arms.get(first.arm) ?? { arm: first.arm, place: first.place, contender: first.contender, runs: [] };
+    a.runs.push({ slot: first.slot, ps: [...ps].sort((x, y) => x.train_s - y.train_s) });
+    arms.set(first.arm, a);
+  }
+  const order = [...arms.values()].sort((a, b) => a.place - b.place);
+  const colour = (place) => (place === 0 ? 'var(--cds-chart-muted)' : dash.colors[place - 1]);
+  const nameOf = (a) => (a.place === 0 ? 'plain PPO' : configOf(a.arm));
+  const noteOf = (a) => (a.place === 0 ? 'the baseline' : isYes(a.contender) ? 'faster than plain PPO' : 'not faster than plain PPO');
+  const maxS = d3.max(points, (p) => p.train_s) || 1;
+  const grid = d3.select(el).append('div').attr('class', 'rs-panels');
+  for (const a of order) {
+    const panel = grid.append('div').attr('class', 'rs-panel');
+    panel.append('p').attr('class', 'rs-panel-title').text(nameOf(a));
+    panel.append('p').attr('class', 'rs-panel-note').text(noteOf(a));
+    const box = panel.append('div').node();
+    const height = 170;
+    const { svg, width, tip } = chartSvg(box, height, `${nameOf(a)}: success rate against training seconds for each of its ${a.runs.length} runs; the dashed line is the 0.95 floor a run must hold to count as trained.`, 200);
+    const left = textWidth(svg, ['1.00'], 'rs-dim') + 8;
+    const [topPad, bottomPad, rightPad] = [8, 30, 10];
+    const x = d3.scaleLinear().domain([0, maxS]).range([left, width - rightPad]);
+    const y = d3.scaleLinear().domain([0, 1]).range([height - bottomPad, topPad]);
+    svg.append('g').selectAll('line').data([0, 0.5, 1]).join('line').attr('class', 'rs-gridline')
+      .attr('x1', left).attr('x2', width - rightPad).attr('y1', y).attr('y2', y);
+    svg.append('g').attr('class', 'rs-axis').selectAll('text').data([0, 0.5, 1]).join('text')
+      .attr('x', left - 5).attr('y', y).attr('dy', '0.32em').attr('text-anchor', 'end').text(d3.format('.2f'));
+    svg.append('g').attr('class', 'rs-axis').attr('transform', `translate(0,${height - bottomPad})`)
+      .call(d3.axisBottom(x).ticks(Math.max(2, Math.floor((width - left - rightPad) / 70))).tickFormat((s) => `${s} s`).tickSizeOuter(0));
+    svg.append('line').attr('x1', left).attr('x2', width - rightPad).attr('y1', y(TRAINED_FLOOR)).attr('y2', y(TRAINED_FLOOR))
+      .attr('stroke-dasharray', '4 4').style('stroke', 'var(--color-fg-muted)');
+    const line = d3.line().x((p) => x(p.train_s)).y((p) => y(p.success));
+    const paths = svg.append('g').selectAll('path').data(a.runs).join('path')
+      .attr('d', (r) => line(r.ps)).attr('fill', 'none').attr('stroke-width', 1.6)
+      .attr('stroke-linejoin', 'round').style('stroke', colour(a.place)).attr('stroke-opacity', 0.9);
+    hover(paths, tip, (r) => [`${nameOf(a)}, seed ${r.slot}`, `ends at ${fmtAuc(r.ps[r.ps.length - 1].success)} after ${fmtTime(r.ps[r.ps.length - 1].train_s)} of training`]);
+  }
+}
+
+dash.draw('tbl-task-times', (el) => drawTable(el, 'task_times'));
+dash.draw('tbl-task-contenders', (el) => drawTable(el, 'task_contenders', { empty: 'No final-round arm of this task could be timed.' }));
+dash.draw('tbl-combos', (el) => drawTable(el, 'combo_counts', { filter: (r) => r.tasks_won > 0 }));
+dash.draw('tbl-price', (el) => drawTable(el, 'price_summary'));
+dash.draw('tbl-pairs', (el) => drawTable(el, 'pair_summary'));
+dash.draw('tbl-dense-cost', (el) => drawTable(el, 'dense_cost'));
+dash.draw('tbl-below-floor', (el) => drawTable(el, 'below_floor'));
+dash.draw('tbl-method-price', (el) => drawTable(el, 'method_price', {
+  filter: (r) => r.method !== 'uniform' && inGroup('q_group')(r),
+  sort: chain(byText('group'), (a, b) => a.round - b.round, desc('price_vs_ppo')),
+}));

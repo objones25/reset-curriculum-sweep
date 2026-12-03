@@ -18,7 +18,7 @@ from fixtures.payloads import (
     tuning_payload,
 )
 
-from resetsweep.launch.env_file import Secrets
+from resetsweep.launch import env_file
 from resetsweep.results import cli
 from resetsweep.results.dashboard.datasets import DATASET_IDS
 from resetsweep.results.report_tables import REPORT_TABLES
@@ -76,7 +76,11 @@ def fakes(
         clients.append(client)
         return client
 
-    monkeypatch.setattr(cli, "load_secrets", lambda path: Secrets("r", SENTINEL))
+    def wandb_key_only(path: Path, name: str) -> str:
+        assert name == "WANDB_API_KEY"  # ingest asks for no other secret
+        return SENTINEL
+
+    monkeypatch.setattr(cli, "load_secret", wandb_key_only)
     monkeypatch.setattr(cli, "_make_client", make_client)
     monkeypatch.chdir(tmp_path)  # no results/state here
     return made
@@ -165,10 +169,10 @@ def test_cli_missing_env_file_exits_1_naming_the_file(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def boom(path: Path) -> Secrets:
+    def boom(path: Path, name: str) -> str:
         raise FileNotFoundError(f"no .env file at {path}")
 
-    monkeypatch.setattr(cli, "load_secrets", boom)
+    monkeypatch.setattr(cli, "load_secret", boom)
     assert (
         cli.main(["ingest", "--group", GROUP, "--db", str(tmp_path / "s.sqlite")]) == 1
     )
@@ -254,6 +258,7 @@ def _analyse_with_report(
     )
     monkeypatch.setattr(cli, "load_state", lambda d: state)
     (tmp_path / "st").mkdir()
+    (tmp_path / "st" / "sweep_id.txt").write_text(GROUP + "\n", encoding="utf-8")
     return cli.main(["analyse", "--db", str(db), "--state-dir", str(tmp_path / "st")])
 
 
@@ -295,8 +300,9 @@ def _mark_authoritative(db: Path) -> None:
 # --- fix round 1 ------------------------------------------------------------------------------
 
 
-def _write_state(d: Path) -> Path:
-    """A real scheduler state (Task 4's fixtures) on the fixture sweep's ladder."""
+def _write_state(d: Path, *, sweep_id: str | None = GROUP) -> Path:
+    """A real scheduler state (Task 4's fixtures) on the fixture sweep's ladder, with the
+    `sweep_id.txt` the sweep writes (none when `sweep_id` is None)."""
     from fixtures.payloads import LADDER
     from test_state_source import ARMS, _arm_id, _result  # pyright: ignore[reportPrivateUsage]
 
@@ -314,7 +320,80 @@ def _write_state(d: Path) -> Path:
     s.save()
     meta = {"version": 1, "mode": "full", "arms_sha256": "x", "repo_ref": "abc1234"}
     (d / "sweep_meta.json").write_text(json.dumps(meta) + "\n", encoding="utf-8")
+    if sweep_id is not None:
+        (d / "sweep_id.txt").write_text(sweep_id + "\n", encoding="utf-8")
     return d
+
+
+# --- the state dir must belong to the group ----------------------------------------------------
+
+OTHER_SWEEP = "sweep-20261130-130800"
+
+
+def test_ingest_skips_a_default_state_dir_of_another_sweep(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    db = tmp_path / "s.sqlite"
+    _write_state(tmp_path / "results" / "state", sweep_id=OTHER_SWEEP)
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
+    assert not _authoritative_flag(db)  # the other sweep's statuses were not applied
+    assert any(
+        r.levelno == logging.WARNING
+        and OTHER_SWEEP in r.getMessage()
+        and GROUP in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_ingest_refuses_a_given_state_dir_of_another_sweep(
+    tmp_path: Path, fakes: list[tuple[str, str]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "s.sqlite"
+    state = _write_state(tmp_path / "st", sweep_id=OTHER_SWEEP)
+    argv = ["ingest", "--group", GROUP, "--db", str(db), "--state-dir", str(state)]
+    assert cli.main(argv) == 1
+    err = capsys.readouterr().err
+    assert f"{state} holds sweep {OTHER_SWEEP}, not {GROUP}" in err
+    assert fakes == []  # refused before W&B was asked anything
+    assert not db.exists()
+
+
+@pytest.mark.parametrize("given", [True, False])
+def test_ingest_refuses_a_state_dir_that_names_no_sweep(
+    given: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "s.sqlite"
+    state = _write_state(tmp_path / ("st" if given else "results/state"), sweep_id=None)
+    argv = ["ingest", "--group", GROUP, "--db", str(db)]
+    if given:
+        argv += ["--state-dir", str(state)]
+    assert cli.main(argv) == 1
+    assert "sweep_id.txt" in capsys.readouterr().err
+
+
+def test_analyse_skips_a_default_state_dir_of_another_sweep(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = tmp_path / "s.sqlite"
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
+    _write_state(tmp_path / "results" / "state", sweep_id=OTHER_SWEEP)
+    caplog.set_level(logging.WARNING)
+    assert cli.main(["analyse", "--db", str(db)]) == 0
+    assert any(OTHER_SWEEP in r.getMessage() for r in caplog.records)
+
+
+def test_analyse_refuses_a_given_state_dir_of_another_sweep(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "s.sqlite"
+    assert cli.main(["ingest", "--group", GROUP, "--db", str(db)]) == 0
+    state = _write_state(tmp_path / "st", sweep_id=OTHER_SWEEP)
+    capsys.readouterr()
+    assert cli.main(["analyse", "--db", str(db), "--state-dir", str(state)]) == 1
+    assert f"holds sweep {OTHER_SWEEP}, not {GROUP}" in capsys.readouterr().err
+    with closing(connect(db)) as conn:
+        assert read_result_tables(conn) == {}
 
 
 def _authoritative_flag(db: Path) -> bool:
@@ -608,3 +687,33 @@ def test_requests_is_a_declared_pinned_dependency() -> None:
         d for d in project["project"]["dependencies"] if d.startswith("requests")
     ]
     assert declared == [f"requests=={version('requests')}"]
+
+
+def test_ingest_needs_only_the_wandb_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fakes: list[tuple[str, str]]
+) -> None:
+    # Reading results needs no RunPod key; only the launcher does.
+    monkeypatch.setattr(cli, "load_secret", env_file.load_secret)  # the real reader
+    env = tmp_path / ".env"
+    env.write_text(f"WANDB_API_KEY={SENTINEL}\n", encoding="utf-8")
+    argv = ["ingest", "--group", GROUP, "--db", str(tmp_path / "s.sqlite")]
+    assert cli.main([*argv, "--env-file", str(env)]) == 0
+    assert fakes == [(SENTINEL, "https://api.forge.coreweave.com")]
+
+
+def test_ingest_writes_to_the_groups_own_database_by_default(tmp_path: Path) -> None:
+    # One database per sweep: results/<group>.sqlite (the fixture runs in tmp_path).
+    assert cli.main(["ingest", "--group", GROUP]) == 0
+    assert (tmp_path / "results" / f"{GROUP}.sqlite").is_file()
+
+
+@pytest.mark.parametrize("command", ["analyse", "dashboard", "site", "report-tables"])
+def test_read_commands_require_the_database_to_be_named(
+    command: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A default database once pointed at the invalid first sweep and was read without a word.
+    argv = [command, *(["--report", "r.md"] if command == "report-tables" else [])]
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 2
+    assert "--db" in capsys.readouterr().err

@@ -8,6 +8,8 @@ from resetsweep.ppo.update import START_CONFIG
 from resetsweep.train import RunSpec, auc
 
 LADDER = (8071729, 24215187, 72645561)
+# The commit W&B recorded on the first sweep's runs (`run.commit`).
+FIRST_SWEEP_COMMIT = "827bf3e79a45faae0716135d93482f817b963e83"
 _EVAL_EVERY = {8071729: 403586, 24215187: 1210759, 72645561: 3632278}
 
 
@@ -111,6 +113,7 @@ def _payload(
         "state": state,
         "job_type": None,
         "created_at": "2026-11-26T04:49:09Z",
+        "commit": FIRST_SWEEP_COMMIT,
         "config": _wandb_coerce(spec.config()),
         "summary": summary,
     }
@@ -169,6 +172,7 @@ def sweep_summary_payload() -> dict[str, Any]:
         "state": "running",
         "job_type": "sweep",
         "created_at": "2026-11-26T04:48:47Z",
+        "commit": FIRST_SWEEP_COMMIT,
         "config": {"sweep_id": "sweep-20261126-044842"},
         "summary": {"jobs_done": 3288, "spent_usd": 34.2},
     }

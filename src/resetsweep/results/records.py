@@ -363,6 +363,21 @@ def summary_values(record: "RunRecord") -> SummaryValues:
     return _read_summary_json(record.summary_json)
 
 
+def reached_of(record: "RunRecord", values: SummaryValues) -> float | None:
+    """The run's reached flag in its own schema: `reached_success` (v2, the step-0 eval does
+    not count) or the stored `reached_reward` column (v1, it does). None when not logged."""
+    return values.reached_success if values.schema == "v2" else record.reached_reward
+
+
+def steps_to_first_of(record: "RunRecord", values: SummaryValues) -> float | None:
+    """`steps_to_first_success` (v2) or the stored `steps_to_first_reward` column (v1)."""
+    return (
+        values.steps_to_first_success
+        if values.schema == "v2"
+        else record.steps_to_first_reward
+    )
+
+
 @functools.lru_cache(maxsize=65536)
 def _read_summary_json(summary_json: str) -> SummaryValues:
     return read_summary(json.loads(summary_json))

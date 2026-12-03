@@ -1,0 +1,114 @@
+/* Standalone theme for the sweep dashboard: the variables and the two classes (`dash-select`,
+   `dash-skeleton`) that index.html takes from the claude.ai host, so the page looks the same on
+   any static site. Light by default, dark when the reader's system asks for it. */
+
+:root {
+  --font-anthropic-sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-anthropic-serif: "Source Serif 4", Georgia, "Times New Roman", serif;
+
+  --color-bg: #fbfbf9;
+  --color-panel: #ffffff;
+  --color-fg: #1d1f24;
+  --color-fg-muted: #5f646e;
+  --color-border-line: #e2e3e0;
+  --color-ok: #1f8a5b;
+  --color-warn: #b7791f;
+  --color-bad: #c2412d;
+
+  --cds-text-secondary: #5f646e;
+  --cds-border: #d8d9d5;
+  --cds-surface-popover: #ffffff;
+  --cds-shadow-popover: 0 6px 24px rgb(20 24 32 / 0.14), 0 1px 3px rgb(20 24 32 / 0.08);
+  --cds-chart-axis: #8a8f98;
+  --cds-chart-grid: #ecedea;
+  --cds-chart-muted: #9aa0a8;
+  --cds-chart-reference: #4b5059;
+
+  --cds-font-size-caption: 12.5px;
+  --cds-font-size-body: 14.5px;
+  --cds-font-size-heading: 19px;
+  --cds-font-size-title: 40px;
+  --cds-font-weight-medium: 600;
+
+  --cds-gap-xs: 4px;
+  --cds-gap-sm: 8px;
+  --cds-gap-md: 14px;
+  --cds-gap-lg: 22px;
+  --cds-gap-xl: 36px;
+  --cds-pad-xs: 4px;
+  --cds-pad-sm: 8px;
+  --cds-pad-md: 14px;
+  --cds-pad-lg: 20px;
+  --cds-radius: 8px;
+  --cds-dur-slow: 240ms;
+  --cds-ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-bg: #15171b;
+    --color-panel: #1c1f24;
+    --color-fg: #e8e9ec;
+    --color-fg-muted: #a3a8b2;
+    --color-border-line: #2c3038;
+    --color-ok: #4cc38a;
+    --color-warn: #e3a948;
+    --color-bad: #f07a63;
+    --cds-text-secondary: #a3a8b2;
+    --cds-border: #353a43;
+    --cds-surface-popover: #23272d;
+    --cds-shadow-popover: 0 6px 24px rgb(0 0 0 / 0.5);
+    --cds-chart-axis: #8a909b;
+    --cds-chart-grid: #262a31;
+    --cds-chart-muted: #7d838e;
+    --cds-chart-reference: #c3c7ce;
+    color-scheme: dark;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--color-bg);
+  color: var(--color-fg);
+  font-family: var(--font-anthropic-sans);
+  font-size: var(--cds-font-size-body);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+[hidden] { display: none !important; }
+img, svg { max-width: 100%; }
+
+#dash-root {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding-block: 32px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+
+.dash-select {
+  font: inherit;
+  font-size: var(--cds-font-size-body);
+  color: var(--color-fg);
+  background: var(--color-panel);
+  border: 1px solid var(--cds-border);
+  border-radius: 6px;
+  padding: 5px 28px 5px 10px;
+  min-height: 32px;
+  appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--color-fg-muted) 50%), linear-gradient(135deg, var(--color-fg-muted) 50%, transparent 50%);
+  background-position: calc(100% - 15px) 55%, calc(100% - 10px) 55%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  cursor: pointer;
+}
+.dash-select:focus-visible { outline: 2px solid #2f6fdb; outline-offset: 1px; }
+
+.dash-skeleton { position: relative; }
+.dash-skeleton:empty { min-height: 1.2em; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}

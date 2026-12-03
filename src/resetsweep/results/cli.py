@@ -1,10 +1,11 @@
 """`sweep-results`: W&B sweep -> SQLite -> analysis -> dashboard datasets -> report tables.
 
 Subcommands: `ingest` (W&B runs, then the sweep's state files when there are any), `analyse`,
-`dashboard` (dataset files and the store batch) and `report-tables`. The diagnostics go to the
+`dashboard` (dataset files and the store batch), `site` (the static website) and
+`report-tables`. Every command names its database; `ingest` defaults to `results/<group>.sqlite`. The diagnostics go to the
 log; what a command was asked to show (a dataset listing, a mismatch, the duplicate-training
 count) goes to stdout. The W&B
-key is read by `load_secrets` and handed only to the client.
+key, the only secret read, is read by `load_secret` and handed only to the client.
 """
 
 import argparse
@@ -17,9 +18,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
-from resetsweep.launch.env_file import MissingSecret, load_secrets
+from resetsweep.launch.env_file import MissingSecret, load_secret
 from resetsweep.results.analysis import DUPLICATE, FINGERPRINT_UNKNOWN
 from resetsweep.results.dashboard.datasets import export_datasets, store_batch
+from resetsweep.results.dashboard.site import write_site
 from resetsweep.results.questions import (
     ANALYSIS_META,
     CROSS_CHECK_MISMATCH,
@@ -29,7 +31,7 @@ from resetsweep.results.questions import (
     require_current,
 )
 from resetsweep.results.report_tables import REPORT_TABLES, fill_markers, marker_names
-from resetsweep.results.state_source import apply_state, load_state
+from resetsweep.results.state_source import apply_state, load_state, state_sweep_id
 from resetsweep.results.store import (
     StoreError,
     connect,
@@ -47,12 +49,12 @@ _log = logging.getLogger(__name__)
 
 # The first sweep's database. `ingest` takes no default group: one would re-read the first
 # sweep without a word when a new one was meant (final review).
-DB_DEFAULT: Final = Path("results") / "sweep-20261126-044842.sqlite"
 STATE_DIR_DEFAULT: Final = Path("results/state")
 DATASETS_DIR_DEFAULT: Final = Path("results/datasets")
 PROJECT_DEFAULT: Final = "objones25/reset-curriculum-sweep"
 BASE_URL_DEFAULT: Final = "https://api.forge.coreweave.com"
 ENV_FILE_DEFAULT: Final = Path(".env")
+SITE_DIR_DEFAULT: Final = Path("results/site")
 # The W&B server answered HTTP 500 for every run created in the last few minutes while the
 # 2026-11-30 sweep was live (each request retried until the client gave up); runs created more
 # than 30 minutes earlier listed cleanly.
@@ -94,11 +96,12 @@ def _parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     def add_db(s: argparse.ArgumentParser) -> None:
+        # Required: a default database once pointed at the invalid first sweep.
         s.add_argument(
             "--db",
             type=Path,
-            default=DB_DEFAULT,
-            help=f"SQLite file (default {DB_DEFAULT})",
+            required=True,
+            help="the sweep's SQLite file, results/<group>.sqlite",
         )
 
     def add_state_dir(s: argparse.ArgumentParser) -> None:
@@ -106,11 +109,17 @@ def _parser() -> argparse.ArgumentParser:
             "--state-dir",
             type=Path,
             default=None,
-            help=f"copy of the sweep's state files (default {STATE_DIR_DEFAULT} when it exists)",
+            help=f"copy of the sweep's state files (default {STATE_DIR_DEFAULT} when it "
+            "exists and its sweep_id.txt names this sweep)",
         )
 
     ing = sub.add_parser("ingest", help="read the W&B runs, then apply the state files")
-    add_db(ing)
+    ing.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="SQLite file (default results/<group>.sqlite: one database per sweep)",
+    )
     add_state_dir(ing)
     ing.add_argument(
         "--group",
@@ -150,6 +159,15 @@ def _parser() -> argparse.ArgumentParser:
         help="W&B entity/project the run links use",
     )
 
+    site = sub.add_parser(
+        "site",
+        help="write the dashboard as a static website (no claude.ai account needed)",
+    )
+    add_db(site)
+    site.add_argument(
+        "--out", type=Path, default=SITE_DIR_DEFAULT, help="output directory"
+    )
+
     rep = sub.add_parser("report-tables", help="fill the table markers of a report")
     add_db(rep)
     rep.add_argument(
@@ -165,10 +183,28 @@ def _require_db(db: Path) -> None:
         )
 
 
-def _state_dir(given: Path | None) -> Path | None:
+def _state_dir(given: Path | None, group: str) -> Path | None:
+    """The state dir for `group`: `given`, else the default when it exists. Raises ValueError
+    when the dir does not name its sweep, or when a given dir holds another sweep. The default
+    holding another sweep is skipped with a warning: it is only a guess, and applying another
+    sweep's statuses would silently relabel this one's runs."""
+    path = given if given is not None else STATE_DIR_DEFAULT
+    if given is None and not path.is_dir():
+        return None
+    held = state_sweep_id(path)
+    if held == group:
+        return path
     if given is not None:
-        return given
-    return STATE_DIR_DEFAULT if STATE_DIR_DEFAULT.is_dir() else None
+        raise ValueError(
+            f"{path} holds sweep {held}, not {group}: pass the state dir of {group}"
+        )
+    _log.warning(
+        "%s holds sweep %s, not %s: skipped, statuses stay inferred from W&B",
+        path,
+        held,
+        group,
+    )
+    return None
 
 
 def _refuse_other_group(db: Path, group: str) -> None:
@@ -186,9 +222,12 @@ def _refuse_other_group(db: Path, group: str) -> None:
 
 
 def _ingest(args: argparse.Namespace) -> int:
+    if args.db is None:
+        args.db = Path("results") / f"{args.group}.sqlite"
     _refuse_other_group(args.db, args.group)  # before W&B is asked anything
-    secrets = load_secrets(args.env_file)
-    client = _make_client(secrets.wandb_api_key, args.base_url)
+    state_dir = _state_dir(args.state_dir, args.group)  # likewise
+    wandb_api_key = load_secret(args.env_file, "WANDB_API_KEY")
+    client = _make_client(wandb_api_key, args.base_url)
     args.db.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(args.db)) as conn:
         try:
@@ -203,13 +242,12 @@ def _ingest(args: argparse.Namespace) -> int:
         except TRANSIENT_ERRORS as e:
             # After the retries. One line, and the key scrubbed here too: the client scrubs
             # what it raises, but this is the last place the key is known.
-            text = " ".join(str(e).replace(secrets.wandb_api_key, "***").split())
+            text = " ".join(str(e).replace(wandb_api_key, "***").split())
             raise WandbUnreachable(
                 f"W&B could not be reached ({type(e).__name__}: {text}); "
                 "nothing after the failed request was read, run the ingest again"
             ) from None
         _log.info("ingest: %s", summary)
-        state_dir = _state_dir(args.state_dir)
         if state_dir is None:
             _log.info("no state dir: arm and run statuses stay inferred from W&B")
         else:
@@ -236,12 +274,16 @@ def _ingest(args: argparse.Namespace) -> int:
 
 def _analyse(args: argparse.Namespace) -> int:
     _require_db(args.db)
-    state_dir = _state_dir(args.state_dir)
     with closing(connect(args.db)) as conn:
         report = None
+        snapshot = read_snapshot(conn)
+        if snapshot is None:
+            raise ValueError(
+                f"{args.db} has no snapshot: run `sweep-results ingest` first"
+            )
+        state_dir = _state_dir(args.state_dir, snapshot["group"])
         if state_dir is not None:
-            snapshot = read_snapshot(conn)
-            if snapshot is not None and not snapshot["statuses_authoritative"]:
+            if not snapshot["statuses_authoritative"]:
                 # The sweep's report ranks live arms on the state's statuses: an analysis
                 # on inferred statuses is not comparable with it, and must not stand in
                 # for the one the state files would give.
@@ -306,6 +348,16 @@ def _dashboard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _site(args: argparse.Namespace) -> int:
+    _require_db(args.db)
+    with closing(connect(args.db)) as conn:
+        written = write_site(conn, args.out)
+    print(
+        f"wrote {len(written)} files to {args.out}; open {args.out / 'index.html'} through a web server"
+    )
+    return 0
+
+
 def _report_tables(args: argparse.Namespace) -> int:
     _require_db(args.db)
     text = args.report.read_text(encoding="utf-8")
@@ -325,6 +377,7 @@ _COMMANDS: Final = {
     "ingest": _ingest,
     "analyse": _analyse,
     "dashboard": _dashboard,
+    "site": _site,
     "report-tables": _report_tables,
 }
 

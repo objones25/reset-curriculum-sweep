@@ -58,7 +58,7 @@ FAMILIES: Final[Mapping[CardKind, tuple[str, ...]]] = MappingProxyType(
             "Contact and manipulation",
             "Deception",
             "Built to break one mechanism",
-            "Dense reward: sanity checks and tuning",
+            "Dense reward: what a curriculum costs",
         ),
     }
 )
@@ -74,7 +74,7 @@ POINT_LABELS: Final[Mapping[CardKind, tuple[str, str, str]]] = MappingProxyType(
 _PACKAGE: Final = "resetsweep.results"
 _FILE: Final = "glossary.toml"
 _REQUIRED: Final = ("title", "short", "explain")
-_OPTIONAL: Final = ("tests_for", "source")
+_OPTIONAL: Final = ("tests_for", "source", "on_page")
 _CARD: Final = ("family", "points")
 _POINTS_MIN: Final = 2
 _POINT_WORDS_MAX: Final = 25
@@ -106,6 +106,9 @@ class Entry:
     source: str | None
     family: str | None
     points: tuple[str, ...] | None
+    # False: the entry serves the written report (or a task this sweep did not run) and the
+    # page leaves it out; the text stays checked.
+    on_page: bool = True
 
     @property
     def key(self) -> str:
@@ -201,6 +204,9 @@ def _entry(kind: Kind, name: str, table: object) -> Entry:
         raise GlossaryError(
             f"{key}: explain has {n_words} words, the limit is {_EXPLAIN_WORDS_MAX}"
         )
+    on_page = fields.get("on_page", True)
+    if not isinstance(on_page, bool):
+        raise GlossaryError(f"{key}: on_page must be true or false, got {on_page!r}")
     return Entry(
         kind=kind,
         name=name,
@@ -211,6 +217,7 @@ def _entry(kind: Kind, name: str, table: object) -> Entry:
         source=_text(fields, "source", key) if "source" in fields else None,
         family=_family(fields, card_kind, key) if card_kind is not None else None,
         points=_points(fields, card_kind, key) if card_kind is not None else None,
+        on_page=on_page,
     )
 
 
