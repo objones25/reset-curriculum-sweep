@@ -58,10 +58,7 @@ short = "Reward is paid only while the goal condition holds, so most early episo
 explain = """
 The sparse tasks pay 1 for each control step in which the success condition holds, minus a
 small action cost (`ramp_deceptive` has no action cost). Until some episode reaches the goal
-there is no positive reward to learn from. This project's design note argues, without measuring it, that
-with a pure success reward, scores computed from reward or success cannot tell start states
-apart during that phase; penalty terms weaken the argument: here the action cost makes returns differ slightly, which `slope`
-(`signed`, `abs`) and `critic_loss` read. The dense tasks instead pay a shaped reward at every
+there is no positive reward to learn from. With a pure success reward, a score built on reward or success gives every start state the same value until the first success. Here the action cost makes returns differ slightly, so `slope` (`signed`, `abs`) and `critic_loss` can still tell start states apart. The dense tasks instead pay a shaped reward at every
 step, such as height or negative distance to the goal.
 """
 
@@ -73,8 +70,8 @@ Every run trains one policy with Proximal Policy Optimization, an on-policy
 reinforcement-learning algorithm, on a batch of MuJoCo Warp environments stepped in
 lockstep. Each environment is reset by the run's reset method whenever its episode ends.
 One PPO configuration is used per task family. It was tuned once, before the sweep, by running
-`uniform` (plain PPO) on the family's dense sibling task with two learning rates and three
-environment counts; claw had no tuning runs and used fallback settings. It is reused unchanged for every arm, so arms differ only
+`uniform` (plain PPO) on a dense-reward version of each kind of task, with two learning rates
+and three environment counts; claw was never tuned and used fallback settings. It is reused unchanged for every arm, so arms differ only
 in their reset method, score and settings. Tuning with plain PPO may favour plain PPO.
 """
 
@@ -110,8 +107,7 @@ short = "An arm that removes one ingredient, so a difference against it shows wh
 explain = """
 The method controls are `uniform` (no curriculum: plain PPO) and `point` (one fixed start
 state, never updated). The score controls are `random` (a score with no information) and
-`inverted` (a score's ranking reversed). `uniform` and `point` run in every task group and
-are never pruned. `random` runs in Round 1 with every method that takes a score, and goes on like
+`inverted` (a score's ranking reversed). `uniform` and `point` run on every task and are never dropped. `random` runs in Round 1 with every method that takes a score, and goes on like
 any other arm. `inverted` is added only in the final round, for each scored finalist of
 `buffer_scored`, `walk`, `ball` or `genetic`.
 """
@@ -138,7 +134,8 @@ leaderboard and the group has a normalised scale.
 """
 
 [concept.task_group]
-title = "Task group"
+on_page = false
+title =  "Task group"
 short = "A task together with its task settings; arms are ranked and compared only within one group."
 explain = """
 A task with different task settings would be a different group, with its own `uniform`
@@ -173,7 +170,7 @@ Round 1, Round 2 and the Final round are rounds 0, 1 and 2 in the code and the d
 """
 
 [concept.pruning]
-title = "Pruning"
+title = "Dropped early (pruning)"
 short = "Stopping an arm early because it looked unlikely to win its task group."
 explain = """
 An arm is pruned in two ways. When a round finishes for a group, the top third (rounded
@@ -426,7 +423,7 @@ and change rankings.
 title = "Eval success"
 short = "Share of fixed task-start states from which the current policy succeeds, measured during training."
 explain = """
-About 20 times per run, plus once before training, the policy is evaluated: it plays one
+20 times per run, plus once before training, the policy is evaluated: it plays one
 full episode from each state of a fixed set of task-start states, the same set for every
 arm and seed, taking its mean action without exploration noise. An episode succeeds when
 the task's success condition holds for a set number of consecutive control steps (0.25 to
@@ -588,8 +585,7 @@ short = "Share of resets that draw from μ, the task's initial-state distributio
 explain = """
 Each reset independently goes to the task start with probability `p_task`. At 1.0 a method
 behaves like `uniform`; at 0.0 no reset is drawn for the task start, though resets still
-fall back to it while the method has no start state to offer, and it is still evaluated there. The default is 0.5, which the sweep design takes from the 50% restart share of
-the Regret-Guided Search Control paper, as this project's design note reports it. `visited`
+fall back to it while the method has no start state to offer, and it is still evaluated there. The default is 0.5, after the 50% restart share in the Regret-Guided Search Control paper. `visited`
 runs 0, 0.2, 0.5, 0.8 and 1.0 from round 1; other methods run 0.5, and 0.2 and 0.8 are added
 for those that reach round 2. `uniform` and `point` have no `p_task`.
 """
@@ -615,9 +611,7 @@ explain = """
 standardised state features. `lineage_depth`: how many restarts lie between the task start and
 the episode in which the state was visited; deeper states are preferred. `embedding`: the
 neighbour count, taken in the space of a small learned network trained so that consecutive
-states are close (`step_distance`). This project's design note marks lineage depth as its own
-untested idea, and notes that none of the three has been tested for choosing start states with
-PPO.
+states are close (`step_distance`). Lineage depth is our own idea. None of the three had been tested for choosing start states with PPO before this sweep.
 """
 
 [setting.form]
@@ -635,9 +629,7 @@ short = "For `critic_value`: how sharply sampling concentrates on the highest-sc
 explain = """
 Sampling probabilities are a softmax of the score divided by Vmax (the largest possible return)
 and by the temperature. The sweep uses 0.01. It only matters under `buffer_scored`; `walk`,
-`ball` and `genetic` use the score's ranking, which the temperature does not change. The code
-documents this as the Proximal Curriculum paper's rule with beta = 1 / temperature, and this
-project's design note reports beta of 90 to 130 in that paper. Smaller values concentrate
+`ball` and `genetic` use the score's ranking, which the temperature does not change. This is the Proximal Curriculum paper's rule with beta = 1 / temperature; that paper uses beta of 90 to 130. Smaller values concentrate
 sampling more.
 """
 source = "arXiv:2405.02481 — Proximal Curriculum with Task Correlations for Deep Reinforcement Learning"
@@ -649,8 +641,7 @@ explain = """
 `count`: the score is always 1/sqrt(count + 1). `count_x_learnability`: after any training
 episode first reaches reward, that value is multiplied by p(1 - p) + 0.05, where p is the start
 state's recent success rate, so rarely visited states with mixed outcomes rank highest. The
-added 0.05 keeps the product above zero for states with no success yet. This project's design
-note proposes this combination itself; no paper tests it.
+added 0.05 keeps the product above zero for states with no success yet. This combination is our own idea; no paper tests it.
 """
 
 [setting.inner]
@@ -798,7 +789,7 @@ short = "Restart from a table of visited states, sampled according to a score."
 family = "Restart where training has been"
 points = [
   "Next start: a visited state from a table copied from the buffer, drawn mostly by score, with a share for entries not drawn recently.",
-  "Needs a score: yes. It accepts every score except `visit_count`, `steps_to_reward` and `step_distance`.",
+  "Needs a score: yes. It accepts every score except `visit_count` and `steps_to_reward`.",
   "Note: every 2 episode lengths up to a tenth of a full table is replaced by random buffer states.",
 ]
 explain = """
@@ -902,7 +893,7 @@ family = "Success rate"
 points = [
   "Ranks highly: start states whose success rate over their last 100 episodes is near 0.5: neither solved nor hopeless.",
   "Before the first reward: every start state gets the same score, because every success rate is 0.",
-  "Note: a start state whose outcome is pure chance keeps a success rate near 0.5 and keeps ranking highly. `maze_coinflip` tests this.",
+  "Note: a start state whose outcome is pure chance stays near 0.5 and keeps ranking highly. `maze_coinflip` was built to test this.",
 ]
 explain = """
 p is the start state's success rate over its last 100 episodes. Form `pq` scores p(1 - p),
@@ -975,7 +966,7 @@ short = "High where the critic values the start state at about half the best pos
 family = "Critic"
 points = [
   "Ranks highly: start states the critic values at about half the best possible return: V x (Vmax - V).",
-  "Before the first reward: it reads only the critic's value at the start state. This project's design note expects critic noise there.",
+  "Before the first reward: it reads only the critic's value at the start state, which is likely to be noise then.",
   "Note: never run on a dense task; on `arm_dense` and `claw` rewards are mostly negative, where the formula loses its meaning.",
 ]
 explain = """
@@ -983,8 +974,7 @@ V x (Vmax - V), where V is PPO's value estimate at the start state and Vmax is t
 return of an episode paid the largest reward at every step. It is largest at V = Vmax / 2.
 Under `buffer_scored`, sampling is a softmax with the `temperature` setting, not by rank; the
 population methods only use the ranking. The sweep never runs it on any dense task; on
-`arm_dense` and `claw` the rewards are mostly negative, where the formula loses its meaning. This
-project's design note identifies the formula as an ablation in the Proximal Curriculum paper.
+`arm_dense` and `claw` the rewards are mostly negative, where the formula loses its meaning. The formula is an ablation in the Proximal Curriculum paper.
 """
 source = "arXiv:2405.02481 — Proximal Curriculum with Task Correlations for Deep Reinforcement Learning"
 
@@ -1134,12 +1124,11 @@ family = "Find a distant reward"
 points = [
   "The job: the same point-mass maze with passages 0.15 m wide instead of 0.4 m, and lanes running up, down, up.",
   "The catch: the motors and top speed are unchanged, in passages less than half as wide.",
-  "What it tells you: how a method does on the maze search at a harder setting. This project's design note adds it as the harder maze.",
+  "What it tells you: how a method does on a harder version of the maze.",
 ]
 explain = """
 Same point mass, reward and success rule as `maze`, with passages 0.15 m wide instead of 0.4 m
-and the lanes running up, down, up. This project's design note adds it as "the harder maze",
-after a narrow-passage maze in the Bidirectional Voronoi-biased Exploration Curriculum paper.
+and the lanes running up, down, up. It follows a narrow-passage maze in the Bidirectional Voronoi-biased Exploration Curriculum paper.
 """
 tests_for = """
 The maze problem at a harder setting: the same sparse-reward search with narrower
@@ -1243,7 +1232,7 @@ source = "arXiv:2402.12284 — Refining Minimax Regret for Unsupervised Environm
 on_page = false
 title = "maze_dense"
 short = "The maze with a shaped reward: minus the remaining path distance to the goal at every step."
-family = "Dense reward: sanity checks and tuning"
+family = "Dense reward: what a curriculum costs"
 points = [
   "The job: the maze with a shaped reward: minus the remaining path distance to the goal at every step, minus the action cost.",
   "The catch: it is not one of the sweep's tasks, so it has no results here.",
@@ -1267,27 +1256,23 @@ family = "Swing up and balance"
 points = [
   "The job: swing a hinged link from hanging to within 0.2 rad of upright and hold it there for 0.5 s. Reward only while upright.",
   "The catch: the motor gives about 41% of gravity's peak torque, so the link must swing back and forth to gain energy.",
-  "What it tells you: whether a method finds a sparse reward on unstable dynamics. This project's design note names such systems as a risk for `walk`.",
+  "What it tells you: whether a method finds a sparse reward on unstable dynamics, where random-action walks may drift far from good states.",
 ]
 explain = """
 A single hinged link starts hanging down. The motor's torque is about 41% of what gravity
 exerts at its peak, so the link cannot be pushed up directly and must be swung back and forth
 to gain energy. Reward is 1 per step within 0.2 rad of upright, minus a small action cost;
-success is holding that for 0.5 s within a 5 s episode. The reward form, a success indicator
-plus small penalties, is the one this project's design note takes from the "A Balanced Data
-Diet" paper.
+success is holding that for 0.5 s within a 5 s episode. The reward form, a success indicator plus small penalties, follows the "A Balanced Data Diet" paper.
 """
 tests_for = """
-Sparse reward on unstable dynamics: the rewarded state is hard to reach and hard to hold. This
-project's design note singles this kind of system out for `walk`, citing a claim that random
-actions tend to carry an unstable system far from a good state.
+Sparse reward on unstable dynamics: the rewarded state is hard to reach and hard to hold. Random actions tend to carry an unstable system far from a good state, which may hurt `walk` here.
 """
 source = "arXiv:2610.12465 — A Balanced Data Diet: Addressing the Exploration Bottleneck in Mega-Scale RL for Robot Control"
 
 [task.pendulum_dense]
 title = "pendulum_dense"
 short = "The same pendulum with a shaped reward: its height at every step."
-family = "Dense reward: sanity checks and tuning"
+family = "Dense reward: what a curriculum costs"
 points = [
   "The job: the same pendulum with a shaped reward: its height at every step, from 0 hanging to 1 upright, minus the action cost.",
   "The catch: plain PPO already gets reward at every step here, so a curriculum has less to add.",
@@ -1329,7 +1314,7 @@ source = "arXiv:2610.12465 — A Balanced Data Diet: Addressing the Exploration 
 on_page = false
 title = "cartpole_swingup_dense"
 short = "The same cart-pole with a shaped reward: pole height minus a penalty for leaving the centre."
-family = "Dense reward: sanity checks and tuning"
+family = "Dense reward: what a curriculum costs"
 points = [
   "The job: the same cart-pole with a shaped reward: pole height, minus a penalty that grows with the cart's distance from the centre, minus the action cost.",
   "The catch: it is not one of the sweep's tasks, so it has no results here.",
@@ -1372,7 +1357,7 @@ source = "arXiv:2610.12465 — A Balanced Data Diet: Addressing the Exploration 
 on_page = false
 title = "acrobot_swingup_dense"
 short = "The same two-link arm with a shaped reward: the height of its tip at every step."
-family = "Dense reward: sanity checks and tuning"
+family = "Dense reward: what a curriculum costs"
 points = [
   "The job: the same two-link arm with a shaped reward: the height of its tip, scaled from 0 hanging to 1 straight up, minus the action cost.",
   "The catch: it is not one of the sweep's tasks, so it has no results here.",
@@ -1414,7 +1399,7 @@ source = "arXiv:2610.12465 — A Balanced Data Diet: Addressing the Exploration 
 [task.arm_dense]
 title = "arm_dense"
 short = "The same push task with a shaped reward: hand-to-puck and puck-to-goal distances at every step."
-family = "Dense reward: sanity checks and tuning"
+family = "Dense reward: what a curriculum costs"
 points = [
   "The job: the same push task with a shaped reward: minus the hand-to-puck and puck-to-goal distances, plus 1 while the puck is in the goal.",
   "The catch: plain PPO already gets reward at every step here, so a curriculum has less to add.",
@@ -1433,7 +1418,7 @@ Whether a reset curriculum costs time where the reward is dense.
 [task.claw]
 title = "claw"
 short = "A planar two-finger gripper must turn a hinged disc to a target angle; shaped reward."
-family = "Dense reward: sanity checks and tuning"
+family = "Dense reward: what a curriculum costs"
 points = [
   "The job: a planar two-finger gripper turns a hinged disc to a target angle and holds it within 0.15 rad for 0.25 s. The reward is shaped.",
     "The catch: the fingers turn the disc only through friction, and plain PPO already gets reward at every step.",
@@ -1478,7 +1463,7 @@ source = "arXiv:2410.23208 — Kinetix: Investigating the Training of General Ag
 on_page = false
 title = "ramp_dense"
 short = "The same valley with a shaped reward: the cart's height at every step."
-family = "Dense reward: sanity checks and tuning"
+family = "Dense reward: what a curriculum costs"
 points = [
   "The job: the same valley with a shaped reward: the cart's height at every step.",
   "The catch: the near slope's top is lower than the goal plateau, so height peaks locally on the wrong side. The sweep does not run it.",

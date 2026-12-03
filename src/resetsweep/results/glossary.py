@@ -58,7 +58,7 @@ FAMILIES: Final[Mapping[CardKind, tuple[str, ...]]] = MappingProxyType(
             "Contact and manipulation",
             "Deception",
             "Built to break one mechanism",
-            "Dense reward: sanity checks and tuning",
+            "Dense reward: what a curriculum costs",
         ),
     }
 )

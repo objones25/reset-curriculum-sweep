@@ -31,7 +31,6 @@ FONTS_URL: Final = (
 SITE_DATASETS: Final = (
     "arm_rounds",
     "contrasts",
-    "cost",
     "curves",
     "funnel",
     "glossary",

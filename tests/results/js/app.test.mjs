@@ -680,3 +680,24 @@ test('a final-round verdict of an unfinished sweep is provisional, whatever the 
   }
   assert.equal(H.verdictText('no clear difference', false, 'claim', 'authoritative', true, false), 'no clear difference');
 });
+
+// --- final audit: readable cells -------------------------------------------------------------------
+
+test('readableSetting writes an inverted score and its form in words', () => {
+  assert.equal(H.readableSetting('inverted[inner=critic_loss,inner_kw={form=abs_gae}]'), 'critic_loss (abs_gae), inverted');
+  assert.equal(H.readableSetting('inverted[inner=rnd,inner_kw={}]'), 'rnd, inverted');
+  assert.equal(H.readableSetting('slope[form=abs]'), 'slope (abs)');
+  assert.equal(H.readableSetting('random'), 'random');
+  assert.equal(H.readableSetting('0.2'), '0.2');
+});
+
+test('statusText names a run status in words', () => {
+  assert.equal(H.statusText('ok'), 'finished');
+  assert.equal(H.statusText('not_ok'), 'did not finish');
+  assert.equal(H.statusText('running'), 'still running');
+});
+
+test('dense_cost gives plain PPO\'s whole run when it never trained', () => {
+  const rows = [timeArm('arm_dense', 'uniform/-', { ...PPO_FIELDS, ppo_bar_median_s: 263 })];
+  assert.equal(calcs.dense_cost.fn(rows)[0].ppo_time, 'never (whole run 263 s)');
+});

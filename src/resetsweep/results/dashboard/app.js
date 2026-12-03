@@ -384,7 +384,25 @@ const pick = (params, name) => {
 /** The explorer's group-by columns: a list, or "none" when every box is unticked. */
 const byKeys = (value) => (value === 'none' ? [] : Array.isArray(value) ? value : [value]);
 
+/** A score setting in words: `inverted[inner=slope,inner_kw={form=abs}]` reads
+ *  "slope (abs), inverted"; `slope[form=abs]` reads "slope (abs)"; anything else as it is. */
+function readableSetting(value) {
+  const text = String(value);
+  const inv = /^inverted\[inner=([^,\]]+),inner_kw=\{([^}]*)\}\]$/.exec(text);
+  const form = (kw) => (kw ? ` (${kw.split(',').map((p) => p.split('=')[1]).join(', ')})` : '');
+  if (inv) return `${inv[1]}${form(inv[2])}, inverted`;
+  const plain = /^([a-z_]+)\[([^\]]*)\]$/.exec(text);
+  if (plain) return `${plain[1]}${form(plain[2])}`;
+  return text;
+}
+
+/** A run status in words. */
+function statusText(status) {
+  return { ok: 'finished', not_ok: 'did not finish', running: 'still running' }[status] ?? String(status);
+}
+
 globalThis.ResetSweepHelpers = {
+  readableSetting, statusText,
   ROUND_NAMES, VERDICTS, iqm, median, fmtAuc, fmtSigned, fmtPct, fmtP, fmtCompact, jsonList,
   verdictText, liveArms, flagsText, hasBestArm, evidenceText, wandbRunUrl, nearestIndex,
   cappedText, groupArms, nameParts, forestRows, shownVerdict, fmtTimes, readableArm, mergeSameRuns,
@@ -713,7 +731,13 @@ function appendArm(el, parts) {
       const kind = part.key.slice(0, part.key.indexOf(':'));
       const chip = document.createElement('span');
       chip.className = kind === 'method' ? 'rs-chip rs-chip-m' : kind === 'score' ? 'rs-chip rs-chip-s' : 'rs-task';
-      chip.append(glossaryLink(part.text, { key: part.key }));
+      const link = glossaryLink(part.text, { key: part.key });
+      // A long task name may break after an underscore, never inside a word.
+      if (kind === 'task' && part.text.includes('_')) {
+        link.replaceChildren(...part.text.split('_').flatMap((w, i, all) => (
+          i < all.length - 1 ? [document.createTextNode(`${w}_`), document.createElement('wbr')] : [document.createTextNode(w)])));
+      }
+      chip.append(link);
       box.append(chip);
       last = kind;
     } else if (part.text.trim() !== '/') {
@@ -814,6 +838,12 @@ function fillCell(td, fmt, field, row) {
     button.dataset.set = JSON.stringify({ task_group: row.group });
     button.textContent = TIER_WORDS[value] ?? 'Results by task';
     td.append(button);
+  } else if (fmt === 'setting') {
+    td.textContent = readableSetting(value);
+  } else if (fmt === 'status') {
+    td.textContent = statusText(value);
+  } else if (fmt === 'armlabel') {
+    td.textContent = configOf(value);
   } else if (fmt === 'bestarm') {
     td.textContent = value === null || value === undefined ? DASH : String(value);
   } else if (fmt === 'pick') {
@@ -1057,7 +1087,10 @@ dash.draw('tbl-score-effect', (el) => drawTable(el, 'score_effect', {
   sort: chain(byText('group'), byText('method'), desc('best_normalised'), byText('score_label')),
 }));
 dash.draw('tbl-contrasts', (el) => drawTable(el, 'contrasts', {
-  filter: (r) => r.family === param('q_family') && inGroup('q_group')(r),
+  // Rows with no round compared nothing (the pair never shared a round): leave them out. The
+  // inverted view sets real scores against their inverted copy, so the random control is not one.
+  filter: (r) => r.family === param('q_family') && inGroup('q_group')(r) && r.round !== null
+    && !(r.family === 'score_vs_inverted' && r.a_value === 'random'),
   sort: chain(byText('group'), byText('method'), byText('contrast')),
   empty: 'No pair of this kind for this choice.',
 }));
@@ -1087,11 +1120,6 @@ dash.draw('tbl-explorer-runs', (el) => drawTable(el, 'runs', {
     && r.arm === param('ex_arm') && r.round === Number(param('ex_round')),
   sort: (a, b) => a.seed - b.seed,
   empty: 'Select an arm in the table above.',
-}));
-dash.draw('tbl-notok', (el) => drawTable(el, 'cost', {
-  filter: (r) => r.kind === 'not_ok',
-  sort: desc('n_runs'),
-  empty: 'Every sweep run in this snapshot is ok.',
 }));
 
 // --- drawings: charts ------------------------------------------------------------------------------
@@ -1135,7 +1163,7 @@ dash.draw('forest', (el) => {
   const ppoRuns = ppo ? jsonList(ppo.aucs_iqm).filter(isNum) : [];
   const { svg, width, tip, resize } = chartSvg(
     el, 100,
-    `Success of each arm in the ${rows[0].round_name} of ${rows[0].group}, each run and the middle of its runs, on a 0 to 1 scale. ${groups.filter((g) => !g.control).slice(0, 3).map((g) => `${g.title}: ${fmtAuc(g.rep.iqm_k)} over ${runsWord(g.runs.length)}`).join('; ')}.${ppo ? ` Plain PPO: ${fmtAuc(ppo.iqm_k)} over ${runsWord(ppoRuns.length)}.` : ''}`,
+    `AUC of each arm in the ${rows[0].round_name} of ${rows[0].group}, each run and the interquartile mean of its runs, on a 0 to 1 scale. ${groups.filter((g) => !g.control).slice(0, 3).map((g) => `${g.title}: ${fmtAuc(g.rep.iqm_k)} over ${runsWord(g.runs.length)}`).join('; ')}.${ppo ? ` Plain PPO: ${fmtAuc(ppo.iqm_k)} over ${runsWord(ppoRuns.length)}.` : ''}`,
   );
   const wide = width >= 640;
   const values = groups.map((g) => `${fmtAuc(g.rep.iqm_k)} · ${runsWord(g.runs.length)}`);
@@ -1200,7 +1228,7 @@ dash.draw('forest', (el) => {
     (g) => [
       g.title,
       ...(g.scores.length > 1 ? [`scores with the same result: ${g.scores.join(', ')}`] : [g.detail]),
-      `success ${fmtAuc(g.rep.iqm_k)} over ${runsWord(g.runs.length)}; each run: ${g.runs.map(fmtAuc).join(', ') || DASH}`,
+      `AUC ${fmtAuc(g.rep.iqm_k)} (interquartile mean) over ${runsWord(g.runs.length)}; each run: ${g.runs.map(fmtAuc).join(', ') || DASH}`,
       g.control ? 'a control'
         : isNum(g.rep.raw_diff_vs_uniform) ? `lead over plain PPO on the same seeds: ${fmtSigned(g.rep.raw_diff_vs_uniform)}`
           : 'no seed in common with plain PPO',
@@ -1310,8 +1338,8 @@ dash.draw('heatmap', (el) => {
   const scores = [...new Set(cells.map((c) => c.score))].sort();
   const byKey = new Map(cells.map((c) => [`${c.method} | ${c.score}`, c]));
   const second = (c) => (oneGroup
-    ? (isNum(c.best_success) ? `best ${fmtAuc(c.best_success)}, ${fmtInt(c.best_success_runs)} run${c.best_success_runs === 1 ? '' : 's'}` : 'not in final')
-    : `final in ${fmtInt(c.n_groups_final)} of ${fmtInt(c.n_groups)} tasks`);
+    ? (isNum(c.best_success) ? `best AUC ${fmtAuc(c.best_success)}, ${fmtInt(c.best_success_runs)} run${c.best_success_runs === 1 ? '' : 's'}` : 'not in final')
+    : `${fmtInt(c.n_groups_final)} of ${fmtInt(c.n_groups)} tasks`);
   const { svg, width, tip, resize } = chartSvg(
     el, 100,
     `Furthest round reached by each of ${cells.length} method and score pairs, for ${cells[0].scope}: ${ROUND_NAMES.map((name, r) => `${cells.filter((c) => c.furthest_round === r).length} stopped at ${name}`).join(', ')}.`,
@@ -1353,7 +1381,7 @@ dash.draw('heatmap', (el) => {
       `furthest round: ${d.cell.furthest_round_name}`,
       `${fmtInt(d.cell.n_arms)} arms in ${fmtInt(d.cell.n_groups)} task groups`,
       `in the final round in ${fmtInt(d.cell.n_groups_final)} task groups (${fmtInt(d.cell.n_final_arms)} arms)`,
-      ...(oneGroup && isNum(d.cell.best_success) ? [`best final-round success: ${fmtAuc(d.cell.best_success)} over ${seedsText(d.cell.best_success_runs)}`] : []),
+      ...(oneGroup && isNum(d.cell.best_success) ? [`best final-round AUC: ${fmtAuc(d.cell.best_success)} over ${runsWord(d.cell.best_success_runs)}`] : []),
     ]);
     hit.on('click', (event, d) => choose(d))
       .on('keydown', (event, d) => {
@@ -1847,7 +1875,7 @@ dash.calc('dense_cost', {
       fewer: others.filter((a) => a.n_trained < ppoN).length,
       never: others.filter((a) => a.n_trained === 0).length,
       ppo_trained: ppo ? `${fmtInt(ppo.n_trained)} of ${fmtInt(ppo.n_runs)}` : DASH,
-      ppo_time: ppo ? fmtTime(ppo.median_trained_s) : DASH,
+      ppo_time: ppo ? ppoTimeText(ppo) : DASH,
     };
   }).sort(byText('group')),
 });

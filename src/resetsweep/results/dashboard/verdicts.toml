@@ -75,9 +75,9 @@ text = '''
   {{methodshare:walk:contenders}} of {{methodshare:walk:finalists}} for walk. It is also the
   top-ranked arm on {{topmethod:genetic}} of the {{tasks:with_contender}} tasks where any arm
   beat plain PPO.
-- **Where plain PPO did not train within the budget, some curricula did.** On maze_narrow,
-  maze_coinflip and maze, a genetic arm trained in all 5 runs and did so before plain PPO's run
-  ended on every seed (high confidence).
+- **Where plain PPO did not train within the budget, some curricula did.** On each of the four
+  maze tasks, a genetic arm trained in all 5 runs, and did so before plain PPO's run ended on
+  every seed (high confidence).
 - **Fewer steps did not mean less time.** On pendulum_sparse several arms needed fewer steps
   than plain PPO and trained in more of their runs, but each of their steps cost more time, so
   none had a lower median time.
@@ -105,6 +105,8 @@ checks = [
   '{{top:maze:1:method}} == "genetic"',
   '{{top:maze:1:confidence}} == "high"',
   "{{top:maze:1:wins}} == 5",
+  '{{top:maze_infeasible:3:method}} == "genetic"',
+  '{{top:maze_infeasible:3:confidence}} == "high"',
   "{{arm:pendulum_sparse/buffer_scored[p_task=0.8]/critic_loss[form=max_mc]:median_trained_steps}} < {{ppo:pendulum_sparse:median_trained_steps}}",
   "{{arm:pendulum_sparse/buffer_scored[p_task=0.8]/critic_loss[form=max_mc]:n_trained}} > {{ppo:pendulum_sparse:n_trained}}",
   "{{count:pendulum_sparse:contenders}} == 0",
@@ -118,15 +120,16 @@ checks = [
 [summary.how_sure]
 title = "How sure are we?"
 text = '''
-- **Timing.** Every comparison here is in seconds, and plain PPO's runs ran at the start of each
-  round while most arms ran over the following hours and days, four runs at a time on one GPU.
-  We could not check whether the GPU's speed drifted over that time.
+- **Timing.** Every comparison here is in seconds. Runs shared one GPU four at a time, and runs
+  that trained exactly alike differed by up to about 10% in seconds per step. Plain PPO also ran
+  at the start of each round, and most arms over the following hours and days. A time difference
+  of less than about 10% is not evidence.
 - **How arms reached the final round.** They were chosen, and some were dropped early, by AUC
   (success over steps), not by time; with dozens of arms per task, some placed by luck. So the
   page counts how many arms beat plain PPO, and labels each with how many of the same seeds it
   won.
-- **PPO's settings were tuned for plain PPO** on each task family's dense task, and claw ran on
-  untuned fallback settings. That may favour plain PPO.
+- **PPO's settings were tuned for plain PPO,** on a dense-reward version of each kind of task.
+  claw was never tuned and used fallback settings. This may favour plain PPO.
 - **Precision.** Evaluations come every twentieth of a run, 5 to 21 seconds of plain PPO's
   training depending on the task, so smaller differences in time cannot be resolved.
 - **Never trained is a lower bound.** Where plain PPO never trained, a saving is measured
@@ -265,9 +268,9 @@ title = "pendulum_sparse: fewer steps, not less time"
 text = '''
 No arm trained faster than plain PPO. Plain PPO's runs all reached 0.95 early (median
 {{ppo:pendulum_sparse:median_first_reach_s}}), and all {{ppo:pendulum_sparse:n_dipped}} fell below
-it again. {{ppo:pendulum_sparse:n_trained}} got back above it and held (median
-{{ppo:pendulum_sparse:median_trained_s}}, at {{ppo:pendulum_sparse:median_trained_steps}}); the
-other two ended below.
+it again. {{ppo:pendulum_sparse:n_trained}} got back above it and held, and the other two ended
+below. Counting those two as never, plain PPO's median time to trained is
+{{ppo:pendulum_sparse:median_trained_s}} (at {{ppo:pendulum_sparse:median_trained_steps}}).
 
 Many arms trained in more of their runs. For example
 `buffer_scored[p_task=0.8]/critic_loss[form=max_mc]` trained in all
@@ -276,8 +279,8 @@ needed fewer steps (median {{arm:pendulum_sparse/buffer_scored[p_task=0.8]/criti
 But each of its steps cost more time, so its median time to trained was
 {{arm:pendulum_sparse/buffer_scored[p_task=0.8]/critic_loss[form=max_mc]:median_trained_s}}.
 
-**Takeaway:** here a curriculum saved steps but not time: its extra cost per step outweighed the
-steps it saved.
+**Takeaway:** here the curriculum saved steps but not time. It took about 18% longer than plain
+PPO, more than the roughly 10% timing noise, but not by much.
 '''
 checks = [
   "{{count:pendulum_sparse:contenders}} == 0",
@@ -287,6 +290,10 @@ checks = [
   "{{arm:pendulum_sparse/buffer_scored[p_task=0.8]/critic_loss[form=max_mc]:n_trained}} == 5",
   "{{arm:pendulum_sparse/buffer_scored[p_task=0.8]/critic_loss[form=max_mc]:median_trained_steps}} < {{ppo:pendulum_sparse:median_trained_steps}}",
   "{{arm:pendulum_sparse/buffer_scored[p_task=0.8]/critic_loss[form=max_mc]:median_trained_s}} > {{ppo:pendulum_sparse:median_trained_s}}",
+  "{{arm:pendulum_sparse/buffer_scored[p_task=0.8]/critic_loss[form=max_mc]:median_trained_s}} > 131",
+  "{{arm:pendulum_sparse/buffer_scored[p_task=0.8]/critic_loss[form=max_mc]:median_trained_s}} < 135",
+  "{{ppo:pendulum_sparse:median_trained_s}} > 112",
+  "{{ppo:pendulum_sparse:median_trained_s}} < 114",
 ]
 
 [task.pendulum_dense]
@@ -367,7 +374,7 @@ trained. {{count:ramp_deceptive:high}} lower-ranked arms, genetic with inverted 
 by training about one evaluation sooner than plain PPO on its two good seeds.
 
 **Takeaway:** genetic makes ramp_deceptive reliable; whether it is also faster when plain PPO
-does train is within one evaluation step. Inverted scores are among both the top-ranked and the
+does train is within one evaluation interval (a twentieth of the run). Inverted scores are among both the top-ranked and the
 high-confidence arms, so the score does not seem to matter here.
 '''
 checks = [

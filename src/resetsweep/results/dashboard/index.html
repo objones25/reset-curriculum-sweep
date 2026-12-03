@@ -234,6 +234,7 @@
 .rs-table .rs-wide { min-width: 9em; }
 .rs-table th[data-fmt="config"] { min-width: 11em; }
 .rs-table .rs-chip { white-space: normal; }
+.rs-table td:first-child { overflow-wrap: normal; word-break: normal; }
 .rs-table td.rs-num, .rs-table th.rs-num { white-space: normal; }
 .rs-table th, .rs-table td { padding-left: 7px; padding-right: 7px; }
 .rs-q { max-width: none; }
@@ -268,7 +269,7 @@
 <dt>μ</dt><dd>The task's own initial-state distribution: for most tasks one pose plus a little random noise.</dd>
 <dt id="arm-defined">Arm</dt><dd>One combination of a start-state method, that method's settings (for example p_task=0.8: 80% of training episodes start from a draw from μ, the rest from states the method picks) and the score the method uses to rank candidate start states ("-" when it uses none), on one task. Plain PPO is an arm too.</dd>
 <dt>Run</dt><dd>One training of an arm, with one random seed. In the final round every arm had up to 5 runs, on the same seeds (200 to 204); some were dropped early or lost a run.</dd>
-<dt>Rounds</dt><dd>Round 1 tried every arm briefly; about a third went on to Round 2 and about a third of those to the final round, which ran 9 times longer than Round 1. Arms in the final round are its <b>finalists</b>. Some arms were <b>dropped early</b> within a round by an AUC rule (see How it works). The results here are from the final round unless a table says otherwise.</dd>
+<dt>Rounds</dt><dd>Each run has a fixed budget of environment steps: 8.1 million in Round 1, three times that in Round 2 and nine times that in the final round. Round 1 tried every arm; about a third went on to Round 2 and about a third of those to the final round. Arms in the final round are its <b>finalists</b>. Some arms were <b>dropped early</b> within a round by an AUC rule (see How it works). The results here are from the final round unless a table says otherwise.</dd>
 <dt>Sparse and dense tasks</dt><dd>A sparse task rewards only reaching the goal, so early training sees almost no reward; this is where a curriculum should help. A dense task rewards progress at every step; the three dense tasks ran only in the final round, to check whether a curriculum costs time where dense reward should make it unnecessary (on arm_dense plain PPO still did not train).</dd>
 <dt id="success-defined">Success</dt><dd>20 times during each run, and once before training, the policy plays 512 test episodes from 512 starts drawn once from μ, the same 512 every time (maze_infeasible tests only from its maze start, plus a little noise). Success is the share of those episodes that reach the task's goal, from 0.00 (none) to 1.00 (all).</dd>
 <dt id="trained-defined">Trained</dt><dd>A run is trained from the first evaluation after which its success stays at 0.95 or more until the run ends. Its <b>time to trained</b> is the training seconds up to that evaluation (evaluations and start-up not counted). A run that ends below 0.95 never trained.</dd>
@@ -286,12 +287,12 @@
 <th data-field="top_config" data-fmt="config">Top-ranked arm faster than plain PPO</th>
 <th data-field="top_trained" data-fmt="text" class="rs-num">Top arm: runs that reached a trained policy</th>
 <th data-field="top_time" data-fmt="text" class="rs-num">Top arm: median time to a trained policy</th>
-<th data-field="saved" data-fmt="text" class="rs-num">Median time saved against plain PPO</th>
+<th data-field="saved" data-fmt="text" class="rs-num">Time saved: plain PPO's median minus the top arm's</th>
 <th data-field="confidence" data-fmt="confidence">Confidence the top arm is faster</th>
 <th data-field="contenders" data-fmt="text" class="rs-wide">Number of arms faster than plain PPO, by confidence</th>
 <th data-field="tier" data-fmt="tierlink">Details</th>
 </tr></thead><tbody data-draw="tbl-task-times"></tbody></table></div>
-<p class="rs-note">Final round. "At least" marks a saving measured against plain PPO's whole run, because its median run never trained.</p>
+<p class="rs-note">Final round. "At least" means plain PPO's median run never trained, so the saving is measured against its whole run. "Mixed" means plain PPO trained in some runs but not in most; there a median saving would hide seeds where the arm was slower, so see that task's details.</p>
 
 <h2 class="rs-h2" id="takeaways-title">Takeaways</h2>
 <div class="rs-conclusion dash-skeleton" id="takeaways" data-draw="verdict" data-key="summary.takeaways"></div>
@@ -322,7 +323,7 @@
 <th data-field="wins" data-fmt="text" class="rs-num">Seeds where it trained before plain PPO</th>
 <th data-field="confidence" data-fmt="confidence">Confidence it is faster</th>
 </tr></thead><tbody data-draw="tbl-task-contenders"></tbody></table></div>
-<p class="rs-note">"First reached 0.95" is the median over the runs that ever reached it, whether or not they stayed there. A run that fell below 0.95 again counts as trained only if it got back above and stayed. In a median, a run that never trained counts as slower than any run that did, so an arm trained in fewer than 3 of its 5 runs has a median of "never".</p>
+<p class="rs-note">"Median time to first reach 0.95 success" is taken over the runs that ever reached it, whether or not they stayed there. A run that fell below 0.95 again counts as trained only if it got back above and stayed. In a median, a run that never trained counts as slower than any run that did, so an arm trained in fewer than 3 of its 5 runs has a median of "never".</p>
 
 <h3 class="rs-h3" id="auc-title">Success over the whole run (AUC)</h3>
 <p class="rs-sub">AUC is a run's average success over its training steps, so learning early scores higher. It counts steps, not seconds: it shows which arms learn in fewer steps, which is not the same as less time.</p>
@@ -374,11 +375,11 @@
 <th data-field="method" data-fmt="method">Method</th>
 <th data-field="tasks" data-fmt="int" class="rs-num">Tasks measured</th>
 <th data-field="price" data-fmt="times" class="rs-num">Training seconds per step, relative to plain PPO (median over tasks)</th>
-<th data-field="price_low" data-fmt="times" class="rs-num">Lowest task</th>
-<th data-field="price_high" data-fmt="times" class="rs-num">Highest task</th>
+<th data-field="price_low" data-fmt="times" class="rs-num">Lowest ratio on any task</th>
+<th data-field="price_high" data-fmt="times" class="rs-num">Highest ratio on any task</th>
 <th data-field="break_even" data-fmt="pct" class="rs-num">To save time, it must train within this share of plain PPO's steps</th>
 </tr></thead><tbody data-draw="tbl-price"></tbody></table></div>
-<p class="rs-q-evidence">genetic's cost per step was close to plain PPO's in Rounds 1 and 2 and higher in the final round; we did not measure why. Every task and round is in the cost table on Data and health.</p>
+<p class="rs-q-evidence">Every curriculum method's cost per step rose in the final round, while point, which ran beside plain PPO, stayed near 1. Part of that rise may come from when the runs ran rather than from the methods; runs that trained exactly alike differed by up to about 10%. See "Limits" under How it works. Every task and round is in the cost table on Data and health.</p>
 </article>
 
 <article class="rs-q" id="q-score">
@@ -405,7 +406,7 @@
 <th data-field="ppo_time" data-fmt="text" class="rs-num">Plain PPO: median time to a trained policy</th>
 <th data-field="arms" data-fmt="int" class="rs-num">Arms other than plain PPO</th>
 <th data-field="faster" data-fmt="int" class="rs-num">Faster than plain PPO</th>
-<th data-field="as_often_slower" data-fmt="int" class="rs-num">Trained in as many runs as plain PPO, but not faster</th>
+<th data-field="as_often_slower" data-fmt="int" class="rs-num">Trained in at least one run and as many as plain PPO, but not faster</th>
 <th data-field="fewer" data-fmt="int" class="rs-num">Trained in fewer runs than plain PPO</th>
 <th data-field="never" data-fmt="int" class="rs-num">Trained in no run</th>
 </tr></thead><tbody data-draw="tbl-dense-cost"></tbody></table></div>
@@ -432,7 +433,7 @@
 </ul>
 <p class="rs-p"><b>Scores</b> (how a method ranks candidate start states):</p>
 <ul class="rs-limits">
-<li>Adapted from a paper: critic_loss ("No Regrets", 2408.15099), critic_value ("Proximal Curriculum with Task Correlations", 2405.02481), slope ("Teacher-Student Curriculum Learning", 1707.00183; its fast_minus_slow form from 2106.14876), success_band ("A Balanced Data Diet", 2610.12465), visit_count (Go-Explore, 2004.12919), success_classifier (2311.09195). rnd is random network distillation (Burda et al., 2018; the code notes this reference was not checked).</li>
+<li>Adapted from a paper: critic_loss ("No Regrets", 2408.15099), critic_value ("Proximal Curriculum with Task Correlations", 2405.02481), slope ("Teacher-Student Curriculum Learning", 1707.00183; its fast_minus_slow form from 2106.14876), success_band ("A Balanced Data Diet", 2610.12465), visit_count (Go-Explore, 2004.12919), success_classifier (2311.09195). rnd is random network distillation (Burda et al., 2018).</li>
 <li>This project's own: steps_to_reward, which orders own_success's stored states the way Backplay orders a demonstration.</li>
 <li>Controls: random (ranks starts at random) and inverted (another score's ranking, reversed).</li>
 </ul>
@@ -461,7 +462,7 @@
 <h3 class="rs-h3" id="tested-tasks-title">Tasks</h3>
 <div class="rs-tested dash-skeleton" id="tested-tasks" data-draw="tested-list" data-kind="task" data-source="glossary"></div>
 <h3 class="rs-h3" id="matrix-title">Which method was run with which score</h3>
-<p class="rs-sub">Each filled cell is a method paired with a score it can use; an empty cell is a pair that cannot exist. The top line and the shade give the furthest round any arm of that pair reached. With all tasks shown, the bottom line counts the tasks where the pair reached the final round, out of the tasks it ran on. With one task chosen, it gives the pair's best final-round success and how many runs that rests on. Reaching the final round is not by itself evidence of being better: on the maze tasks several arms trained identically in Round 1, so their cut was a random draw (see "Limits" under How it works).</p>
+<p class="rs-sub">Each row is a method and each column a score. A filled cell is a pair that ran; an empty cell is a pair the method cannot use. The shade and the top line show the furthest round any arm of the pair reached. With all tasks shown, the bottom line ("10 of 11 tasks") counts the tasks where the pair reached the final round, out of the tasks it ran on. With one task chosen, it shows the pair's best final-round AUC and how many runs that rests on. Reaching the final round does not show that a pair is better. On the maze tasks, several arms trained identically in Round 1, so a random draw decided which went on (see "Limits" under How it works).</p>
 <div class="rs-controls" id="matrix-controls">
 <label class="rs-control">Task<select class="dash-select" data-draw="group-select" data-param="mx_group" data-all="All tasks" data-source="funnel" aria-label="Task group for the coverage grid"></select></label>
 </div>
@@ -471,99 +472,96 @@
 
 <section class="rs-section" id="algorithms" hidden>
 <h2 class="rs-h2" id="algorithms-title">How it works</h2>
-<p class="rs-sub">The exact rules every method and score follows, as written in the sweep's code at commit <span class="rs-code" data-draw="snap" data-source="snapshot" data-field="code_commit_short" data-row="0">—</span>, how arms were chosen between rounds, and the limits of what the sweep can show. Defaults are the values every arm used; the settings the sweep varied are named under each entry.</p>
+<p class="rs-sub">This tab gives the rules each method and score follows, how arms were chosen between rounds, and what could mislead. The rules are as written in the sweep's code at commit <span class="rs-code" data-draw="snap" data-source="snapshot" data-field="code_commit_short" data-row="0">—</span>. Unless an entry says otherwise, every arm used the default settings.</p>
 
-<h3 class="rs-h3" id="algo-loop-title">The loop every arm shares</h3>
-<p class="rs-p">A run trains one PPO agent in <var>N</var> parallel copies of the task (<var>N</var> = 8192 for most runs). Each PPO update collects 24 steps from every copy. Whenever a copy's episode ends, it restarts at once from a start state <var>s</var><sub>0</sub> that the method picks. That choice is the only thing that differs between methods: the PPO settings, the reward and the step budget are the same for every arm of a task and round.</p>
-<dl class="rs-defs">
-<dt>μ</dt><dd>The task's initial-state distribution (<span class="rs-code">task.sample_start</span>): for most tasks one pose plus a little random noise. It is not uniform over the state space.</dd>
-<dt><var>p</var><sub>task</sub></dt><dd>The share of restarts drawn from μ instead of from the method. Default 0.5.</dd>
-<dt>start-state table</dt><dd>The states a method can restart from. Each entry keeps the results of the episodes that started there; a score turns those into one number per entry, <var>lp<sub>i</sub></var> ("learning potential": higher means "start here more").</dd>
-<dt><var>p̂<sub>i</sub></var></dt><dd>Entry <var>i</var>'s success rate over its last 100 finished episodes. An episode succeeds if the task's goal condition held for the required number of consecutive steps at any point.</dd>
-<dt><var>T</var></dt><dd>The task's episode length in steps (100 for pendulum and arm, for example).</dd>
-</dl>
-<p class="rs-p">For every restart, independently:</p>
-<p class="rs-eq">with probability <var>p</var><sub>task</sub>: &nbsp;<var>s</var><sub>0</sub> ~ μ &nbsp;&nbsp;&nbsp; otherwise: &nbsp;<var>s</var><sub>0</sub> ~ <var>Q</var><sub>method</sub></p>
-<p class="rs-p">so a method's restarts follow the mixture <var>p</var><sub>task</sub> μ + (1 − <var>p</var><sub>task</sub>) <var>Q</var><sub>method</sub>. When a method has nothing to offer yet (an empty table, or every candidate fails the task's validity check), the restart falls back to μ. uniform and point ignore <var>p</var><sub>task</sub>.</p>
-<p class="rs-p">Methods learn about candidate states in two ways. Every 8 steps each copy's current state is offered to the method, which keeps or ignores it. Methods that keep a table or a population revise it every 2 episode lengths (2<var>T</var> steps of every copy): for pendulum, about every 8 PPO updates.</p>
+<h3 class="rs-h3" id="algo-loop-title">The training loop every arm shares</h3>
+<p class="rs-p">Each run trains one PPO agent on thousands of copies of the task at once, usually 8,192. Each PPO update collects 24 steps from every copy. When a copy's episode ends, it restarts at once from a start state that the method picks. Only that choice differs between arms. The PPO settings, the reward and the step budget are the same for every arm of a task in a round.</p>
+<p class="rs-p">For each restart, the arm first flips a biased coin. With probability p_task the copy restarts from a fresh draw from μ, the task's own initial-state distribution. Otherwise it restarts from a state the method picks. The default p_task is 0.5. When the method has nothing to offer yet, the copy restarts from μ. Plain PPO and point ignore p_task.</p>
+<p class="rs-eq">start state ~ μ with probability p<sub>task</sub>, otherwise ~ Q<sub>method</sub></p>
+<p class="rs-p">Every 8 steps, each copy offers its current state to the method, which may keep it. Methods that keep a table or a population of start states revise it once every two episode lengths. On pendulum that is about every 8 PPO updates.</p>
+<p class="rs-p">Each start state the method keeps has a success rate: the share of its last 100 finished episodes that succeeded. An episode succeeds when the task's goal condition holds for a set number of steps in a row.</p>
 
-<h3 class="rs-h3" id="algo-score-title">From scores to choices</h3>
-<p class="rs-p">A score gives each table entry a number <var>lp<sub>i</sub></var>. Methods use those numbers in one of four ways.</p>
-<p class="rs-p"><b>Rank weighting</b> (the default). Rank the entries by <var>lp</var>, rank 1 the highest, tied entries sharing the average of their ranks. Then</p>
-<p class="rs-eq"><var>P</var>(<var>i</var>) = (1 / rank<sub><var>i</var></sub>) / Σ<sub><var>j</var></sub> (1 / rank<sub><var>j</var></sub>)</p>
-<p class="rs-p">In a full table of 1024 entries the top entry gets about 13% of the draws. Prioritized Level Replay raises 1/rank to the power 10 for Procgen; this sweep keeps the power at 1.</p>
-<p class="rs-p"><b>Softmax</b>, for two scores only: success_band in its sgs form, <var>P</var>(<var>i</var>) ∝ exp(<var>lp<sub>i</sub></var> / 2), and critic_value, <var>P</var>(<var>i</var>) ∝ exp(<var>lp<sub>i</sub></var> / (0.01 <var>V</var><sub>max</sub>)).</p>
-<p class="rs-p"><b>Proportional</b>, for visited_count only: <var>P</var>(<var>i</var>) ∝ <var>lp<sub>i</sub></var> (see that method).</p>
-<p class="rs-p"><b>Keep or replace</b>. walk, ball and genetic never sample by score: they sort their population by <var>lp</var> and replace the worst entries.</p>
-<p class="rs-p"><b>Trust.</b> An entry with too few results for its score is untrusted: its <var>lp</var> is set to the median of the trusted entries, and walk, ball and genetic neither replace it nor use it as a parent. <b>Spread test.</b> Methods act on a score only when at least 2 entries are trusted and the scores differ enough:</p>
-<p class="rs-eq">(max <var>lp</var> − min <var>lp</var>) / max(|median <var>lp</var>|, 10<sup>−8</sup>) ≥ 0.1 &nbsp;&nbsp; (over trusted entries)</p>
-<p class="rs-p">Below that, the score is treated as uninformative and the method replaces entries at random instead (below). A score built on success (success_band, slope's fast_minus_slow, success_classifier) is flat until the first success, so before it every such arm of a method behaves the same.</p>
+<h3 class="rs-h3" id="algo-score-title">How a score becomes a choice</h3>
+<p class="rs-p">A score gives each kept start state one number. The code calls it lp, for learning potential. A higher number means "start here more often". Methods use these numbers in one of four ways.</p>
+<p class="rs-p"><b>Rank weighting</b> is the default. The method ranks the states by score, best first. Each state is then drawn with probability proportional to one over its rank. Tied states share the average of their ranks. In a full table of 1,024 states, the top state gets about 13% of the draws.</p>
+<p class="rs-eq">P(i) = (1 / rank<sub>i</sub>) / Σ<sub>j</sub> (1 / rank<sub>j</sub>)</p>
+<p class="rs-p"><b>Softmax</b> is used by two scores: success_band in its sgs form, and critic_value. V<sub>max</sub> is the largest return an episode can earn.</p>
+<p class="rs-eq">sgs: P(i) ∝ exp(lp<sub>i</sub> / 2) &nbsp;&nbsp;&nbsp; critic_value: P(i) ∝ exp(lp<sub>i</sub> / (0.01 V<sub>max</sub>))</p>
+<p class="rs-p"><b>Proportional</b> drawing is used only by visited_count. A state is drawn in proportion to its score itself, not its rank.</p>
+<p class="rs-eq">P(i) = lp<sub>i</sub> / Σ<sub>j</sub> lp<sub>j</sub></p>
+<p class="rs-p"><b>Keep or replace</b> is used by walk, ball and genetic. They never draw by score. They sort their population by score and replace the weakest states.</p>
+<p class="rs-p">A state with too few results for its score is called untrusted. It gets the median score of the trusted states. walk, ball and genetic never replace an untrusted state and never breed from one.</p>
+<p class="rs-p">Methods only act on a score when it separates the states. That needs at least two trusted states, and a spread of at least 10% of the median score. When the spread is smaller, the method replaces some states at random instead. A score built on success is the same for every state until the first success. Until then, every arm of a method trains the same way whatever its score.</p>
+<p class="rs-eq">(max lp − min lp) / max(|median lp|, 10<sup>−8</sup>) ≥ 0.1 &nbsp;&nbsp; (over trusted states)</p>
 
 <h3 class="rs-h3" id="algo-methods-title">Methods</h3>
 <div class="rs-algo">
 <article class="rs-algo-item" id="algo-uniform"><h4 class="rs-algo-name">uniform (plain PPO)</h4>
-<p>Every restart: <var>s</var><sub>0</sub> ~ μ. No table, no score. This is the baseline every arm is compared with. It is always kept between rounds.</p></article>
+<p>Every episode starts from a fresh draw from μ. The method keeps no start states and uses no score. It is the baseline that every arm is compared with, and it is always kept between rounds.</p></article>
 <article class="rs-algo-item" id="algo-point"><h4 class="rs-algo-name">point</h4>
-<p>Every restart starts from one fixed state, the task's canonical start, for the whole run: for most tasks the centre of μ without its noise (for pendulum, hanging still); for the maze tasks the maze start cell. A control: a "curriculum" of one state. Always kept between rounds.</p></article>
+<p>Every episode starts from the same fixed state for the whole run. For most tasks that state is the centre of μ without its noise; for pendulum it is the pendulum hanging still. For the maze tasks it is the maze start cell. point is a control and is always kept between rounds.</p></article>
 <article class="rs-algo-item" id="algo-visited"><h4 class="rs-algo-name">visited</h4>
-<p>Keeps the last 65,536 states the agent passed through (offered every 8 steps, whatever the reward) that lie inside the task's start box (its bounds on positions and velocities). A restart draws one of them uniformly at random. It uses no score. Until the buffer holds <var>N</var> states, every restart uses μ. <i>Varied:</i> <var>p</var><sub>task</sub> ∈ {0, 0.2, 0.5, 0.8, 1} in Round 1.</p></article>
+<p>visited keeps the last 65,536 states the agent passed through, offered every 8 steps whatever the reward. It keeps only states inside the task's start box, its bounds on positions and velocities. A restart draws one of these states uniformly at random. Until the buffer holds one state per copy, every restart uses μ. visited uses no score. The sweep varied p_task over 0, 0.2, 0.5, 0.8 and 1 in Round 1.</p></article>
 <article class="rs-algo-item" id="algo-visited_count"><h4 class="rs-algo-name">visited_count</h4>
-<p>Copies states from the visited buffer into a table of 1024 entries and prefers rarely seen ones. Draw probability is proportional to the score itself, not its rank:</p>
-<p class="rs-eq"><var>P</var>(<var>i</var>) = <var>lp<sub>i</sub></var> / Σ<sub><var>j</var></sub> <var>lp<sub>j</sub></var>, &nbsp;&nbsp; <var>lp<sub>i</sub></var> = 1 / √(<var>c<sub>i</sub></var> + 1)</p>
-<p>The count <var>c<sub>i</sub></var> depends on the setting <span class="rs-code">count</span>. <b>neighbour</b>: the buffered states within distance 0.5 of entry <var>i</var>, after standardising the task's state features. <b>lineage_depth</b>: how many restarts deep the state was found (a state reached from μ has depth 0; from a depth-<var>d</var> state, depth <var>d</var> + 1), with <var>c<sub>i</sub></var> = max depth − depth<sub><var>i</var></sub>, so the deepest state counts least. <b>embedding</b>: as neighbour, after a small learned encoder that puts consecutive states close together. Every 2<var>T</var> steps up to 103 entries (10%) with the lowest draw probability are replaced by random buffer states. With <span class="rs-code">post_reward = count_x_learnability</span>, once any episode has reached the reward, <var>lp<sub>i</sub></var> is multiplied by <var>p̂<sub>i</sub></var>(1 − <var>p̂<sub>i</sub></var>) + 0.05. <i>Varied:</i> count × post_reward, 6 arms.</p></article>
+<p>visited_count copies 1,024 states from the visited buffer into a table and prefers states in rarely visited regions. Its score falls as a state's count rises, and it draws states in proportion to that score.</p>
+<p class="rs-eq">lp<sub>i</sub> = 1 / √(c<sub>i</sub> + 1)</p>
+<p>The count depends on the count setting. With neighbour, it is the number of buffered states within a distance of 0.5, after the task's state features are standardised. With lineage_depth, it counts how many restarts deep the state was found, so the deepest state counts least. With embedding, it is the neighbour count measured after a small learned encoder that places consecutive states close together.</p>
+<p>Every two episode lengths, up to 103 states with the lowest draw probability are replaced by random buffer states. With post_reward set to count_x_learnability, the score is multiplied by p(1 − p) + 0.05 once any episode has reached the reward, where p is the state's success rate. The sweep ran all six combinations of count and post_reward.</p></article>
 <article class="rs-algo-item" id="algo-buffer_scored"><h4 class="rs-algo-name">buffer_scored</h4>
-<p>Prioritized Level Replay over a table of 1024 states copied from the visited buffer. Let <var>P</var><sup>S</sup> be the score's sampling weights (rank weighting or softmax) over trusted entries, untrusted entries given the median weight; an entry needs at least 3 finished episodes to be trusted. Let <var>c</var> be the number of restarts so far and <var>C<sub>i</sub></var> its value when entry <var>i</var> was last drawn. Then</p>
-<p class="rs-eq"><var>P</var><sup>C</sup><sub><var>i</var></sub> = (<var>c</var> − <var>C<sub>i</sub></var>) / Σ<sub><var>j</var></sub> (<var>c</var> − <var>C<sub>j</sub></var>) &nbsp;&nbsp;&nbsp; <var>P</var><sub>0</sub> = 0.7 <var>P</var><sup>S</sup> + 0.3 <var>P</var><sup>C</sup> &nbsp;&nbsp;&nbsp; <var>P</var> = 0.9 <var>P</var><sub>0</sub> + 0.1 <var>P</var><sup>R</sup></p>
-<p><var>P</var><sup>C</sup> favours entries not drawn for a while (staleness). <var>P</var><sup>R</sup> is uniform over "forgotten" entries: ones that succeeded at least once but whose recent success rate (each new result discounting the older ones by 0.99) is below 0.5; with none, <var>P</var><sup>R</sup> = <var>P</var><sub>0</sub>. Every 2<var>T</var> steps up to 103 entries with at least 3 results are replaced by random buffer states: the lowest-weighted first if the score passes the spread test, otherwise in random order. <i>Varied:</i> the score (12 options).</p></article>
+<p>buffer_scored applies Prioritized Level Replay to a table of 1,024 states copied from the visited buffer. Its draw mixes three parts. The score's own weights make up 70%. A staleness part makes up 30%; it favours states that have not been drawn for a while. A further 10% of the whole goes to "forgotten" states: states that succeeded before but now succeed less than half the time. A state is trusted once it has 3 finished episodes and its score trusts it.</p>
+<p class="rs-eq">P<sub>0</sub> = 0.7 P<sub>score</sub> + 0.3 P<sub>stale</sub> &nbsp;&nbsp;&nbsp; P = 0.9 P<sub>0</sub> + 0.1 P<sub>forgotten</sub></p>
+<p>Every two episode lengths, up to 103 states with at least 3 results are replaced by random buffer states. The lowest-weighted go first when the score separates the states. Otherwise they are replaced in random order. The sweep varied the score, with 12 options.</p></article>
 <article class="rs-algo-item" id="algo-own_success"><h4 class="rs-algo-name">own_success</h4>
-<p>Restarts along the agent's own successful episodes. When an episode that did not start from a stored state succeeds, the states it passed through (sampled every 8 steps) up to the moment of success are stored as a trajectory, each tagged with its steps-to-success <var>σ</var>. Up to 16 trajectories are kept; after that, a new success replaces the oldest at most once every 2<var>T</var> steps. Until the first success every restart uses μ. <b>order = uniform</b>: draw uniformly from all stored states, or by rank of the score if one is set. <b>order = frontier</b>: each trajectory has one current start, beginning next to the success; it moves one stored state further back once at least 80% of its last 10 episodes succeed, and one forward when 15% or fewer do. <i>Varied:</i> (no score, uniform), (steps_to_reward, uniform), (no score, frontier).</p></article>
+<p>own_success restarts along the agent's own successful episodes. When an episode that did not start from a stored state succeeds, its states up to the moment of success are stored as one trajectory. Each state is tagged with the number of steps it was from that success. The method keeps up to 16 trajectories. After that, a new success replaces the oldest one, at most once every two episode lengths. Until the first success, every restart uses μ.</p>
+<p>The order setting decides where restarts come from. With uniform, a restart draws from all stored states, either uniformly or by the rank of a score if one is set. With frontier, each trajectory has one current start, which begins next to the success. It moves one stored state further back once at least 80% of its last 10 episodes succeed. It moves one state forward when 15% or fewer do. The sweep ran three arms: no score with uniform, steps_to_reward with uniform, and no score with frontier.</p></article>
 <article class="rs-algo-item" id="algo-phased"><h4 class="rs-algo-name">phased</h4>
-<p>Runs visited_count (neighbour counts) first while recording successful episodes as own_success does. Once at least 4 trajectories are stored and 2<var>T</var> steps have passed, it switches for good to own_success with the frontier order and the success_band pq score. No settings varied besides <var>p</var><sub>task</sub>.</p></article>
-<article class="rs-algo-item" id="algo-population"><h4 class="rs-algo-name">walk, ball, genetic: the shared population</h4>
-<p>A population of <var>K</var> = <var>N</var>/4 start states (2048 when <var>N</var> = 8192), first drawn from μ. Copy <var>e</var> always restarts from member ⌊<var>e</var>/4⌋ (outside the <var>p</var><sub>task</sub> share), so each member gets 4 copies. Every 2<var>T</var> steps the method sorts the trusted members by <var>lp</var> and, if the score passes the spread test, replaces some of them with children of better ones (rules below). Children must be finite, lie in the task's start box and pass its validity check (for example, not inside a maze wall); a rejected child is proposed again, up to 8 tries, then replaced by a draw from μ. If the score fails the spread test, 10% of the members that have finished at least one episode are replaced instead, each by a child of a random other measured member, using the method's widest proposal.</p></article>
+<p>phased runs visited_count with neighbour counts first. Meanwhile it records successful episodes the way own_success does. Once it has stored 4 trajectories and two episode lengths have passed, it switches to own_success for the rest of the run. After the switch it uses the frontier order and the success_band score in its pq form. Only p_task was varied.</p></article>
+<article class="rs-algo-item" id="algo-population"><h4 class="rs-algo-name">walk, ball and genetic: the shared population</h4>
+<p>These three methods keep a population of start states, one for every 4 copies of the task. With 8,192 copies that is 2,048 states. The population starts as draws from μ. Each copy always restarts from its own member of the population, except for the p_task share, which restarts from μ.</p>
+<p>Every two episode lengths, the method sorts its trusted members by score. If the score separates them, the method replaces some members with children of better ones, by the rules below. If it does not, the method replaces 10% of the members that have finished at least one episode, using its widest kind of child. A child must lie in the task's start box and pass the task's validity check, for example not inside a maze wall. A rejected child is proposed again up to 8 times, and then replaced by a draw from μ.</p></article>
 <article class="rs-algo-item" id="algo-walk"><h4 class="rs-algo-name">walk</h4>
-<p>Keeps the top 20% of trusted members (⌈0.2 <var>n</var>⌉ of <var>n</var>) and replaces all the other trusted ones. Each replacement picks a parent among the kept members with probability ∝ 1/rank, then runs 20 control steps from it with uniformly random actions, drawing a new action every 5 steps; the state reached is the child. Those steps count against the arm's step budget.</p></article>
+<p>walk keeps the top 20% of its trusted members and replaces all the other trusted ones. Each replacement picks a parent among the kept members, with probability proportional to one over its rank. walk then runs 20 control steps from the parent with random actions, drawing a new action every 5 steps. The state it reaches is the child. These steps count against the arm's step budget.</p></article>
 <article class="rs-algo-item" id="algo-ball"><h4 class="rs-algo-name">ball</h4>
-<p>Keeps and replaces as walk does. A child is a uniformly random point in a ball around its parent, in start-box coordinates scaled so each position and velocity runs from 0 to 1:</p>
-<p class="rs-eq"><var>u</var>′ = <var>u</var> + <var>r</var> · <var>U</var><sup>1/<var>D</var></sup> · <var>g</var>/‖<var>g</var>‖, &nbsp; <var>g</var> ~ 𝒩(0, <var>I<sub>D</sub></var>), <var>U</var> ~ Unif(0, 1), &nbsp; <var>r</var> = 0.02 + 0.28 (1 − <var>q</var>)</p>
-<p>where <var>q</var> is the parent's place among the kept members (1 for the best, 0 for the worst kept), so the best parent searches nearest. The child was never visited by the agent.</p></article>
+<p>ball keeps and replaces members the way walk does. A child is a random point inside a ball around its parent. Positions and velocities are first scaled so each runs from 0 to 1 across the start box. The best kept parent gets the smallest ball, radius 0.02, and the worst kept parent the largest, radius 0.3. The agent has never visited the child.</p>
+<p class="rs-eq">child = parent + r · U<sup>1/D</sup> · g / ‖g‖ &nbsp;&nbsp; g ~ N(0, I), U ~ Uniform(0, 1), r = 0.02 + 0.28 (1 − q)</p>
+<p>Here D is the number of scaled coordinates, and q is the parent's place among the kept members, 1 for the best and 0 for the worst.</p></article>
 <article class="rs-algo-item" id="algo-genetic"><h4 class="rs-algo-name">genetic</h4>
-<p>Selection and mutation; there is no crossover. With <var>n</var> trusted members ranked best first, let <var>m</var> = min(⌈0.2 <var>n</var>⌉, ⌊<var>n</var>/2⌋). The bottom <var>m</var> are replaced; each gets a parent drawn uniformly from the top <var>m</var>. With <var>q</var> the parent's place among those <var>m</var> (1 best, 0 worst):</p>
-<p class="rs-eq"><var>u</var>′ = <var>u</var> + <var>σ</var> <var>ε</var>, &nbsp; <var>ε</var> ~ 𝒩(0, <var>I<sub>D</sub></var>), &nbsp; <var>σ</var> = 0.02 + 0.28 (1 − <var>q</var>)</p>
-<p>in the same 0-to-1 start-box coordinates. A parent in the lower half (<var>q</var> &lt; 0.5) draws 4 mutations and keeps the valid one with the largest mean distance to its 5 nearest population members, in the task's state features; a parent in the upper half keeps its first valid mutation. Compared with walk and ball, genetic replaces a fifth of the trusted members per revision, not four fifths.</p></article>
+<p>genetic replaces only the weakest fifth of its trusted members (at most half of them). Each replacement gets a parent drawn uniformly from the strongest fifth. The child is the parent plus Gaussian noise, in the same scaled coordinates as ball. The best parent gets the least noise and the weakest parent of that group the most. There is no crossover.</p>
+<p class="rs-eq">child = parent + σ ε &nbsp;&nbsp; ε ~ N(0, I), &nbsp; σ = 0.02 + 0.28 (1 − q)</p>
+<p>A parent in the weaker half of that group draws 4 mutations. It keeps the valid one farthest from its 5 nearest population members, measured in the task's state features. A parent in the stronger half keeps its first valid mutation.</p></article>
 </div>
 
 <h3 class="rs-h3" id="algo-scores-title">Scores</h3>
 <div class="rs-algo">
 <article class="rs-algo-item" id="algo-success_band"><h4 class="rs-algo-name">success_band</h4>
-<p>Prefers starts the agent solves about half the time. <b>pq</b>: <var>lp<sub>i</sub></var> = <var>p̂<sub>i</sub></var>(1 − <var>p̂<sub>i</sub></var>), with rank weighting. <b>sgs</b>: <var>lp<sub>i</sub></var> = 0.5 log(<var>p̂<sub>i</sub></var> + 10<sup>−4</sup>) + 0.5 log(1 − <var>p̂<sub>i</sub></var> + 10<sup>−4</sup>) + 10<sup>−4</sup>, highest at <var>p̂</var> = 0.5, sampled by softmax with temperature 2. Trusted after 1 result.</p></article>
+<p>success_band prefers start states the agent solves about half the time. Here p is the state's success rate. The pq form uses rank weighting. The sgs form peaks at a success rate of 0.5 and uses a softmax. A state is trusted after one result.</p>
+<p class="rs-eq">pq: lp = p (1 − p) &nbsp;&nbsp;&nbsp; sgs: lp = 0.5 log(p + 10<sup>−4</sup>) + 0.5 log(1 − p + 10<sup>−4</sup>) + 10<sup>−4</sup></p></article>
 <article class="rs-algo-item" id="algo-slope"><h4 class="rs-algo-name">slope</h4>
-<p>Prefers starts where results are changing. <b>signed</b>: the least-squares slope of episode return against episode index over the entry's last 20 results. <b>abs</b>: the absolute value of that slope. <b>fast_minus_slow</b>: an exponential average of success with rate 0.1 minus one with rate 0.01, over the last 100 results. Rank weighting; trusted after 2 results.</p></article>
+<p>slope prefers start states whose results are changing. The signed form fits a straight line to the episode returns over the state's last 20 results and uses its slope. The abs form uses the size of that slope. The fast_minus_slow form subtracts a slow moving average of success (rate 0.01) from a fast one (rate 0.1), over the last 100 results. slope uses rank weighting, and a state is trusted after two results.</p></article>
 <article class="rs-algo-item" id="algo-critic_loss"><h4 class="rs-algo-name">critic_loss</h4>
-<p>Prefers starts where the value function is wrong. Over the steps of the latest rollout that began at entry <var>i</var>, with <var>A<sub>t</sub></var> the generalised advantage (γ = 0.99, λ = 0.95) and <var>V<sub>t</sub></var> the critic's value: <b>pos_value_loss</b>: mean of max(<var>A<sub>t</sub></var>, 0). <b>abs_gae</b>: mean of |<var>A<sub>t</sub></var>|. <b>max_mc</b>: the highest return target seen from that entry minus the mean of <var>V<sub>t</sub></var>. Each rollout overwrites the value of the entries it contains. Rank weighting.</p></article>
+<p>critic_loss prefers start states where PPO's value estimate was off in the latest rollout. It reads the steps of that rollout that began at the state. The pos_value_loss form averages the positive part of the advantage. The abs_gae form averages the size of the advantage. The max_mc form takes the highest return seen from the state and subtracts the critic's average value there. Each rollout overwrites the scores of the states it contains. critic_loss uses rank weighting.</p></article>
 <article class="rs-algo-item" id="algo-critic_value"><h4 class="rs-algo-name">critic_value</h4>
-<p>Prefers starts whose predicted value is mid-range. With <var>V</var>(<var>s<sub>i</sub></var>) the critic's value of the start state and <var>V</var><sub>max</sub> = <var>r</var><sub>max</sub>(1 − γ<sup><var>T</var></sup>)/(1 − γ) the largest possible return:</p>
-<p class="rs-eq"><var>lp<sub>i</sub></var> = <var>V</var>(<var>s<sub>i</sub></var>) (<var>V</var><sub>max</sub> − <var>V</var>(<var>s<sub>i</sub></var>)), &nbsp;&nbsp; <var>P</var>(<var>i</var>) ∝ exp(<var>lp<sub>i</sub></var> / (0.01 <var>V</var><sub>max</sub>))</p>
-<p>Arms with this score were not copied to the dense tasks: arm_dense's and claw's rewards are mostly negative, where the formula loses its meaning.</p></article>
+<p>critic_value prefers start states whose predicted value is halfway to the largest possible return. V is the critic's value of the start state. Sampling uses a softmax. Arms with this score were not copied to the dense tasks, because on arm_dense and claw the rewards are mostly negative and the formula loses its meaning.</p>
+<p class="rs-eq">lp = V (V<sub>max</sub> − V) &nbsp;&nbsp;&nbsp; V<sub>max</sub> = r<sub>max</sub> (1 − γ<sup>T</sup>) / (1 − γ)</p></article>
 <article class="rs-algo-item" id="algo-success_classifier"><h4 class="rs-algo-name">success_classifier</h4>
-<p>A small network (two hidden layers of 64) learns to predict <var>p̂<sub>i</sub></var> from the start state's features, with 50 Adam steps after each rollout. With <var>q̂<sub>i</sub></var> its prediction: <var>lp<sub>i</sub></var> = 1 inside [0.3, 0.7], falling linearly to 0 at a distance of 0.3 outside it. Rank weighting; untrusted everywhere until the first success of the run.</p></article>
+<p>success_classifier trains a small network to predict each start state's success rate from its features. The score is 1 when the prediction is between 0.3 and 0.7. It falls in a straight line to 0 at 0.3 outside that band. Every state is untrusted until the first success of the run.</p></article>
 <article class="rs-algo-item" id="algo-rnd"><h4 class="rs-algo-name">rnd</h4>
-<p>Random network distillation on start states: a fixed random network and a trained one map the start's features to 32 numbers, and <var>lp<sub>i</sub></var> is their mean squared difference. The trained network learns on starts that were used, so rarely used starts keep a high error. Rank weighting.</p></article>
+<p>rnd is random network distillation. A fixed random network and a trained network each map a start state's features to 32 numbers. The score is the mean squared difference between the two. The trained network learns only on states that were used, so rarely used states keep a high score.</p></article>
 <article class="rs-algo-item" id="algo-visit_count"><h4 class="rs-algo-name">visit_count</h4>
-<p><var>lp<sub>i</sub></var> = 1/√(<var>c<sub>i</sub></var> + 1), with the count supplied by visited_count (see that method). Used only by visited_count and the first phase of phased.</p></article>
+<p>visit_count is the score of visited_count, described with that method. visited_count and the first phase of phased are its only users.</p></article>
 <article class="rs-algo-item" id="algo-steps_to_reward"><h4 class="rs-algo-name">steps_to_reward</h4>
-<p><var>lp<sub>i</sub></var> = −<var>σ<sub>i</sub></var>, the negated number of steps from the stored state to the success that followed it, so states nearest the goal rank first. Used only by own_success.</p></article>
+<p>steps_to_reward ranks own_success's stored states by how few steps each was from its success, nearest first. Only own_success uses it.</p></article>
 <article class="rs-algo-item" id="algo-random"><h4 class="rs-algo-name">random (control)</h4>
-<p>Each entry gets <var>lp<sub>i</sub></var> ~ Unif(0, 1), fixed until the entry is replaced. Rank weighting. If a real score does no better than random in the same method, the gain comes from the method, not the score.</p></article>
+<p>random gives each state a random score between 0 and 1. The score stays fixed until the state is replaced. If a real score does no better than random in the same method, the gain comes from the method rather than the score.</p></article>
 <article class="rs-algo-item" id="algo-inverted"><h4 class="rs-algo-name">inverted (control)</h4>
-<p>Wraps another score <var>S</var> and reverses its ranking: <var>lp<sub>i</sub></var> = max<sub><var>j</var></sub> <var>lp</var><sup><var>S</var></sup><sub><var>j</var></sub> − <var>lp</var><sup><var>S</var></sup><sub><var>i</var></sub>, with the same trust. It always uses rank weighting, even when <var>S</var> uses a softmax. Added in the final round for each scored finalist of buffer_scored, walk, ball or genetic. If an arm does as well with its score inverted, its score is not what helps.</p></article>
+<p>inverted takes another score and reverses its ranking: each state's new score is the highest score among the states being ranked minus its own. inverted always uses rank weighting, even when the original score uses a softmax. It was added in the final round for each scored finalist of buffer_scored, walk, ball and genetic. If an arm does as well with its score inverted, the score is not what helps.</p></article>
 </div>
 
 <h3 class="rs-h3" id="algo-eval-title">How success is measured</h3>
-<p class="rs-p">Before training, and then each time another twentieth of the step budget has been used, the policy plays one episode from each of 512 test starts: a fixed draw from μ with seed 12345, the same for every arm and every evaluation (maze_infeasible tests from its maze start cell plus a little noise). The policy acts with its mean action, with no exploration noise. The success rate <var>y<sub>k</sub></var> at evaluation <var>k</var> is the share of those 512 episodes that succeed.</p>
-<p class="rs-p"><b>Trained</b>, the page's main measure: a run is trained from the first evaluation after which <var>y</var> stays at 0.95 or more to the end. Its time is the training seconds logged with that evaluation (rollouts and PPO updates; evaluations and start-up are not counted).</p>
-<p class="rs-eq">AUC = (1/<var>B</var>) Σ<sub><var>k</var></sub> (<var>x</var><sub><var>k</var>+1</sub> − <var>x<sub>k</sub></var>) (<var>y<sub>k</sub></var> + <var>y</var><sub><var>k</var>+1</sub>) / 2</p>
-<p class="rs-p">where <var>x<sub>k</sub></var> is the steps used at evaluation <var>k</var> (including a method's own extra steps, such as walk's), <var>B</var> is the step budget, and the evaluation before training counts. AUC runs from 0 to 1 and rewards learning early, in steps. "Success rate at the end" is <var>y</var> at the last evaluation. Across an arm's runs the AUC views report the interquartile mean: sort the <var>n</var> runs and average those from position ⌊<var>n</var>/4⌋ to ⌈3<var>n</var>/4⌉ − 1 (with 5 runs, the middle 3; with 2, both).</p>
+<p class="rs-p">Before training, and then each time another twentieth of the step budget has been used, the policy plays one episode from each of 512 test starts. The test starts are one fixed draw from μ, the same for every arm and every evaluation. maze_infeasible is the exception: it tests only from the maze start cell, plus a little noise. The policy takes its mean action, without exploration noise. The success rate is the share of the 512 episodes that succeed.</p>
+<p class="rs-p">A run is trained from the first evaluation after which its success rate stays at 0.95 or more until the run ends. Its time to trained is the training seconds logged at that evaluation. Training seconds count rollouts and PPO updates, not evaluations or start-up.</p>
+<p class="rs-p">AUC is the area under a run's success curve, plotted against the steps it used, divided by the step budget. The steps include a method's own extra steps, such as walk's. AUC runs from 0 to 1, and learning early raises it. Across an arm's runs, the AUC views report the interquartile mean: the mean of the middle half of the runs. With 5 runs that is the middle 3; with 2 runs it is both.</p>
+<p class="rs-eq">AUC = (1/B) Σ<sub>k</sub> (x<sub>k+1</sub> − x<sub>k</sub>) (y<sub>k</sub> + y<sub>k+1</sub>) / 2 &nbsp;&nbsp; x: steps used, y: success rate, B: step budget</p>
 
 <h3 class="rs-h3" id="algo-sweep-title">How the sweep chose its finalists</h3>
 <div class="rs-funnel" id="overview-rounds" aria-label="How the sweep narrowed the field">
@@ -571,23 +569,23 @@
 <div class="rs-step" id="tile-round-2"><p class="rs-step-name">Round 2</p><p class="rs-step-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="arms_round_2" data-row="0" data-fmt="int">—</span><small>arms</small></p><p class="rs-step-sub">About the top third of each task's Round 1 arms, plus plain PPO and point. Each kept arm except visited (which had already varied it) also ran with 20% and 80% of its restarts from μ, instead of 50%. 3 runs planned each, 3× the steps: <span class="rs-v" data-draw="calc-value" data-source="round_runs" data-field="full" data-row="1" data-fmt="int">—</span> arms finished all 3, <span class="rs-v" data-draw="calc-value" data-source="round_runs" data-field="stopped" data-row="1" data-fmt="int">—</span> stopped early (dropped, or their task halted) and <span class="rs-v" data-draw="calc-value" data-source="round_runs" data-field="failed" data-row="1" data-fmt="int">—</span> lost a run to failures.</p></div>
 <div class="rs-step" id="tile-final-round"><p class="rs-step-name">Final round</p><p class="rs-step-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="arms_final_round" data-row="0" data-fmt="int">—</span><small>arms</small></p><p class="rs-step-sub">About the top third of Round 2, plus an inverted control for each scored finalist of buffer_scored, walk, ball or genetic, and a copy of each finalist except critic_value arms on the 3 dense-reward tasks, which skipped Rounds 1 and 2. 5 runs planned each, 9× the steps: <span class="rs-v" data-draw="calc-value" data-source="round_runs" data-field="full" data-row="2" data-fmt="int">—</span> arms finished all 5, <span class="rs-v" data-draw="calc-value" data-source="round_runs" data-field="stopped" data-row="2" data-fmt="int">—</span> were dropped early and <span class="rs-v" data-draw="calc-value" data-source="round_runs" data-field="failed" data-row="2" data-fmt="int">—</span> lost a run to failures.</p></div>
 </div>
-<p class="rs-p"><b>Kept between rounds.</b> Per task, plain PPO and point are always kept. Of the other <var>n</var> arms that entered the round, ⌈<var>n</var>/3⌉ places go to the best by mean AUC over their finished runs; arms dropped early still count in <var>n</var>, so fewer than a third may go on. Arms whose mean AUC falls in the same 0.005-wide band at the cut are ordered by a seeded random draw. If tied arms fill more than half the places, the draw first makes sure each method, then each score (all its forms together), gets a place where possible.</p>
-<p class="rs-p"><b>Dropped early</b> (Round 2 and the final round), by AUC, not time. After each arm's 2nd and later runs, every arm of the task gets an interval for its mean AUC from its <var>k</var> runs so far:</p>
-<p class="rs-eq">mean ± 2 <var>s</var>/√<var>k</var>, &nbsp;&nbsp; <var>s</var><sup>2</sup> = (2 · 0.2<sup>2</sup> + (<var>k</var> − 1) <var>ŝ</var><sup>2</sup>) / (2 + <var>k</var> − 1)</p>
-<p class="rs-p">where <var>ŝ</var><sup>2</sup> is the arm's sample variance, pulled toward a prior standard deviation of 0.2. An arm whose upper end falls below the leader's lower end stops there. A run that fails in training is retried once with its seed plus 1000.</p>
-<p class="rs-p"><b>Halted.</b> A task stops entirely when many of its arms fail on the same run (at least 8 arms reported and at least max(3, a quarter) failed), or when plain PPO fails every run of a round. arm_sparse was halted in Round 2, so it has no final round.</p>
+<p class="rs-p"><b>Kept between rounds.</b> On each task, plain PPO and point are always kept. Of the other arms that entered the round, the top third go on, ranked by their mean AUC. Arms dropped early still count in that third, so sometimes fewer than a third go on. Arms whose mean AUC falls within the same 0.005 band at the cut are ordered by a seeded random draw. If tied arms fill more than half the places, the draw first makes sure each method, and then each score, gets a place where possible.</p>
+<p class="rs-p"><b>Dropped early.</b> In Round 2 and the final round, an arm can stop before all its runs. After each arm's second and later runs, the sweep puts an interval around every arm's mean AUC so far. An arm stops when the top of its interval is below the bottom of the leader's interval. The interval's width shrinks toward a prior standard deviation of 0.2 when an arm has few runs. Arms are dropped by AUC, not by time.</p>
+<p class="rs-eq">interval = mean ± 2 s / √k &nbsp;&nbsp; s<sup>2</sup> = (2 · 0.2<sup>2</sup> + (k − 1) ŝ<sup>2</sup>) / (k + 1) &nbsp;&nbsp; k: runs so far, ŝ<sup>2</sup>: their variance</p>
+<p class="rs-p">A run that fails in training is retried once, with its seed plus 1000.</p>
+<p class="rs-p"><b>Halted.</b> A task stops entirely when many of its arms fail on the same run: at least 8 arms reported, and at least 3 or a quarter of them failed, whichever is more. It also stops when plain PPO fails every run of a round. arm_sparse was halted in Round 2, so it has no final round.</p>
 
 <h3 class="rs-h3" id="limits-title">Limits: what could mislead</h3>
 <ul class="rs-limits">
+<li><b>Timing noise.</b> Runs shared one GPU four at a time, so a run's seconds depend on what ran beside it and when. In Round 2, 27 pairs of runs trained exactly alike, some of them hours apart. Their seconds per step differed by up to about 10% either way. A time difference smaller than that is not evidence.</li>
+<li><b>When the runs ran.</b> Plain PPO and point ran at the start of each round, and most other arms over the following hours and days. Every curriculum method's seconds per step, relative to plain PPO's, rose in the final round; genetic's went from about 1.07 to 1.33. point, which ran beside plain PPO, stayed near 1. Some of that rise may come from when the runs ran rather than from the methods. We could not separate the two.</li>
 <li><b>Selection by AUC.</b> Arms reached the final round, and some were dropped early, by AUC (success over steps), not by time, on shorter runs with fewer seeds. Final-round seeds (200 to 204) are fresh, but a method with more arms had more chances to place one at the top.</li>
-<li><b>Luck among many arms.</b> With dozens of arms per task, the fastest can be fastest by chance. The page therefore counts how many arms beat plain PPO and labels each with how many of the same seeds it won.</li>
-<li><b>Identical arms.</b> A score that uses success does nothing until the first success, so on the maze tasks in Round 1 several arms of a method trained identically; their cut was a random draw among equals.</li>
-<li><b>Timing.</b> Runs shared one GPU four at a time, so a run's seconds depend on what ran beside it. Plain PPO's runs (and point's) ran at the start of each round and most other arms over the following hours and days. We could not check whether the GPU's speed drifted over that time, and we did not measure the noise.</li>
-<li><b>PPO tuned for plain PPO.</b> PPO's settings were tuned by running plain PPO on each task family's dense task (pendulum_dense is one), and claw ran on untuned fallback settings. This may favour plain PPO.</li>
-<li><b>Evaluation spacing.</b> Final-round evaluations are a twentieth of a run apart: 5 to 21 seconds of plain PPO's training, depending on the task. A time to trained is only as precise as that, and two arms trained at the same evaluation differ only by their seconds per step.</li>
-<li><b>Never trained is a lower bound.</b> When plain PPO never trained, the time an arm saved is measured against plain PPO's whole run; with a bigger budget plain PPO might have trained.</li>
-<li><b>Five runs.</b> The confidence labels are a rule of thumb on 5 runs per arm, not a formal test; five runs are too few to rule out luck.</li>
-<li><b>Statuses inferred.</b> This sweep's own state files were not downloaded, so which arms were dropped and why is inferred from the W&amp;B records.</li>
+<li><b>Luck among many arms.</b> With dozens of arms per task, the fastest can be fastest by chance. The page therefore counts how many arms beat plain PPO, and labels each with how many of the same seeds it won.</li>
+<li><b>PPO tuned for plain PPO.</b> PPO's settings were tuned before the sweep by running plain PPO on a dense-reward version of each kind of task. pendulum_dense and arm_dense are two of those; claw was never tuned and used fallback settings. Tuning this way may favour plain PPO.</li>
+<li><b>Evaluation spacing.</b> Final-round evaluations come every twentieth of a run: 5 to 21 seconds of plain PPO's training, depending on the task. A time to trained is only as precise as that.</li>
+<li><b>Never trained is a lower bound.</b> When plain PPO never trained, a saving is measured against its whole run. With a bigger budget plain PPO might have trained.</li>
+<li><b>Five runs.</b> The confidence labels are a rule of thumb on 5 runs per arm, not a formal test.</li>
+<li><b>Statuses inferred.</b> This sweep's own state files were not downloaded. Which arms were dropped, and why, is inferred from the Weights &amp; Biases (W&amp;B) run records.</li>
 </ul>
 </section>
 
@@ -595,7 +593,7 @@
 <h2 class="rs-h2" id="data-title">Data and health</h2>
 <p class="rs-sub">What the sweep ran and spent, the details behind the summary, and supporting views by AUC.</p>
 <div class="rs-stats" id="overview-tiles">
-<div class="rs-stat" id="tile-runs"><p class="rs-stat-label">Sweep runs</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="runs_sweep" data-row="0" data-fmt="int">—</span></p><p class="rs-stat-sub"><span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_ok" data-row="0" data-fmt="int">—</span> ok, <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_not_ok" data-row="0" data-fmt="int">—</span> failed. <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="duplicate_runs" data-row="0" data-fmt="int">—</span> duplicate runs of a seed that was run again are set aside: the latest ok run is the one used.</p></div>
+<div class="rs-stat" id="tile-runs"><p class="rs-stat-label">Sweep runs</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="runs_sweep" data-row="0" data-fmt="int">—</span></p><p class="rs-stat-sub"><span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_ok" data-row="0" data-fmt="int">—</span> ok, <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_not_ok" data-row="0" data-fmt="int">—</span> did not finish; the downloaded records do not say why. <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="duplicate_runs" data-row="0" data-fmt="int">—</span> duplicate runs of a seed that was run again are set aside: the latest ok run is the one used.</p></div>
 <div class="rs-stat" id="tile-groups"><p class="rs-stat-label">Tasks</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="task_groups" data-row="0" data-fmt="int">—</span></p><p class="rs-stat-sub"><span class="rs-v" data-draw="snap" data-source="snapshot" data-field="groups_final_round" data-row="0" data-fmt="int">—</span> reached the final round; arm_sparse was halted in Round 2.</p></div>
 <div class="rs-stat" id="tile-spend"><p class="rs-stat-label">Spent on sweep runs</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="sweep_spend_usd" data-row="0" data-fmt="usd">—</span></p><p class="rs-stat-sub">Total logged <span class="rs-v" data-draw="snap" data-source="snapshot" data-field="spent_usd" data-row="0" data-fmt="usd">—</span>, minus tuning.</p></div>
 <div class="rs-stat" id="tile-tuning"><p class="rs-stat-label">Spent on tuning before the sweep</p><p class="rs-stat-value"><span class="dash-skeleton" data-draw="snap" data-source="snapshot" data-field="tuning_usd" data-row="0" data-fmt="usd">—</span></p><p class="rs-stat-sub"><span class="rs-v" data-draw="snap" data-source="snapshot" data-field="runs_tuning" data-row="0" data-fmt="int">—</span> tuning runs. They are in no result here.</p></div>
@@ -624,14 +622,14 @@
 </tr></thead><tbody data-draw="tbl-method-price"></tbody></table></div>
 
 <h2 class="rs-h2" id="auc-leaders-title">Supporting view: who leads each task by AUC</h2>
-<p class="rs-note" id="leaders-note">AUC counts steps, not seconds. "Time per run vs plain PPO" is the arm's median run time divided by plain PPO's; "AUC in plain PPO's run time" is the arm's average success over time, up to where plain PPO's median run ended (a shorter run keeps its last success to that point). It is approximate: it assumes every step of a run took the same time. * Fewer runs than plain PPO.</p>
+<p class="rs-note" id="leaders-note">AUC counts steps, not seconds. "Wall-clock run time relative to plain PPO" is the arm's median run time, evaluations and start-up included, divided by plain PPO's; "AUC in plain PPO's run time" is the arm's average success over time, up to where plain PPO's median run ended (a shorter run keeps its last success to that point). It is approximate: it assumes every step of a run took the same time. * Fewer runs than plain PPO.</p>
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="leaders-table" data-source="leaders" data-row-key="row_id"><thead><tr>
 <th data-field="group" data-fmt="group">Task</th>
 <th data-field="config" data-fmt="leadername">Leading arm by AUC</th>
 <th data-field="auc" data-fmt="auc" class="rs-num">AUC</th>
 <th data-field="ppo_auc" data-fmt="auc" class="rs-num">Plain PPO's AUC</th>
 <th data-field="gap_vs_ppo" data-fmt="signed" class="rs-num">AUC minus plain PPO's AUC</th>
-<th data-field="time_vs_ppo" data-fmt="times" class="rs-num">Run time relative to plain PPO</th>
+<th data-field="time_vs_ppo" data-fmt="times" class="rs-num">Wall-clock run time relative to plain PPO</th>
 <th data-field="auc_equal_time" data-fmt="auc" class="rs-num">AUC in plain PPO's run time</th>
 <th data-field="seeds" data-fmt="int" class="rs-num">Leading arm's runs</th>
 <th data-field="ppo_seeds" data-fmt="int" class="rs-num">Plain PPO's runs</th>
@@ -654,7 +652,7 @@
 <label class="rs-control">Score<select class="dash-select" data-draw="score-select" data-param="ex_score" data-source="overall" aria-label="Filter by score"></select></label>
 </div>
 <fieldset class="rs-checks" id="explorer-by"><legend>Group the arms by</legend>
-<label class="rs-check"><input type="checkbox" data-param-list="ex_by" value="group">task group</label>
+<label class="rs-check"><input type="checkbox" data-param-list="ex_by" value="group">task</label>
 <label class="rs-check"><input type="checkbox" data-param-list="ex_by" value="method">method</label>
 <label class="rs-check"><input type="checkbox" data-param-list="ex_by" value="score">score</label>
 <label class="rs-check"><input type="checkbox" data-param-list="ex_by" value="config">method and score with their settings</label>
@@ -679,17 +677,17 @@
 <th data-field="iqm_auc" data-fmt="auc" class="rs-num">AUC</th>
 <th data-field="aucs_ok" data-fmt="list">AUC of each run</th>
 <th data-field="iqm_final_success" data-fmt="auc" class="rs-num">Success at the end of training</th>
-<th data-field="wall_vs_uniform" data-fmt="times" class="rs-num">Run time relative to plain PPO</th>
+<th data-field="wall_vs_uniform" data-fmt="times" class="rs-num">Wall-clock run time relative to plain PPO</th>
 </tr></thead><tbody data-draw="tbl-explorer-arms"></tbody></table></div>
 <h3 class="rs-h3" id="explorer-runs-title">Runs of the selected arm in this round</h3>
 <p class="rs-note" id="explorer-arm-note">Selected arm: <b data-draw="explorer-arm">—</b>. A seed of 1000 or more is a rerun of a seed that failed once.</p>
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="explorer-runs-table" data-source="runs" data-row-key="row_id"><thead><tr>
 <th data-field="seed" data-fmt="int" class="rs-num">Seed</th>
-<th data-field="status" data-fmt="text">Status</th>
+<th data-field="status" data-fmt="status">Status</th>
 <th data-field="auc" data-fmt="auc" class="rs-num">AUC</th>
 <th data-field="final_success" data-fmt="auc" class="rs-num">Success at the end of training</th>
 <th data-field="env_steps_total" data-fmt="compact" class="rs-num">Environment steps used</th>
-<th data-field="wall_s" data-fmt="seconds" class="rs-num">Run time</th>
+<th data-field="wall_s" data-fmt="seconds" class="rs-num">Wall-clock run time (evaluations included)</th>
 </tr></thead><tbody data-draw="tbl-explorer-runs"></tbody></table></div>
 
 <h2 class="rs-h2" id="questions-title">Methods and scores compared</h2>
@@ -698,7 +696,7 @@
 </div>
 
 <h3 class="rs-h3" id="q3-method-title">Each method's best and median arm</h3>
-<p class="rs-note">Final round, per task and method: how many of the method's arms ran, how far they got, and the best and median success of those in the final round.</p>
+<p class="rs-note">Final round, per task and method: how many of the method's arms ran, how far they got, and and the highest and median final-round AUC of its arms.</p>
 <div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="method-effect-table" data-source="method_effect" data-row-key="row_id"><thead><tr>
 <th data-field="group" data-fmt="group">Task</th>
 <th data-field="method" data-fmt="method">Method</th>
@@ -706,7 +704,7 @@
 <th data-field="furthest_round_0" data-fmt="int" class="rs-num">Arms cut after Round 1</th>
 <th data-field="furthest_round_1" data-fmt="int" class="rs-num">Arms cut after Round 2</th>
 <th data-field="n_final" data-fmt="int" class="rs-num">Arms in the final round</th>
-<th data-field="best_arm" data-fmt="bestarm">Leading arm</th>
+<th data-field="best_arm" data-fmt="armlabel">Leading arm</th>
 <th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Highest final-round AUC among its arms</th>
 <th data-field="median_iqm_auc" data-fmt="auc" class="rs-num">Median final-round AUC of its arms</th>
 </tr></thead><tbody data-draw="tbl-method-effect"></tbody></table></div>
@@ -720,7 +718,7 @@
 <th data-field="n_arms" data-fmt="int" class="rs-num">Arms tried</th>
 <th data-field="furthest_round_name" data-fmt="text">Furthest round</th>
 <th data-field="n_final" data-fmt="int" class="rs-num">Arms in the final round</th>
-<th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Best AUC</th>
+<th data-field="best_iqm_auc" data-fmt="auc" class="rs-num">Best final-round AUC (— if no arm reached the final round)</th>
 <th data-field="best_n_iqm" data-fmt="int" class="rs-num">Leading arm's runs</th>
 <th data-field="best_raw_diff_vs_uniform" data-fmt="signed" class="rs-num">Leading arm's AUC minus plain PPO's, on the seeds both ran</th>
 </tr></thead><tbody data-draw="tbl-score-effect"></tbody></table></div>
@@ -734,8 +732,8 @@
 <th data-field="group" data-fmt="group">Task</th>
 <th data-field="method" data-fmt="method">Method</th>
 <th data-field="contrast" data-fmt="text">What differs</th>
-<th data-field="a_value" data-fmt="text">A</th>
-<th data-field="b_value" data-fmt="text">B</th>
+<th data-field="a_value" data-fmt="setting">A</th>
+<th data-field="b_value" data-fmt="setting">B</th>
 <th data-field="round_name" data-fmt="text">Round</th>
 <th data-field="k" data-fmt="int" class="rs-num">Seeds both ran</th>
 <th data-field="a_iqm" data-fmt="auc" class="rs-num">A: AUC</th>
@@ -743,12 +741,6 @@
 <th data-field="mean_diff" data-fmt="signed" class="rs-num">A's AUC minus B's</th>
 </tr></thead><tbody data-draw="tbl-contrasts"></tbody></table></div>
 
-<h2 class="rs-h2" id="notok-title">Runs that failed</h2>
-<p class="rs-note">Every run that did not finish, by status. The downloaded records do not say why a run stopped.</p>
-<div class="rs-tablewrap dash-skeleton"><table class="rs-table" id="notok-table" data-source="cost" data-row-key="row_id"><thead><tr>
-<th data-field="status" data-fmt="text">Run status</th>
-<th data-field="n_runs" data-fmt="int" class="rs-num">Runs</th>
-</tr></thead><tbody data-draw="tbl-notok"></tbody></table></div>
 </section>
 
 <section class="rs-section" id="reference" hidden>
