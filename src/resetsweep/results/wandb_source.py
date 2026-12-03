@@ -19,6 +19,7 @@ from typing import Any, Protocol
 
 import requests
 from wandb.errors import CommError
+from wandb.sdk.lib.service.service_connection import WandbApiFailedError
 
 from resetsweep.results.records import (
     RunKind,
@@ -42,7 +43,14 @@ W_AND_B_FINISHED = "finished"
 _LIST_PAGE_SIZE = 500
 # wandb 0.31.2 turns requests.HTTPError and wandb-core failures into CommError
 # (wandb/apis/normalize.py:21-60); requests errors and TimeoutError are the raw transport faults.
-TRANSIENT_ERRORS = (CommError, requests.exceptions.RequestException, TimeoutError)
+# WandbApiFailedError is the local wandb-core service failing a request ("the service process
+# is busy and did not respond in time"): two ingests of the 4882-run group died on it.
+TRANSIENT_ERRORS = (
+    CommError,
+    WandbApiFailedError,
+    requests.exceptions.RequestException,
+    TimeoutError,
+)
 
 
 def group_commit(payloads: Iterable[Mapping[str, Any]], group: str) -> str:

@@ -173,6 +173,20 @@ def test_transient_error_is_retried_then_succeeds(tmp_path: Path) -> None:
     assert _count(conn, "curve_points") == 3 * 21
 
 
+def test_a_busy_wandb_service_is_retried(tmp_path: Path) -> None:
+    from wandb.sdk.lib.service.service_connection import WandbApiFailedError
+
+    conn = connect(tmp_path / "s.sqlite")
+    client = FakeClient(_ladder())
+    busy = (
+        "Failed to execute API request: the service process is busy and did not respond"
+    )
+    client.fail[rung0_payload()["id"]] = [WandbApiFailedError(busy)]
+    sleeps: list[float] = []
+    assert _ingest(conn, client, sleeps).fetched_history == 3
+    assert len(sleeps) == 1
+
+
 def test_retry_delays_are_deterministic_per_run(tmp_path: Path) -> None:
     runs: list[list[float]] = []
     for name in ("a.sqlite", "b.sqlite"):
