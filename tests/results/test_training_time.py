@@ -339,3 +339,68 @@ def test_time_curves_hold_ppo_and_the_leading_arms_of_each_final_task() -> None:
     assert {p["place"] for p in points if p["arm"] == "ppo"} == {0}
     assert {p["place"] for p in best} == {1}
     assert {p["contender"] for p in best} == {True}
+
+
+def _arm_row(
+    arm: str, n_trained: int, median: float | None, **kw: Any
+) -> dict[str, Any]:
+    method = arm.split("/")[1].split("[")[0]
+    return {
+        "group": arm.split("/")[0],
+        "round": kw.get("round", 2),
+        "arm": arm,
+        "method": method,
+        "score": arm.split("/")[2].split("[")[0],
+        "n_trained": n_trained,
+        "median_trained_s": median,
+    }
+
+
+def test_score_pairs_set_each_score_against_its_inverted_copy_and_random() -> None:
+    from resetsweep.results.training_time import score_pairs
+
+    rows = [
+        _arm_row("maze/genetic[p_task=0.5]/slope[form=abs]", 5, 40.0),
+        _arm_row(
+            "maze/genetic[p_task=0.5]/inverted[inner=slope,inner_kw={form=abs}]",
+            5,
+            60.0,
+        ),
+        _arm_row("maze/genetic[p_task=0.5]/random", 4, 30.0),
+        _arm_row("maze/genetic[p_task=0.5]/rnd", 3, None),
+        _arm_row("maze/genetic[p_task=0.5]/inverted[inner=rnd,inner_kw={}]", 3, None),
+        _arm_row(
+            "maze/genetic[p_task=0.5]/slope[form=abs]", 5, 40.0, round=1
+        ),  # not final
+    ]
+    got = {(r["score_arm"], r["control"]): r["outcome"] for r in score_pairs(rows)}
+    assert got == {
+        (
+            "maze/genetic[p_task=0.5]/slope[form=abs]",
+            "inverted",
+        ): "score",  # 40 s < 60 s
+        ("maze/genetic[p_task=0.5]/slope[form=abs]", "random"): "score",  # 5 runs > 4
+        (
+            "maze/genetic[p_task=0.5]/rnd",
+            "inverted",
+        ): "equal",  # both 3, both never median
+        ("maze/genetic[p_task=0.5]/rnd", "random"): "control",  # 3 runs < 4
+    }
+
+
+def test_time_arms_report_first_reach_over_the_runs_that_reached_the_floor() -> None:
+    rows = _ppo([None] * 3)
+    for r, first in zip(rows, (20.0, None, 30.0), strict=True):
+        r["first_reach_s"] = first
+    (ppo,) = time_arms(rows)
+    assert (ppo["n_reached"], ppo["median_first_reach_s"]) == (2, 25.0)
+
+
+def test_time_arms_count_runs_that_dipped_after_first_reaching_the_floor() -> None:
+    rows = _arm("a", [10.0, 20.0, None])
+    rows[0]["stability"] = 1.0  # never dipped
+    rows[1]["stability"] = 0.8  # dipped, then held
+    rows[2]["stability"] = 0.5  # dipped and ended below
+    rows[2]["first_reach_s"] = 5.0
+    (a,) = time_arms(rows)
+    assert (a["n_reached"], a["n_dipped"]) == (3, 2)

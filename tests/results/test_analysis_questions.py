@@ -667,6 +667,7 @@ EXPECTED_TABLES = [
     "time_runs",
     "time_arms",
     "time_curves",
+    "score_pairs",
     "method_price",
     "funnel",
     "metric_agreement",

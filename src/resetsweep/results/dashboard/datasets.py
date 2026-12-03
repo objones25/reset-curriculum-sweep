@@ -67,6 +67,7 @@ from resetsweep.results.dashboard.history_curves import (
     run_series,
     with_shares,
 )
+from resetsweep.results.dashboard.verdicts import load_verdicts, render_verdicts
 from resetsweep.results.glossary import Glossary, load_glossary
 from resetsweep.results.records import (
     RunRecord,
@@ -105,7 +106,9 @@ DATASET_IDS: Final = (
     "cost",
     "time_arms",
     "time_curves",
+    "score_pairs",
     "method_price",
+    "verdicts",
     "curves",
     "train_curves_ic",
     "train_curves_method",
@@ -1301,6 +1304,18 @@ def _diagnostic_rows(inputs: _Inputs) -> list[Row]:
     return rows
 
 
+def _verdict_rows(inputs: _Inputs) -> list[Row]:
+    """The hand-written summary, task entries and case studies (`verdicts.toml`), every number
+    filled from `time_arms` / `score_pairs` and every check verified (`VerdictStale` stops the
+    export); no rows for a sweep the text was not written for."""
+    return render_verdicts(
+        load_verdicts(),
+        inputs.tables["time_arms"],
+        inputs.tables["score_pairs"],
+        group=str(inputs.snapshot["group"]),
+    )
+
+
 def _cost_rows(inputs: _Inputs) -> list[Row]:
     """The three cost tables in one, told apart by `kind`; `row_key` names a row (kind and
     key, or for a not-ok row its status, source and error)."""
@@ -1489,6 +1504,16 @@ _SPECS: Final[tuple[_Spec, ...]] = (
         _table_rows,
     ),
     _Spec(
+        "score_pairs",
+        "Does the score matter?",
+        "Final round: each arm with a real score against the same arm with its score "
+        "inverted or replaced by random, by runs trained and median time to trained.",
+        "analyse",
+        training_time.score_pairs,
+        partial(_table_rows, name="score_pairs"),
+        _table_rows,
+    ),
+    _Spec(
         "method_price",
         "Price per step against plain PPO",
         "Per task, round and method: median training seconds per env step over plain PPO's, "
@@ -1497,6 +1522,16 @@ _SPECS: Final[tuple[_Spec, ...]] = (
         training_time.method_price,
         partial(_table_rows, name="method_price"),
         _table_rows,
+    ),
+    _Spec(
+        "verdicts",
+        "What we conclude, task by task",
+        "Hand-written conclusions per task and case studies, with every number filled from "
+        "the time tables and every claim checked against them at export.",
+        "dashboard",
+        render_verdicts,
+        _verdict_rows,
+        _verdict_rows,
     ),
     _Spec(
         "curves",

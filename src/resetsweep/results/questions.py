@@ -1093,6 +1093,15 @@ def analyse(
             ),
         ),
         (
+            "score_pairs",
+            training_time.score_pairs(time_arm_rows),
+            (
+                "Final round: each arm with a real score against the same arm with the score "
+                "inverted or replaced by random; outcome by runs trained, then median time to "
+                f"trained (evidence: descriptive; {tag})."
+            ),
+        ),
+        (
             "method_price",
             training_time.method_price(time_run_rows),
             (

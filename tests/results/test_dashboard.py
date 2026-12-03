@@ -233,7 +233,7 @@ def test_read_curves_returns_each_runs_points_in_step_order(tmp_path: Path):
 def test_datasets_written_with_meta_and_no_nan(exported, tmp_path: Path):
     files, docs = exported
     assert [f.id for f in files] == list(DATASET_IDS)
-    assert len(DATASET_IDS) == 33
+    assert len(DATASET_IDS) == 35
     for f in files:
         assert f.path == tmp_path / "out" / f"{f.id}.json"
         assert f.title and f.description
@@ -254,7 +254,9 @@ def test_datasets_written_with_meta_and_no_nan(exported, tmp_path: Path):
         for row in doc["rows"]:  # flat: a list or dict is JSON text
             for value in row.values():
                 assert value is None or isinstance(value, (str, int, float))
-    assert all(docs[i]["rows"] for i in DATASET_IDS)
+    # verdicts: the hand-written text is for the real sweep only, not this fixture's group
+    assert all(docs[i]["rows"] for i in DATASET_IDS if i != "verdicts")
+    assert docs["verdicts"]["rows"] == []
 
 
 def test_statuses_meta_names_the_state_files_when_authoritative(tmp_path: Path):

@@ -16,6 +16,7 @@ Pure functions: no database and no I/O.
 
 import dataclasses
 import math
+import re
 import statistics
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -162,7 +163,9 @@ def time_arms(run_rows: Sequence[Mapping[str, Any]]) -> list[Row]:
 
     Every row: `n_runs` (runs that could be timed), `n_untimed`, `n_trained`, `median_trained_s` / `median_trained_steps` (over all
     runs, a never-trained run counting as never; None when the median is never),
-    `median_stability` (over runs that reached the floor), and plain PPO's `ppo_n_runs`,
+    `median_stability`, `n_reached` and `median_first_reach_s` (over the runs that ever
+    reached the floor, held or not), `n_dipped` (runs that fell below the floor after first
+    reaching it, whether or not they held it later), and plain PPO's `ppo_n_runs`,
     `ppo_n_trained`, `ppo_bar_median_s` in the same group and round (None without PPO).
     Final round, arms other than PPO in a group with PPO: `wins` / `losses` (seed slots both
     ran: a win when trained before PPO's bar on that slot), `contender` (trained on at least
@@ -197,6 +200,11 @@ def time_arms(run_rows: Sequence[Mapping[str, Any]]) -> list[Row]:
         stab = [
             float(r["stability"]) for r in slots.values() if r["stability"] is not None
         ]
+        firsts = [
+            float(r["first_reach_s"])
+            for r in slots.values()
+            if r["first_reach_s"] is not None
+        ]
         steps = [
             _NEVER if r["trained_steps"] is None else float(r["trained_steps"])
             for r in slots.values()
@@ -213,6 +221,12 @@ def time_arms(run_rows: Sequence[Mapping[str, Any]]) -> list[Row]:
             "median_trained_s": _finite_or_none(_median(times)),
             "median_trained_steps": _finite_or_none(_median(steps)),
             "median_stability": _median(stab) if stab else None,
+            "n_reached": len(firsts),
+            "n_dipped": sum(
+                r["stability"] is not None and float(r["stability"]) < 1.0
+                for r in slots.values()
+            ),
+            "median_first_reach_s": _median(firsts) if firsts else None,
             "ppo_n_runs": None,
             "ppo_n_trained": None,
             "ppo_bar_median_s": None,
@@ -416,6 +430,74 @@ def time_curves(
                     "env_steps": steps,
                     "train_s": seconds,
                     "success": success,
+                }
+            )
+    return out
+
+
+_INVERTED: Final = re.compile(r"^inverted\[inner=([^,\]]+),inner_kw=\{([^}]*)\}\]$")
+
+
+def _original_of_inverted(score_part: str) -> str | None:
+    """`slope[form=abs]` for `inverted[inner=slope,inner_kw={form=abs}]`; None otherwise."""
+    m = _INVERTED.match(score_part)
+    if m is None:
+        return None
+    return f"{m.group(1)}[{m.group(2)}]" if m.group(2) else m.group(1)
+
+
+def _better(a: Mapping[str, Any], b: Mapping[str, Any]) -> int:
+    """1 when `a` trained on more runs, or as many and sooner (median); -1 the reverse; 0 tie."""
+
+    def key(r: Mapping[str, Any]) -> tuple[int, float]:
+        t = r["median_trained_s"]
+        return (int(r["n_trained"]), -(_NEVER if t is None else float(t)))
+
+    ka, kb = key(a), key(b)
+    return (ka > kb) - (ka < kb)
+
+
+def score_pairs(arm_rows: Sequence[Mapping[str, Any]]) -> list[Row]:
+    """Final round: each arm with a real score (not `random`, `inverted` or none) against
+    its `control` arm, the same method, settings and task with the score inverted
+    (`inverted[inner=...]`) or replaced by `random`, where that arm ran. `outcome` is "score"
+    when the arm with the real score trained on more runs, or as many and sooner by median,
+    "control" for the reverse and "equal" otherwise."""
+    final = {a["arm"]: a for a in arm_rows if int(a["round"]) == FINAL_ROUND}
+    out: list[Row] = []
+    for label, a in sorted(final.items()):
+        prefix, _, score_part = label.rpartition("/")
+        if a["score"] in (None, "-", "random", "inverted"):
+            continue
+        controls = {
+            "inverted": next(
+                (
+                    c
+                    for c_label, c in final.items()
+                    if c_label.rpartition("/")[0] == prefix
+                    and _original_of_inverted(c_label.rpartition("/")[2]) == score_part
+                ),
+                None,
+            ),
+            "random": final.get(f"{prefix}/random"),
+        }
+        for control, c in controls.items():
+            if c is None:
+                continue
+            verdict = _better(a, c)
+            out.append(
+                {
+                    "group": a["group"],
+                    "method": a["method"],
+                    "score": a["score"],
+                    "score_arm": label,
+                    "control": control,
+                    "control_arm": c["arm"],
+                    "score_n_trained": a["n_trained"],
+                    "score_median_s": a["median_trained_s"],
+                    "control_n_trained": c["n_trained"],
+                    "control_median_s": c["median_trained_s"],
+                    "outcome": {1: "score", -1: "control", 0: "equal"}[verdict],
                 }
             )
     return out
