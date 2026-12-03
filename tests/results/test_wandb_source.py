@@ -324,6 +324,74 @@ def test_snapshot_marks_provisional_while_sweep_run_is_running(
     assert row[5] == '{"sweep": 3, "sweep_summary": 1}'
 
 
+_SECOND_COMMIT = "7374f4c8869756b284ba65bb0bd9422ff2aa963c"
+
+
+def _with_commit(
+    payloads: list[dict[str, Any]], commit: str | None
+) -> list[dict[str, Any]]:
+    return [{**p, "commit": commit} for p in payloads]
+
+
+def test_snapshot_records_the_commit_wandb_recorded_on_the_runs(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    payloads = _with_commit([*_ladder(), sweep_summary_payload()], _SECOND_COMMIT)
+    payloads[0]["commit"] = None  # a run W&B recorded no commit for says nothing
+    _ingest(conn, FakeClient(payloads))
+    snapshot = read_snapshot(conn)
+    assert snapshot is not None
+    assert snapshot["code_commit"] == _SECOND_COMMIT
+
+
+def test_a_group_whose_runs_ran_on_two_commits_is_refused(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    payloads = _with_commit([*_ladder(), sweep_summary_payload()], _SECOND_COMMIT)
+    payloads[1]["commit"] = "827bf3e79a45faae0716135d93482f817b963e83"
+    with pytest.raises(ValueError, match="2 commits") as info:
+        _ingest(conn, FakeClient(payloads))
+    assert _SECOND_COMMIT in str(info.value)
+    assert _count(conn, "runs") == 0  # refused before anything was written
+
+
+def test_a_group_with_no_recorded_commit_is_refused(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    payloads = _with_commit([*_ladder(), sweep_summary_payload()], None)
+    with pytest.raises(ValueError, match="no git commit"):
+        _ingest(conn, FakeClient(payloads))
+    assert _count(conn, "runs") == 0
+
+
+def test_list_runs_carries_the_commit_wandb_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import wandb
+
+    run = SimpleNamespace(
+        id="r1",
+        name="n",
+        state="finished",
+        job_type=None,
+        created_at="2026-11-30T13:08:07Z",
+        config={},
+        summary=SimpleNamespace(_json_dict={}),
+        commit=_SECOND_COMMIT,
+    )
+
+    class Api:
+        def __init__(self, **_: Any) -> None: ...
+
+        def runs(self, path: str, **kwargs: Any) -> list[Any]:
+            return [run]
+
+    monkeypatch.setattr(wandb, "Api", Api)
+    (payload,) = WandbClient(_KEY, base_url="https://example.invalid").list_runs(
+        PROJECT, GROUP
+    )
+    assert payload["commit"] == _SECOND_COMMIT
+
+
 def test_snapshot_is_unfinished_without_a_sweep_level_run(tmp_path: Path) -> None:
     conn = connect(tmp_path / "s.sqlite")
     _ingest(conn, FakeClient(_ladder()))

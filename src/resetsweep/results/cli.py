@@ -30,7 +30,7 @@ from resetsweep.results.questions import (
     require_current,
 )
 from resetsweep.results.report_tables import REPORT_TABLES, fill_markers, marker_names
-from resetsweep.results.state_source import apply_state, load_state
+from resetsweep.results.state_source import apply_state, load_state, state_sweep_id
 from resetsweep.results.store import (
     StoreError,
     connect,
@@ -88,7 +88,8 @@ def _parser() -> argparse.ArgumentParser:
             "--state-dir",
             type=Path,
             default=None,
-            help=f"copy of the sweep's state files (default {STATE_DIR_DEFAULT} when it exists)",
+            help=f"copy of the sweep's state files (default {STATE_DIR_DEFAULT} when it "
+            "exists and its sweep_id.txt names this sweep)",
         )
 
     ing = sub.add_parser("ingest", help="read the W&B runs, then apply the state files")
@@ -148,10 +149,28 @@ def _require_db(db: Path) -> None:
         )
 
 
-def _state_dir(given: Path | None) -> Path | None:
+def _state_dir(given: Path | None, group: str) -> Path | None:
+    """The state dir for `group`: `given`, else the default when it exists. Raises ValueError
+    when the dir does not name its sweep, or when a given dir holds another sweep. The default
+    holding another sweep is skipped with a warning: it is only a guess, and applying another
+    sweep's statuses would silently relabel this one's runs."""
+    path = given if given is not None else STATE_DIR_DEFAULT
+    if given is None and not path.is_dir():
+        return None
+    held = state_sweep_id(path)
+    if held == group:
+        return path
     if given is not None:
-        return given
-    return STATE_DIR_DEFAULT if STATE_DIR_DEFAULT.is_dir() else None
+        raise ValueError(
+            f"{path} holds sweep {held}, not {group}: pass the state dir of {group}"
+        )
+    _log.warning(
+        "%s holds sweep %s, not %s: skipped, statuses stay inferred from W&B",
+        path,
+        held,
+        group,
+    )
+    return None
 
 
 def _refuse_other_group(db: Path, group: str) -> None:
@@ -170,6 +189,7 @@ def _refuse_other_group(db: Path, group: str) -> None:
 
 def _ingest(args: argparse.Namespace) -> int:
     _refuse_other_group(args.db, args.group)  # before W&B is asked anything
+    state_dir = _state_dir(args.state_dir, args.group)  # likewise
     secrets = load_secrets(args.env_file)
     client = _make_client(secrets.wandb_api_key, args.base_url)
     args.db.parent.mkdir(parents=True, exist_ok=True)
@@ -191,7 +211,6 @@ def _ingest(args: argparse.Namespace) -> int:
                 "nothing after the failed request was read, run the ingest again"
             ) from None
         _log.info("ingest: %s", summary)
-        state_dir = _state_dir(args.state_dir)
         if state_dir is None:
             _log.info("no state dir: arm and run statuses stay inferred from W&B")
         else:
@@ -218,12 +237,16 @@ def _ingest(args: argparse.Namespace) -> int:
 
 def _analyse(args: argparse.Namespace) -> int:
     _require_db(args.db)
-    state_dir = _state_dir(args.state_dir)
     with closing(connect(args.db)) as conn:
         report = None
+        snapshot = read_snapshot(conn)
+        if snapshot is None:
+            raise ValueError(
+                f"{args.db} has no snapshot: run `sweep-results ingest` first"
+            )
+        state_dir = _state_dir(args.state_dir, snapshot["group"])
         if state_dir is not None:
-            snapshot = read_snapshot(conn)
-            if snapshot is not None and not snapshot["statuses_authoritative"]:
+            if not snapshot["statuses_authoritative"]:
                 # The sweep's report ranks live arms on the state's statuses: an analysis
                 # on inferred statuses is not comparable with it, and must not stand in
                 # for the one the state files would give.
