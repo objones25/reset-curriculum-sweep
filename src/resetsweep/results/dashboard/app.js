@@ -1638,6 +1638,8 @@ const TIER_WORDS = { short: 'Results by task', reasoned: 'Results by task', case
 const fmtTime = (s) => (isNum(s) ? `${fmtInt(Math.round(s))} s` : 'never');
 const fmtMsteps = (x) => (isNum(x) ? `${(x / 1e6).toFixed(1)}M` : 'never');
 const configOf = (arm) => String(arm).split('/').slice(1).join('/');
+// Result tables come back from SQLite with booleans as 1 / 0.
+const isYes = (v) => v === true || v === 1;
 const finalOf = (rows) => rows.filter((r) => r.round === FINAL_ROUND);
 const byGroupOf = (rows) => {
   const out = new Map();
@@ -1654,7 +1656,7 @@ function shownGroup(funnel, leaderboard_r2) {
  *  trained, then median time), flagged `closest`. */
 function contendersOf(arms) {
   const others = arms.filter((a) => a.method !== 'uniform');
-  const ranked = others.filter((a) => a.contender === true).sort((a, b) => a.rank - b.rank);
+  const ranked = others.filter((a) => isYes(a.contender)).sort((a, b) => a.rank - b.rank);
   if (ranked.length) return ranked;
   return others.sort((a, b) => (b.n_trained - a.n_trained)
     || ((isNum(a.median_trained_s) ? a.median_trained_s : Infinity) - (isNum(b.median_trained_s) ? b.median_trained_s : Infinity)))
@@ -1679,6 +1681,13 @@ function timeRow(a, extra) {
   };
 }
 
+/** Plain PPO's median time to trained, and when that is never, why. */
+function ppoTimeText(ppo) {
+  if (ppo.n_trained === 0) return `never (whole run ${fmtTime(ppo.ppo_bar_median_s)})`;
+  if (!isNum(ppo.median_trained_s)) return `never (median: ${fmtInt(ppo.n_runs - ppo.n_trained)} of ${fmtInt(ppo.n_runs)} runs never trained)`;
+  return fmtTime(ppo.median_trained_s);
+}
+
 dash.calc('task_times', {
   title: 'Time to a trained policy, task by task',
   description: 'Per final-round task: plain PPO\'s runs trained (eval success held >= 0.95 to the end) and median time to trained, its bar (median of: time to trained, or the whole run when never trained), the rank-1 contender (an arm trained on at least as many runs as plain PPO whose median time is below that bar), the time it saves, its confidence, the number of contenders by confidence, and where the page discusses the task (the hand-written tier).',
@@ -1689,7 +1698,7 @@ dash.calc('task_times', {
     for (const [group, arms] of byGroupOf(finalOf(time_arms))) {
       const ppo = arms.find((a) => a.method === 'uniform');
       if (!ppo) continue;
-      const cont = arms.filter((a) => a.contender === true);
+      const cont = arms.filter((a) => isYes(a.contender));
       const top = cont.find((a) => a.rank === 1);
       const n = (c) => cont.filter((a) => a.confidence === c).length;
       out.push({
@@ -1697,7 +1706,7 @@ dash.calc('task_times', {
         group,
         tier: tier.get(group) ?? null,
         ppo_trained: `${fmtInt(ppo.n_trained)} of ${fmtInt(ppo.n_runs)}`,
-        ppo_time: ppo.n_trained === 0 ? `never (whole run ${fmtTime(ppo.ppo_bar_median_s)})` : fmtTime(ppo.median_trained_s),
+        ppo_time: ppoTimeText(ppo),
         top_config: top ? configOf(top.arm) : null,
         method: top?.method ?? null,
         score: top?.score ?? null,
@@ -1738,7 +1747,7 @@ dash.calc('combo_counts', {
       const key = `${a.method} | ${a.score ?? '-'}`;
       const p = pairs.get(key) ?? { method: a.method, score: a.score ?? '-', ran: new Set(), won: new Set(), high: new Set() };
       p.ran.add(a.group);
-      if (a.contender === true) p.won.add(a.group);
+      if (isYes(a.contender)) p.won.add(a.group);
       if (a.confidence === 'high') p.high.add(a.group);
       pairs.set(key, p);
     }
@@ -1823,7 +1832,7 @@ dash.calc('dense_cost', {
       row_id: `dc-${group}`,
       group,
       arms: others.length,
-      faster: others.filter((a) => a.contender === true).length,
+      faster: others.filter((a) => isYes(a.contender)).length,
       as_often_slower: others.filter((a) => a.contender !== true && a.n_trained >= ppoN && a.n_trained > 0).length,
       fewer: others.filter((a) => a.n_trained < ppoN).length,
       never: others.filter((a) => a.n_trained === 0).length,
@@ -1953,8 +1962,8 @@ dash.draw('case-studies', (el) => {
   }
 });
 
-/** Success against training seconds, one line per run: plain PPO muted, the task's leading
- *  arms in colour; a dashed line at the 0.95 floor. */
+/** Success against training seconds: one small panel per arm (plain PPO first, in grey), one
+ *  line per run, all panels on the same time axis, a dashed line at the 0.95 floor. */
 function timeChart(el, points) {
   const runs = new Map();
   for (const p of points) runs.set(p.wandb_id, [...(runs.get(p.wandb_id) ?? []), p]);
@@ -1965,43 +1974,41 @@ function timeChart(el, points) {
   const arms = new Map();
   for (const ps of runs.values()) {
     const first = ps[0];
-    arms.set(first.arm, { arm: first.arm, place: first.place, method: first.method, contender: first.contender });
+    const a = arms.get(first.arm) ?? { arm: first.arm, place: first.place, contender: first.contender, runs: [] };
+    a.runs.push({ slot: first.slot, ps: [...ps].sort((x, y) => x.train_s - y.train_s) });
+    arms.set(first.arm, a);
   }
   const order = [...arms.values()].sort((a, b) => a.place - b.place);
   const colour = (place) => (place === 0 ? 'var(--cds-chart-muted)' : dash.colors[place - 1]);
-  const nameOf = (a) => (a.place === 0 ? 'plain PPO' : `${configOf(a.arm)}${a.contender === true ? '' : ' (not faster than plain PPO)'}`);
-  const legend = d3.select(el).append('ul').attr('class', 'rs-legend');
-  const item = legend.selectAll('li').data(order).join('li').attr('class', 'rs-legend-item');
-  item.append('span').attr('class', 'rs-sw rs-sw-line').style('border-top-color', (a) => colour(a.place));
-  item.append('span').text((a) => nameOf(a));
-  const height = 300;
-  const { svg, width, tip } = chartSvg(el, height, `Success rate against training seconds for each run of ${order.map(nameOf).join('; ')}. The dashed line marks the 0.95 floor a run must hold to count as trained.`);
-  const yTicks = [0, 0.25, 0.5, 0.75, 1];
-  const left = textWidth(svg, yTicks.map(d3.format('.2f')), 'rs-dim') + 10;
-  const [topPad, bottomPad, rightPad] = [22, 40, 16];
+  const nameOf = (a) => (a.place === 0 ? 'plain PPO' : configOf(a.arm));
+  const noteOf = (a) => (a.place === 0 ? 'the baseline' : isYes(a.contender) ? 'faster than plain PPO' : 'not faster than plain PPO');
   const maxS = d3.max(points, (p) => p.train_s) || 1;
-  const x = d3.scaleLinear().domain([0, maxS]).range([left, width - rightPad]);
-  const y = d3.scaleLinear().domain([0, 1]).range([height - bottomPad, topPad]);
-  svg.append('g').selectAll('line').data(yTicks).join('line').attr('class', 'rs-gridline')
-    .attr('x1', left).attr('x2', width - rightPad).attr('y1', y).attr('y2', y);
-  svg.append('g').attr('class', 'rs-axis').selectAll('text').data(yTicks).join('text')
-    .attr('x', left - 6).attr('y', y).attr('dy', '0.32em').attr('text-anchor', 'end').text(d3.format('.2f'));
-  svg.append('text').attr('class', 'rs-dim').attr('x', 0).attr('y', 12).text('success rate');
-  svg.append('g').attr('class', 'rs-axis').attr('transform', `translate(0,${height - bottomPad})`)
-    .call(d3.axisBottom(x).ticks(Math.max(2, Math.floor((width - left - rightPad) / 80))).tickFormat((s) => `${s} s`).tickSizeOuter(0));
-  svg.append('text').attr('class', 'rs-dim').attr('x', width - rightPad).attr('y', height - 4)
-    .attr('text-anchor', 'end').text('training seconds');
-  svg.append('line').attr('x1', left).attr('x2', width - rightPad).attr('y1', y(TRAINED_FLOOR)).attr('y2', y(TRAINED_FLOOR))
-    .attr('stroke-dasharray', '4 4').style('stroke', 'var(--color-fg-muted)');
-  svg.append('text').attr('class', 'rs-dim rs-halo').attr('x', width - rightPad).attr('y', y(TRAINED_FLOOR) - 5)
-    .attr('text-anchor', 'end').text('0.95: trained if held to the end');
-  const line = d3.line().x((p) => x(p.train_s)).y((p) => y(p.success));
-  const series = [...runs.values()].map((ps) => ({ arm: arms.get(ps[0].arm), slot: ps[0].slot, ps: [...ps].sort((a, b) => a.train_s - b.train_s) }))
-    .sort((a, b) => b.arm.place - a.arm.place); // plain PPO drawn last, on top
-  const paths = svg.append('g').selectAll('path').data(series).join('path')
-    .attr('d', (s) => line(s.ps)).attr('fill', 'none').attr('stroke-width', 1.5)
-    .attr('stroke-linejoin', 'round').style('stroke', (s) => colour(s.arm.place)).attr('stroke-opacity', 0.85);
-  hover(paths, tip, (s) => [nameOf(s.arm), `seed ${s.slot}: ends at ${fmtAuc(s.ps[s.ps.length - 1].success)} after ${fmtTime(s.ps[s.ps.length - 1].train_s)}`]);
+  const grid = d3.select(el).append('div').attr('class', 'rs-panels');
+  for (const a of order) {
+    const panel = grid.append('div').attr('class', 'rs-panel');
+    panel.append('p').attr('class', 'rs-panel-title').text(nameOf(a));
+    panel.append('p').attr('class', 'rs-panel-note').text(noteOf(a));
+    const box = panel.append('div').node();
+    const height = 170;
+    const { svg, width, tip } = chartSvg(box, height, `${nameOf(a)}: success rate against training seconds for each of its ${a.runs.length} runs; the dashed line is the 0.95 floor a run must hold to count as trained.`, 200);
+    const left = textWidth(svg, ['1.00'], 'rs-dim') + 8;
+    const [topPad, bottomPad, rightPad] = [8, 30, 10];
+    const x = d3.scaleLinear().domain([0, maxS]).range([left, width - rightPad]);
+    const y = d3.scaleLinear().domain([0, 1]).range([height - bottomPad, topPad]);
+    svg.append('g').selectAll('line').data([0, 0.5, 1]).join('line').attr('class', 'rs-gridline')
+      .attr('x1', left).attr('x2', width - rightPad).attr('y1', y).attr('y2', y);
+    svg.append('g').attr('class', 'rs-axis').selectAll('text').data([0, 0.5, 1]).join('text')
+      .attr('x', left - 5).attr('y', y).attr('dy', '0.32em').attr('text-anchor', 'end').text(d3.format('.2f'));
+    svg.append('g').attr('class', 'rs-axis').attr('transform', `translate(0,${height - bottomPad})`)
+      .call(d3.axisBottom(x).ticks(Math.max(2, Math.floor((width - left - rightPad) / 70))).tickFormat((s) => `${s} s`).tickSizeOuter(0));
+    svg.append('line').attr('x1', left).attr('x2', width - rightPad).attr('y1', y(TRAINED_FLOOR)).attr('y2', y(TRAINED_FLOOR))
+      .attr('stroke-dasharray', '4 4').style('stroke', 'var(--color-fg-muted)');
+    const line = d3.line().x((p) => x(p.train_s)).y((p) => y(p.success));
+    const paths = svg.append('g').selectAll('path').data(a.runs).join('path')
+      .attr('d', (r) => line(r.ps)).attr('fill', 'none').attr('stroke-width', 1.6)
+      .attr('stroke-linejoin', 'round').style('stroke', colour(a.place)).attr('stroke-opacity', 0.9);
+    hover(paths, tip, (r) => [`${nameOf(a)}, seed ${r.slot}`, `ends at ${fmtAuc(r.ps[r.ps.length - 1].success)} after ${fmtTime(r.ps[r.ps.length - 1].train_s)} of training`]);
+  }
 }
 
 dash.draw('tbl-task-times', (el) => drawTable(el, 'task_times'));

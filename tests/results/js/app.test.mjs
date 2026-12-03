@@ -468,7 +468,7 @@ const timeArm = (group, config, fields) => ({
   ppo_bar_median_s: 200,
   wins: 5,
   losses: 0,
-  contender: true,
+  contender: 1, // SQLite result tables store booleans as 1 / 0
   confidence: 'high',
   time_saved_s: 150,
   rank: 1,
@@ -479,11 +479,11 @@ const TIME_ARMS = [
   timeArm('maze', 'uniform/-', PPO_FIELDS),
   timeArm('maze', 'genetic[p_task=0.5]/rnd', {}),
   timeArm('maze', 'walk[p_task=0.5]/rnd', { rank: 2, median_trained_s: 90, time_saved_s: 110, confidence: 'medium', wins: 3, losses: 2 }),
-  timeArm('maze', 'ball[p_task=0.5]/rnd', { contender: false, confidence: null, rank: null, n_trained: 1, median_trained_s: null }),
+  timeArm('maze', 'ball[p_task=0.5]/rnd', { contender: 0, confidence: null, rank: null, n_trained: 1, median_trained_s: null }),
   timeArm('claw', 'uniform/-', { ...PPO_FIELDS, n_trained: 5, median_trained_s: 47, ppo_n_trained: 5, ppo_bar_median_s: 47 }),
-  timeArm('claw', 'genetic[p_task=0.8]/rnd', { contender: false, confidence: null, rank: null, median_trained_s: 60, ppo_n_trained: 5, ppo_bar_median_s: 47 }),
-  timeArm('claw', 'point/-', { contender: false, confidence: null, rank: null, n_trained: 4, median_trained_s: 40, ppo_n_trained: 5, ppo_bar_median_s: 47 }),
-  timeArm('claw', 'walk[p_task=0.5]/rnd', { contender: false, confidence: null, rank: null, n_trained: 0, median_trained_s: null, ppo_n_trained: 5, ppo_bar_median_s: 47 }),
+  timeArm('claw', 'genetic[p_task=0.8]/rnd', { contender: 0, confidence: null, rank: null, median_trained_s: 60, ppo_n_trained: 5, ppo_bar_median_s: 47 }),
+  timeArm('claw', 'point/-', { contender: 0, confidence: null, rank: null, n_trained: 4, median_trained_s: 40, ppo_n_trained: 5, ppo_bar_median_s: 47 }),
+  timeArm('claw', 'walk[p_task=0.5]/rnd', { contender: 0, confidence: null, rank: null, n_trained: 0, median_trained_s: null, ppo_n_trained: 5, ppo_bar_median_s: 47 }),
   { ...timeArm('maze', 'genetic[p_task=0.5]/rnd', {}), round: 1, rank: null, contender: null },
 ];
 const VERDICTS = [
@@ -505,6 +505,12 @@ test('task_times gives each final task plain PPO, its fastest contender and the 
   assert.equal(claw.top_config, null);
   assert.equal(claw.contenders, 'none');
   assert.equal(claw.tier, 'case');
+});
+
+test('task_times says when plain PPO trained in some runs but its median is never', () => {
+  const ramp = timeArm('ramp', 'uniform/-', { ...PPO_FIELDS, n_trained: 2, ppo_n_trained: 2, ppo_bar_median_s: 161 });
+  const [row] = calcs.task_times.fn([ramp], []);
+  assert.equal(row.ppo_time, 'never (median: 3 of 5 runs never trained)');
 });
 
 test('task_contenders lists plain PPO, then contenders by rank', () => {
