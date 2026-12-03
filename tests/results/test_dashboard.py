@@ -1201,7 +1201,7 @@ def test_the_round_tiles_state_this_sweeps_rules_and_how_the_cuts_went():
         "5 runs planned each",
         "top third",
         "plain PPO and point are always kept",
-        "except visited",
+        "other than plain PPO, point and visited",
         "inverted",
         "except critic_value arms",
         "Round 2 and the final round",

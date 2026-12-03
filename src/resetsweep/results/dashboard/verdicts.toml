@@ -122,10 +122,10 @@ checks = [
 [summary.how_sure]
 title = "How sure are we?"
 text = '''
-- **Timing.** Every comparison here is in seconds. Runs shared one GPU four at a time, and runs
-  that trained exactly alike differed by up to about 10% in seconds per step. Plain PPO also ran
-  at the start of each round, and most arms over the following hours and days. A time difference
-  of less than about 10% is not evidence.
+- **Timing.** Every comparison here is in seconds. Runs shared one GPU four at a time. Runs that
+  trained exactly alike differed in seconds per step by about 4% in a typical pair and by more
+  than 10% in one pair in ten. Plain PPO also ran at the start of each round, and most arms over
+  the following hours and days. A time difference of a few percent is not evidence.
 - **How arms reached the final round.** They were chosen, and some were dropped early, by AUC
   (success over steps), not by time; with dozens of arms per task, some placed by luck. So the
   page counts how many arms beat plain PPO, and labels each with how many of the same seeds it
@@ -282,7 +282,8 @@ But each of its steps cost more time, so its median time to trained was
 {{arm:pendulum_sparse/buffer_scored[p_task=0.8]/critic_loss[form=max_mc]:median_trained_s}}.
 
 **Takeaway:** here the curriculum saved steps but not time. It took about 18% longer than plain
-PPO, more than the roughly 10% timing noise, but not by much.
+PPO. That gap is larger than 9 in 10 of the gaps between runs that trained exactly alike, so it
+is probably not timing noise alone, but it rests on this one comparison.
 '''
 checks = [
   "{{count:pendulum_sparse:contenders}} == 0",
