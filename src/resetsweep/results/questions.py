@@ -35,6 +35,7 @@ import sqlite3
 import statistics
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from functools import partial
 from typing import Any, Final
 
 import numpy as np
@@ -46,6 +47,7 @@ from resetsweep.fingerprint import (
     fingerprint_rows,
     is_fingerprint,
 )
+from resetsweep.results import training_time
 from resetsweep.results.analysis import (
     EVIDENCE,
     FINAL_ROUND,
@@ -891,6 +893,16 @@ def _arm_status(conn: sqlite3.Connection) -> dict[str, tuple[str, int]]:
     }
 
 
+def _history_or_none(
+    conn: sqlite3.Connection, wandb_id: str
+) -> list[dict[str, Any]] | None:
+    """The run's stored history rows, or None when the ingest stored none for it."""
+    try:
+        return read_history_rows(conn, wandb_id)
+    except LookupError:
+        return None
+
+
 def analyse(
     conn: sqlite3.Connection, *, report: Mapping[str, Any] | None = None
 ) -> list[str]:
@@ -942,6 +954,9 @@ def analyse(
     counted = {wandb_id for row in rows for wandb_id in row["wandb_ids"]}
     diagnostic = diagnostics(rows, [r for r in runs if r.wandb_id in counted])
     costs = cost(runs, snapshot, read_progress(conn))
+    time_run_rows = training_time.time_runs(
+        rows, {r.wandb_id: r for r in runs}, partial(_history_or_none, conn)
+    )
     tag = (
         "statuses "
         + (STATUSES_AUTHORITATIVE if authoritative else STATUSES_INFERRED)
@@ -1045,6 +1060,33 @@ def analyse(
             "cost_not_ok",
             [r for r in costs if r["kind"] == "not_ok"],
             f"Q9: runs that are not ok, by status and error (evidence: descriptive; {tag}).",
+        ),
+        (
+            "time_runs",
+            time_run_rows,
+            (
+                "Time to a trained policy per ok run: the first evaluation from which eval "
+                f"success stays >= {training_time.TRAINED_FLOOR} to the end, timed by "
+                f"perf/train_wall_s (evidence: descriptive; {tag})."
+            ),
+        ),
+        (
+            "time_arms",
+            training_time.time_arms(time_run_rows),
+            (
+                "Per arm and round: runs trained, median time to trained; in the final round "
+                "against plain PPO on the seeds both ran, whose bar is its time to trained or, "
+                "never trained, its whole training time (a lower bound): contender, "
+                f"confidence and rank (evidence: descriptive; {tag})."
+            ),
+        ),
+        (
+            "method_price",
+            training_time.method_price(time_run_rows),
+            (
+                "Per group, round and method: median training seconds per env step over plain "
+                f"PPO's, and the break-even share of PPO's steps (evidence: descriptive; {tag})."
+            ),
         ),
         (
             "funnel",

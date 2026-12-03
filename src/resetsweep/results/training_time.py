@@ -14,7 +14,11 @@ plain PPO would never train.
 Pure functions: no database and no I/O.
 """
 
-from collections.abc import Mapping, Sequence
+import dataclasses
+import math
+import statistics
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -24,12 +28,33 @@ STEPS_KEY: Final = "env_steps/total"
 TRAIN_S_KEY: Final = "perf/train_wall_s"
 
 
+class Untimeable(ValueError):
+    """The run cannot be timed; `reason` says why, in words the page shows."""
+
+    reason: str = "cannot be timed"
+
+
+class TooFewEvaluations(Untimeable):
+    """Fewer than 2 evaluations: no learning curve to read a time from."""
+
+    reason = "fewer than 2 evaluations"
+
+
+class NoTrainClock(Untimeable):
+    """The run's history has no `perf/train_wall_s` at all: it was logged before the clock
+    existed (the first sweep), so its time to trained cannot be measured."""
+
+    reason = "no training clock"
+
+
 @dataclass(frozen=True)
 class RunTime:
     trained_s: float | None  # training seconds at the held-to-the-end eval; None: never
     trained_steps: int | None
     first_reach_s: float | None  # first eval at or above the floor, held or not
-    stability: float | None  # share of evals after the first reach at or above the floor
+    stability: (
+        float | None
+    )  # share of evals after the first reach at or above the floor
     full_s: float  # training seconds of the whole run
     full_steps: int
 
@@ -39,20 +64,24 @@ def _clock(row: Mapping[str, Any], *, first: bool) -> float:
     if value is None:
         if first:
             return 0.0  # the evaluation before training: no iteration has run yet
-        raise ValueError(f"an evaluation after step 0 has no {TRAIN_S_KEY}: {dict(row)}")
+        raise ValueError(
+            f"an evaluation after step 0 has no {TRAIN_S_KEY}: {dict(row)}"
+        )
     return float(value)
 
 
 def run_time(rows: Sequence[Mapping[str, Any]]) -> RunTime:
     """`RunTime` of one run from its history rows (any order; rows without `eval/success`
     are ignored). Raises ValueError with fewer than 2 evaluations, or when an evaluation after
-    the first has no training clock."""
+    the first has no training clock (`NoTrainClock` when none has)."""
     evals = sorted(
         (r for r in rows if r.get(EVAL_KEY) is not None),
         key=lambda r: float(r.get(STEPS_KEY) or 0),
     )
     if len(evals) < 2:
-        raise ValueError(f"need at least 2 evaluations, got {len(evals)}")
+        raise TooFewEvaluations(f"need at least 2 evaluations, got {len(evals)}")
+    if all(r.get(TRAIN_S_KEY) is None for r in evals):
+        raise NoTrainClock(f"no evaluation carries {TRAIN_S_KEY}")
     success = [float(r[EVAL_KEY]) for r in evals]
     clock = [_clock(r, first=i == 0) for i, r in enumerate(evals)]
     steps = [int(r.get(STEPS_KEY) or 0) for r in evals]
@@ -67,7 +96,9 @@ def run_time(rows: Sequence[Mapping[str, Any]]) -> RunTime:
         trained_s=None if held is None else clock[held],
         trained_steps=None if held is None else steps[held],
         first_reach_s=None if first is None else clock[first],
-        stability=(sum(y >= TRAINED_FLOOR for y in later) / len(later)) if later else None,
+        stability=(sum(y >= TRAINED_FLOOR for y in later) / len(later))
+        if later
+        else None,
         full_s=clock[-1],
         full_steps=steps[-1],
     )
@@ -77,3 +108,242 @@ def ppo_bar(r: RunTime) -> float:
     """The time an arm must beat on plain PPO's seed: its time to trained, else its whole
     training time (a lower bound on plain PPO's time to trained)."""
     return r.trained_s if r.trained_s is not None else r.full_s
+
+
+# --- per-arm tables ----------------------------------------------------------------------------
+
+FINAL_ROUND: Final = 2
+PPO_METHOD: Final = "uniform"
+HIGH_MIN_WINS: Final = 4
+HIGH_RUNS: Final = 5  # a dropped-early arm (fewer runs) is never high confidence
+_NEVER: Final = math.inf
+
+Row = dict[str, Any]
+
+
+def _slots(rows: Sequence[Mapping[str, Any]], arm: str) -> dict[int, Mapping[str, Any]]:
+    out: dict[int, Mapping[str, Any]] = {}
+    for r in rows:
+        slot = int(r["slot"])
+        if slot in out:
+            raise ValueError(f"arm {arm}: two ok runs in seed slot {slot}")
+        out[slot] = r
+    return out
+
+
+def _t(r: Mapping[str, Any]) -> float:
+    return _NEVER if r["trained_s"] is None else float(r["trained_s"])
+
+
+def _bar(r: Mapping[str, Any]) -> float:
+    return float(r["trained_s"]) if r["trained_s"] is not None else float(r["full_s"])
+
+
+def _finite_or_none(x: float) -> float | None:
+    return None if math.isinf(x) else x
+
+
+def _median(values: Sequence[float]) -> float:
+    return statistics.median(values)
+
+
+def time_arms(run_rows: Sequence[Mapping[str, Any]]) -> list[Row]:
+    """One row per (group, round, arm) from `time_runs` rows (ok runs only, `slot` = seed % 1000).
+
+    Every row: `n_runs` (runs that could be timed), `n_untimed`, `n_trained`, `median_trained_s` / `median_trained_steps` (over all
+    runs, a never-trained run counting as never; None when the median is never),
+    `median_stability` (over runs that reached the floor), and plain PPO's `ppo_n_runs`,
+    `ppo_n_trained`, `ppo_bar_median_s` in the same group and round (None without PPO).
+    Final round, arms other than PPO in a group with PPO: `wins` / `losses` (seed slots both
+    ran: a win when trained before PPO's bar on that slot), `contender` (trained on at least
+    as many runs as PPO and at least one, median time below PPO's median bar), and for
+    contenders `confidence` (high: wins >= 4, no losses, 5 runs; medium: wins > losses;
+    else low), `time_saved_s` (PPO's median bar minus the arm's median) and `rank` within the
+    group (runs trained descending, then median time). Raises ValueError for two ok runs in
+    one seed slot of an arm."""
+    by_arm: dict[tuple[str, int, str], list[Mapping[str, Any]]] = {}
+    untimed: Counter[tuple[str, int, str]] = Counter()
+    for r in run_rows:
+        key = (r["group"], int(r["round"]), r["arm"])
+        if r.get("untimed") is None:
+            by_arm.setdefault(key, []).append(r)
+        else:
+            untimed[key] += 1
+            by_arm.setdefault(key, [])
+    ppo_of: dict[tuple[str, int], dict[int, Mapping[str, Any]]] = {}
+    for (group, round, arm), rows in by_arm.items():
+        if rows and rows[0]["method"] == PPO_METHOD:
+            ppo_of[(group, round)] = _slots(rows, arm)
+    out: list[Row] = []
+    method_of = {
+        (r["group"], int(r["round"]), r["arm"]): (r["method"], r["score"])
+        for r in run_rows
+    }
+    for (group, round, arm), rows in sorted(by_arm.items()):
+        if not rows:
+            continue  # no run of this arm has a stored history: nothing to time
+        slots = _slots(rows, arm)
+        times = [_t(r) for r in slots.values()]
+        stab = [
+            float(r["stability"]) for r in slots.values() if r["stability"] is not None
+        ]
+        steps = [
+            _NEVER if r["trained_steps"] is None else float(r["trained_steps"])
+            for r in slots.values()
+        ]
+        row: Row = {
+            "group": group,
+            "round": round,
+            "arm": arm,
+            "method": method_of[(group, round, arm)][0],
+            "score": method_of[(group, round, arm)][1],
+            "n_runs": len(slots),
+            "n_untimed": untimed[(group, round, arm)],
+            "n_trained": sum(not math.isinf(t) for t in times),
+            "median_trained_s": _finite_or_none(_median(times)),
+            "median_trained_steps": _finite_or_none(_median(steps)),
+            "median_stability": _median(stab) if stab else None,
+            "ppo_n_runs": None,
+            "ppo_n_trained": None,
+            "ppo_bar_median_s": None,
+            "wins": None,
+            "losses": None,
+            "contender": None,
+            "confidence": None,
+            "time_saved_s": None,
+            "rank": None,
+        }
+        ppo = ppo_of.get((group, round))
+        if ppo is not None:
+            ppo_bar_median = _median([_bar(r) for r in ppo.values()])
+            row["ppo_n_runs"] = len(ppo)
+            row["ppo_n_trained"] = sum(r["trained_s"] is not None for r in ppo.values())
+            row["ppo_bar_median_s"] = ppo_bar_median
+            if round == FINAL_ROUND and row["method"] != PPO_METHOD:
+                _judge(row, slots, ppo, times, ppo_bar_median)
+        out.append(row)
+    _rank(out)
+    return out
+
+
+def _judge(
+    row: Row,
+    slots: Mapping[int, Mapping[str, Any]],
+    ppo: Mapping[int, Mapping[str, Any]],
+    times: Sequence[float],
+    ppo_bar_median: float,
+) -> None:
+    shared = sorted(set(slots) & set(ppo))
+    wins = sum(_t(slots[s]) < _bar(ppo[s]) for s in shared)
+    losses = len(shared) - wins
+    median = _median(times)
+    contender = (
+        row["n_trained"] >= max(row["ppo_n_trained"], 1) and median < ppo_bar_median
+    )
+    row.update(wins=wins, losses=losses, contender=contender)
+    if not contender:
+        return
+    if wins >= HIGH_MIN_WINS and losses == 0 and row["n_runs"] >= HIGH_RUNS:
+        confidence = "high"
+    elif wins > losses:
+        confidence = "medium"
+    else:
+        confidence = "low"
+    row.update(confidence=confidence, time_saved_s=ppo_bar_median - median)
+
+
+def _rank(rows: list[Row]) -> None:
+    groups: dict[str, list[Row]] = {}
+    for r in rows:
+        if r["contender"]:
+            groups.setdefault(r["group"], []).append(r)
+    for contenders in groups.values():
+        contenders.sort(
+            key=lambda r: (-r["n_trained"], r["median_trained_s"], r["arm"])
+        )
+        for i, r in enumerate(contenders, start=1):
+            r["rank"] = i
+
+
+def method_price(run_rows: Sequence[Mapping[str, Any]]) -> list[Row]:
+    """Per (group, round, method): `price_vs_ppo`, the median over the method's ok runs of
+    (training seconds per env step charged) / (plain PPO's median in the same group and round);
+    `break_even_steps_share` = 1 / price: the share of plain PPO's steps the method must reach
+    trained within to save time. Groups and rounds without plain PPO are left out."""
+    per_step: dict[tuple[str, int], list[tuple[str, float]]] = {}
+    for r in run_rows:
+        if r.get("untimed") is not None:
+            continue
+        if int(r["full_steps"]) <= 0:
+            raise ValueError(f"run {r['wandb_id']} has no env steps")
+        per_step.setdefault((r["group"], int(r["round"])), []).append(
+            (r["method"], float(r["full_s"]) / int(r["full_steps"]))
+        )
+    out: list[Row] = []
+    for (group, round), values in sorted(per_step.items()):
+        ppo = [v for m, v in values if m == PPO_METHOD]
+        if not ppo:
+            continue
+        base = _median(ppo)
+        for method in sorted({m for m, _ in values}):
+            ratios = [v / base for m, v in values if m == method]
+            price = _median(ratios)
+            out.append(
+                {
+                    "group": group,
+                    "round": round,
+                    "method": method,
+                    "n_runs": len(ratios),
+                    "price_vs_ppo": price,
+                    "break_even_steps_share": 1.0 / price,
+                }
+            )
+    return out
+
+
+SEED_SLOT_MOD: Final = 1000  # a training retry runs on seed + 1000 (sweep.scheduler)
+
+
+def time_runs(
+    arm_rounds_rows: Sequence[Mapping[str, Any]],
+    runs: Mapping[str, Any],
+    history: Callable[[str], Sequence[Mapping[str, Any]] | None],
+) -> list[Row]:
+    """One row per ok run behind `arm_rounds` (its `wandb_ids`, one run per seed): the arm's
+    group, round, arm, method and score, the run's `wandb_id`, `slot` (seed % 1000, so a retry
+    pairs with its seed) and the `RunTime` fields. `runs` maps a W&B id to its record (`status`,
+    `seed`); `history` returns a run's stored history rows, or None when none is stored. A run
+    that cannot be timed (no stored history, or no training clock in it) has `untimed` set to
+    the reason and no times; `time_arms` counts it and never times it."""
+    out: list[Row] = []
+    for arm in arm_rounds_rows:
+        for wandb_id in arm["wandb_ids"]:
+            run = runs[wandb_id]
+            if run.status != "ok":
+                continue
+            rows = history(wandb_id)
+            untimed: str | None = None
+            times: dict[str, Any] = dict.fromkeys(
+                f.name for f in dataclasses.fields(RunTime)
+            )
+            if rows is None:
+                untimed = "no stored history"
+            else:
+                try:
+                    times = dataclasses.asdict(run_time(rows))
+                except Untimeable as e:
+                    untimed = e.reason
+            out.append(
+                {
+                    "group": arm["group"],
+                    "round": arm["round"],
+                    "arm": arm["arm"],
+                    "method": arm["method"],
+                    "score": arm["score"],
+                    "wandb_id": wandb_id,
+                    "slot": int(run.seed) % SEED_SLOT_MOD,
+                    "untimed": untimed,
+                    **times,
+                }
+            )
+    return out
