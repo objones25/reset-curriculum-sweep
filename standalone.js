@@ -12,6 +12,53 @@
 //   data, filters, the page width or a `hidden` attribute changed. `{mount, update, unmount}`
 //   drawings are supported. A drawing that throws is logged and left as it was.
 
+// Diagnostics for a phone with no developer tools: with `?debug=1` in the URL, a panel at the
+// bottom of the screen lists script errors and, for every touch, pointer and click event, the
+// element it landed on. It ignores taps itself (pointer-events: none). Loaded before app.js, so
+// it also catches errors raised while app.js loads.
+(function debugPanel(win) {
+  'use strict';
+  if (!win.document || !/[?&]debug=1\b/.test(win.location.search)) return;  // not in a browser, or not asked
+  const doc = win.document;
+  const lines = [`UA: ${win.navigator.userAgent}`];
+  let panel = null;
+  const render = () => {
+    if (!panel && doc.body) {
+      panel = doc.createElement('pre');
+      panel.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:99999;max-height:45vh;'
+        + 'overflow:hidden;margin:0;padding:6px;font:11px/1.35 ui-monospace,monospace;'
+        + 'background:rgba(0,0,0,.85);color:#9f9;white-space:pre-wrap;pointer-events:none';
+      doc.body.append(panel);
+    }
+    if (panel) panel.textContent = lines.slice(-24).join('\n');
+  };
+  const log = (text) => { lines.push(text); render(); };
+  const describe = (el) => {
+    if (!el || !el.tagName) return String(el);
+    const tab = el.closest && el.closest('[data-tab]');
+    return `${el.tagName.toLowerCase()}${el.id ? `#${el.id}` : ''}`
+      + `${typeof el.className === 'string' && el.className ? `.${el.className.split(' ').join('.')}` : ''}`
+      + (tab ? ` [tab ${tab.dataset.tab}]` : '');
+  };
+  win.addEventListener('error', (e) => log(`ERROR ${e.message} @ ${e.filename}:${e.lineno}:${e.colno}`), true);
+  win.addEventListener('unhandledrejection', (e) => log(`REJECTED ${e.reason}`));
+  for (const type of ['touchstart', 'touchend', 'pointerdown', 'pointerup', 'click']) {
+    doc.addEventListener(type, (e) => {
+      const t = e.changedTouches ? e.changedTouches[0] : e;
+      const under = t && doc.elementFromPoint(t.clientX, t.clientY);
+      log(`${type} target=${describe(e.target)} at=${Math.round(t.clientX)},${Math.round(t.clientY)} under=${describe(under)}`);
+    }, { capture: true, passive: true });
+  }
+  win.addEventListener('DOMContentLoaded', () => log('page loaded'));
+  win.addEventListener('load', () => log(`all loaded; showTab ${typeof win.showTab}; sections ${doc.querySelectorAll('.rs-section').length}`));
+  new win.MutationObserver((records) => {
+    if (records.some((r) => r.target.classList && r.target.classList.contains('rs-section'))) {
+      const shown = [...doc.querySelectorAll('.rs-section')].filter((s) => !s.hidden).map((s) => s.id);
+      log(`section shown: ${shown.join(',')}`);
+    }
+  }).observe(doc.documentElement, { attributes: true, attributeFilter: ['hidden'], subtree: true });
+}(globalThis));
+
 (function standaloneDash(global) {
   'use strict';
 
