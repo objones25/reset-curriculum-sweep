@@ -9,7 +9,7 @@
 //   all "ok", and again only after a dataset arrives or a filter changes.
 // - Drawings: `dash.draw(name, fn)` runs `fn(el)` on every `[data-draw="name"]` that is not
 //   inside a `hidden` element, after `dash.onData` hooks, once per animation frame in which
-//   data, filters, the page width or a `hidden` attribute changed. `{mount, update, unmount}`
+//   data, filters or the page width changed, or a drawing was shown or hidden. `{mount, update, unmount}`
 //   drawings are supported. A drawing that throws is logged and left as it was.
 
 (function standaloneDash(global) {
@@ -103,6 +103,23 @@
     };
   }
 
+  /** Whether any drawing host was shown or hidden since the last call. `hosts()` returns the
+   *  `[data-draw]` elements. A `hidden` write that shows or hides no drawing is not a change:
+   *  the page writes `hidden` on every redraw (often to the value it already has) and charts
+   *  create hidden tooltips, so redrawing on every write would redraw every frame. */
+  function createVisibilityWatch(hosts) {
+    let seen = null;
+    return {
+      changed() {
+        const now = hosts().map((el) => [el, !el.closest('[hidden]')]);
+        const same = seen !== null && seen.length === now.length
+          && now.every(([el, shown], i) => seen[i][0] === el && seen[i][1] === shown);
+        seen = now;
+        return !same;
+      },
+    };
+  }
+
   function createDom(document, win) {
     const draws = new Map();
     const hooks = [];
@@ -171,8 +188,11 @@
       },
     };
 
-    // Redraw when a section is shown or hidden, and when the width changes.
-    new win.MutationObserver(schedule).observe(document.documentElement, {
+    // Redraw when a drawing is shown or hidden, and when the width changes.
+    const visibility = createVisibilityWatch(() => [...document.querySelectorAll('[data-draw]')]);
+    new win.MutationObserver(() => {
+      if (visibility.changed()) schedule();
+    }).observe(document.documentElement, {
       attributes: true, attributeFilter: ['hidden'], subtree: true,
     });
     let width = win.innerWidth;
@@ -185,6 +205,6 @@
     return dash;
   }
 
-  global.ResetSweepStandalone = { createCore, COLORS };
+  global.ResetSweepStandalone = { createCore, createVisibilityWatch, COLORS };
   if (global.document && global.requestAnimationFrame) global.dash = createDom(global.document, global);
 }(typeof globalThis !== 'undefined' ? globalThis : this));

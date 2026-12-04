@@ -9,7 +9,7 @@ const source = readFileSync(new URL('../../../src/resetsweep/results/dashboard/s
 const sandbox = { console };
 sandbox.globalThis = sandbox;
 vm.runInNewContext(source, sandbox);
-const { createCore } = sandbox.ResetSweepStandalone;
+const { createCore, createVisibilityWatch } = sandbox.ResetSweepStandalone;
 
 const settle = () => new Promise((resolve) => { setTimeout(resolve, 0); });
 
@@ -78,6 +78,23 @@ test('a calc that throws is an error, not a crash', async () => {
   } finally {
     console.error = errors;
   }
+});
+
+// A drawing host as the visibility watch sees it: `closest('[hidden]')` is all it calls.
+const host = (hidden) => ({ hidden, closest() { return this.hidden ? this : null; } });
+
+test('the visibility watch reports a change only when a drawing is shown or hidden', () => {
+  const a = host(false);
+  const b = host(true);
+  let hosts = [a, b];
+  const watch = createVisibilityWatch(() => hosts);
+  assert.equal(watch.changed(), true); // first look: nothing seen yet
+  assert.equal(watch.changed(), false); // hidden written again with the same value
+  b.hidden = false;
+  assert.equal(watch.changed(), true);
+  assert.equal(watch.changed(), false);
+  hosts = [a, b, host(false)]; // a new drawing appeared
+  assert.equal(watch.changed(), true);
 });
 
 test('params merge, and reset clears them', () => {
